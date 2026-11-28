@@ -128,6 +128,79 @@ than 0.5 from it on the same side. It then goes to their mean, or to 0 or
 1 if the mean is within 0.25 of them. An echo that goes away is found in
 0.4 s. This rule is in `dsp`, so V.32 uses it too.
 
+#### An echo that moves in double talk
+
+On a live V.32bis call to NIST, the far echo was about 950 ms back, 21 dB
+under our transmit and 23 dB under the far end. In data it moved in steps:
+921 ms, then 931 ms, then 951 ms. On a second call it moved from 958 ms to
+1008 ms. The far taps cover 4 ms, so after a step they put back the echo
+at the wrong place. The call got worse and retrained two times.
+
+The steps were 159, 317 and 800 samples, which are whole packets of 10 ms.
+In the received channel there was no gap, no repeat and no frame error at
+the steps. Thus our own jitter buffer did not move, and the counters
+`resynced` and `reanchored` of `crates/sip` cannot see these steps. The
+step is on the path from us to NIST, which only the echo crosses.
+
+The jump search of the canceller (`search`, 30 ms either way) starts when
+what is left rises. With the echo 23 dB under the far end, a step adds
+only 1 % to what is left, so the search did not start.
+
+Now the gain readings of `NetworkGain` start a second search
+(`search_network`):
+
+1. A reading that puts the echo under the gain starts it. An echo that
+   moved is not where the taps read it, so the reading falls by the whole
+   gain.
+2. From 0.3 s after the start of that reading, and then each 0.1 s up to
+   1 s, the search correlates what arrived with the far taps' output at
+   each shift, 100 ms either way, by FFT.
+3. It takes the best shift of all, or the best shift near whole packets of
+   10 ms. Near whole packets there are 20 times fewer shifts for chance to
+   select from, so the right shift is clear of the others sooner.
+
+The search moves the taps only when all of these are true:
+
+- The shift explains 20 times the median shift.
+- It explains 2 times (1.5 times near whole packets) any other shift
+  outside its own peak of 2 ms.
+- The echo there is between 0.5 and 1.5 of the echo that the taps expect.
+- The old place explains less than 8 times the median, so the echo has
+  gone from there. Before the right jumps this was 0 to 5, and before the
+  wrong jumps that this rule stops it was 9 to 16.
+- The search before found the same shift.
+
+The gain then goes back to 1. A search that finds the echo still at the old
+place stops.
+
+Most searches start on chance readings. At 21 dB under the far end, one
+reading has noise of about 0.5, so this occurs many times each minute.
+These searches find the echo where it was, and stop.
+
+Results:
+
+- **Live recordings.** `far_echo_replay` (ignored, it needs a capture) runs
+  the canceller on the sent and received channels. On
+  `live-1795862674.wav` it moves by 160 and then by 320 samples, 0.5 s
+  after each step. On `live-1795862468.wav` it moves by 800 samples,
+  0.65 s after the step. It makes no other jump.
+- **V.32bis at 14 400.** The acceptance row `sip_far_echo_steps_in_data`
+  has steps of +10 ms and +20 ms, and of +50 ms. Before the change both
+  calls stepped down to 4800. Now both hold 14 400 with no retrain.
+- **V.34 at 33 600.** `a_far_echo_that_steps_in_double_talk_is_found_again`
+  has steps of +10 ms and +20 ms. Before the change the data stopped. Now
+  the rates and the data hold.
+
+Limits:
+
+- The search needs about 0.6 s at this level. The data in that time is
+  lost.
+- At the working SNR of 14 400 (§9.1 of the V.32 acceptance tests),
+  reception is 0.03 under the line where a retrain starts. Then 0.6 s of
+  an echo at the wrong place always starts a retrain or a renegotiation.
+  The acceptance row thus has 3 dB less noise.
+- A step of more than 100 ms is not found.
+
 ### A line with no echo
 
 A canceller that trained on a line with no echo learned noise. If it
@@ -180,4 +253,8 @@ or phase 4 stopped.
 echo at other distances from the far end, one cable of 62 ms and of 178 ms,
 a faint echo, a hybrid, a line with no echo, an echo that moves, and a far
 echo on a SIP trunk with a round trip of 1 s, and a far echo that goes away
-in double talk.
+in double talk, and a far echo that steps in double talk.
+
+`crates/dsp/tests/echo_drift.rs`: a network echo that steps under the far
+end, one that stays, and one that goes. The last two must make no jump in
+30 s.
