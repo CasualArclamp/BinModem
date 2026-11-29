@@ -294,6 +294,24 @@ fn floor(rate: SymbolRate) -> u8 {
 /// symbols a second, which is about what real modems ask of a line for it.
 const GAP_DB: f64 = 6.0;
 
+/// The most power reduction INFO1c and INFO1a can carry: "An integer between
+/// 0 and 7 gives the recommended power reduction in dB" (Tables 15 and 16,
+/// bits 12:14 and 15:17).
+pub const MOST_REDUCTION: u8 = 7;
+
+/// The received level, in dB against the level the far end sent at, above
+/// which this end asks the far transmitter to reduce its power.
+///
+/// Every transmitter here leaves at the same root-mean-square level, and the
+/// L2 that probing reads leaves the far end at its nominal power
+/// (10.1.2.4). So 0 dB is a far signal as loud as this end's own. The
+/// drive setting leaves headroom for this end's peaks at that level and no
+/// more, and a far signal louder than it brings its peaks past what the
+/// receive path has room for. A line through a network has no loss, and a
+/// real modem's nominal power is some ten decibels under this level, so
+/// on most calls the far signal arrives under it and nothing is asked.
+pub const LOUDEST_DB: f64 = 0.0;
+
 /// Whether the far end's transmitter can use a symbol rate and carrier, by
 /// its INFO0 (Table 14, bits 12 to 19).
 fn transmits(far: &Info0, rate: SymbolRate, high: bool) -> bool {
@@ -334,10 +352,11 @@ impl Reading {
     }
 
     /// Bits a 2D symbol could carry across the band a symbol rate occupies
-    /// about a carrier.
-    fn bits(&self, rate: SymbolRate, carrier: f64) -> f64 {
+    /// about a carrier, with the signal `less_db` lower than it was probed
+    /// at and the noise the same.
+    fn bits(&self, rate: SymbolRate, carrier: f64, less_db: f64) -> f64 {
         let s = symbols_per_second(rate);
-        let gap = 10f64.powf(GAP_DB / 10.0);
+        let gap = 10f64.powf((GAP_DB + less_db) / 10.0);
         let steps = 64;
         (0..steps)
             .map(|i| {
@@ -346,6 +365,57 @@ impl Reading {
             })
             .sum::<f64>()
             / steps as f64
+    }
+
+    /// The fastest data rate a symbol rate and carrier could carry, as a
+    /// multiple of 2400, with the signal `less_db` lower than it was probed
+    /// at: within Table 8's rows, and twelve without the 1664-point
+    /// constellation at both ends.
+    fn max_rate(&self, rate: SymbolRate, carrier: f64, wide: bool, less_db: f64) -> u8 {
+        let s = symbols_per_second(rate);
+        let max = ((self.bits(rate, carrier, less_db) * s) / 2400.0).floor().clamp(0.0, 255.0) as u8;
+        let max = max.min(ceiling(rate));
+        if wide { max } else { max.min(12) }
+    }
+
+    /// The received level across the band a symbol rate occupies about a
+    /// carrier, against the level the far end sent it at, in dB.
+    fn level_db(&self, rate: SymbolRate, carrier: f64) -> f64 {
+        let s = symbols_per_second(rate);
+        let steps = 16;
+        (0..steps).map(|i| self.gain_at(carrier - 0.45 * s + 0.9 * s * i as f64 / (steps - 1) as f64)).sum::<f64>()
+            / steps as f64
+    }
+
+    /// INFO1c's and INFO1a's bits 12:14 and 15:17 for a far transmitter at
+    /// `rate`, which `probed` was found for: the power reduction it is to
+    /// make, and the further reduction this receiver can tolerate (Tables 15
+    /// and 16).
+    ///
+    /// The recommendation gives the fields and not how to choose them. Here:
+    ///
+    /// - The reduction asked for is what the far signal arrives above
+    ///   [`LOUDEST_DB`], in whole decibels.
+    /// - What this receiver can tolerate is how far the signal could fall,
+    ///   with the noise as it is, before the data rate the probing projects
+    ///   falls with it. The reduction asked for is never more than that, so
+    ///   it never costs a data rate.
+    /// - Both are 0 when the far end's INFO0 says its transmitter cannot
+    ///   reduce its power: "These bits shall indicate 0 if INFO0a indicated
+    ///   that the answer modem transmitter cannot reduce its power."
+    pub fn power_reduction(&self, rate: SymbolRate, probed: Probed, far: &Info0, wide: bool) -> (u8, u8) {
+        if !far.can_reduce_power || probed.max_rate == 0 {
+            return (0, 0);
+        }
+        let (low, high) = carriers(rate);
+        let carrier = if probed.high_carrier { high } else { low };
+        let tolerated = (1..=MOST_REDUCTION)
+            .take_while(|&less| self.max_rate(rate, carrier, wide, f64::from(less)) >= probed.max_rate)
+            .last()
+            .unwrap_or(0);
+        let above = (self.level_db(rate, carrier) - LOUDEST_DB).ceil().clamp(0.0, f64::from(MOST_REDUCTION)) as u8;
+        let reduction = above.min(tolerated);
+        (reduction, tolerated - reduction)
     }
 
     /// The pre-emphasis index that best flattens the band (Tables 3 and 4).
@@ -375,17 +445,12 @@ impl Reading {
         let best = options
             .iter()
             .filter(|(is_high, _)| transmits(far, rate, *is_high))
-            .map(|&(is_high, carrier)| (is_high, carrier, self.bits(rate, carrier)))
+            .map(|&(is_high, carrier)| (is_high, carrier, self.bits(rate, carrier, 0.0)))
             .max_by(|a, b| a.2.total_cmp(&b.2));
-        let Some((high_carrier, carrier, bits)) = best else {
+        let Some((high_carrier, carrier, _)) = best else {
             return Probed::default();
         };
-        let s = symbols_per_second(rate);
-        let mut max = ((bits * s) / 2400.0).floor() as u8;
-        max = max.min(ceiling(rate));
-        if !wide {
-            max = max.min(12);
-        }
+        let max = self.max_rate(rate, carrier, wide, 0.0);
         if max < floor(rate) {
             return Probed::default();
         }
@@ -590,6 +655,57 @@ mod tests {
         let mut no_3429 = everything();
         no_3429.transmit_3429 = false;
         assert_eq!(flat(40.0).probed(SymbolRate::S3429, &no_3429, true), Probed::default());
+    }
+
+    fn loud(snr_db: f64, gain_db: f64) -> Reading {
+        let mut reading = flat(snr_db);
+        for t in &mut reading.tones {
+            t.gain_db = gain_db;
+        }
+        reading
+    }
+
+    #[test]
+    fn a_power_reduction_is_asked_for_what_arrives_too_loud_and_never_costs_a_rate() {
+        let far = everything();
+        let at = |reading: &Reading| {
+            let probed = reading.probed(SymbolRate::S3429, &far, true);
+            reading.power_reduction(SymbolRate::S3429, probed, &far, true)
+        };
+        // 33 600 at 3429 needs some 35.5 dB by the projection's gap, so 40 dB
+        // leaves four to spare: none asked for at the far end's own level or
+        // under it, and four tolerated.
+        assert_eq!(at(&loud(40.0, 0.0)), (0, 4));
+        assert_eq!(at(&loud(40.0, -12.0)), (0, 4));
+        // 2.5 dB over this end's own level: three asked for, one more
+        // tolerated.
+        assert_eq!(at(&loud(40.0, 2.5)), (3, 1));
+        // Six over, but only four to spare: four, so the rate stays.
+        assert_eq!(at(&loud(40.0, 6.0)), (4, 0));
+        // A very clean, very loud line: no more than the field holds.
+        assert_eq!(at(&loud(60.0, 20.0)), (7, 0));
+        assert_eq!(at(&loud(60.0, 3.0)), (3, 4));
+        // On a noisy line every decibel costs the rate: nothing either way.
+        let noisy = loud(22.0, 6.0);
+        let probed = noisy.probed(SymbolRate::S3429, &far, true);
+        assert!(probed.max_rate > 0 && probed.max_rate < 14);
+        let (reduction, more) = noisy.power_reduction(SymbolRate::S3429, probed, &far, true);
+        assert!(reduction + more <= 1, "{reduction} and {more} at {probed:?}");
+        for less in 1..=reduction + more {
+            assert!(noisy.max_rate(SymbolRate::S3429, carriers(SymbolRate::S3429).0, true, f64::from(less)) >= probed.max_rate);
+        }
+    }
+
+    #[test]
+    fn no_power_reduction_is_asked_of_a_transmitter_that_cannot_make_one() {
+        // "These bits shall indicate 0 if INFO0a indicated that the answer
+        // modem transmitter cannot reduce its power."
+        let far = Info0 { can_reduce_power: false, ..everything() };
+        let reading = loud(50.0, 6.0);
+        let probed = reading.probed(SymbolRate::S3200, &far, true);
+        assert_eq!(reading.power_reduction(SymbolRate::S3200, probed, &far, true), (0, 0));
+        // Nor for a symbol rate that cannot be used at all.
+        assert_eq!(reading.power_reduction(SymbolRate::S3200, Probed::default(), &everything(), true), (0, 0));
     }
 
     #[test]

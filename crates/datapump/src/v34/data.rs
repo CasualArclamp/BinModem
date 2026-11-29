@@ -923,6 +923,12 @@ impl Acquirer {
         extent(&self.params.framing)
     }
 
+    /// The far end's non-linear encoding, for the receiver's slicer: None
+    /// when it uses none.
+    pub fn warp(&self) -> Option<Warp> {
+        self.params.nonlinear.then_some(Warp { theta: self.params.theta(), energy: self.energy })
+    }
+
     /// 4D symbols a search reads: a superframe, over which the pattern of
     /// inversions goes round once.
     fn length(&self) -> usize {

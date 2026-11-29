@@ -40,7 +40,7 @@ use dsp::Complex;
 use super::constellation::Point;
 use super::data::{Acquired, Acquirer, Decoder, Encoder, Params};
 use super::frame::Framing;
-use super::info::{Info0, Info1a, Info1c};
+use super::info::{Info0, Info1a, Info1c, SymbolRate};
 use super::mp::{Finder, Found, Mp, Trellis};
 use super::phase2::{self, Role};
 use super::probe;
@@ -125,6 +125,85 @@ impl Settings {
     }
 }
 
+/// What this end's MP asks of the far end's transmitter past the rates: the
+/// trellis code, non-linear encoding and the constellation shaping
+/// (Table 20, bits 29:30, 32 and 33). Each is the receiving modem's choice:
+/// "The encoder shall be selected by the receiving modem during Phase 4"
+/// (9.6.3.2), and M "is selected during Phase 4" (9.2).
+///
+/// None leaves the choice to [`Asks::choose`]. Some forces it, for a test or
+/// for a far end whose transmitter is known to send one of them wrongly. The
+/// environment sets them as [`Asks::from_env`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Asks {
+    pub trellis: Option<Trellis>,
+    pub non_linear: Option<bool>,
+    pub expanded: Option<bool>,
+}
+
+/// The data rate, as a multiple of 2400, from which this end asks for
+/// non-linear encoding: 28 800, where the constellations reach 512 points
+/// and more (Table 10). 9.7's encoder moves the outer points out, where a
+/// codec's companding and the line's other non-linear distortion do the
+/// most harm (3.7: "improving distortion immunity near the perimeter of a
+/// signal constellation"). At the lower rates the constellation is small and
+/// its outer points are no closer than its inner ones.
+pub const NON_LINEAR_FROM: u8 = 12;
+
+impl Asks {
+    /// From `BINMODEM_V34_TRELLIS` (16, 32 or 64), `BINMODEM_V34_NONLINEAR`
+    /// and `BINMODEM_V34_EXPANDED` (0 or 1). Anything else, or nothing, is
+    /// None.
+    pub fn from_env() -> Self {
+        let flag = |name: &str| match std::env::var(name).ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        let trellis = match std::env::var("BINMODEM_V34_TRELLIS").ok().as_deref().map(str::trim) {
+            Some("16") => Some(Trellis::States16),
+            Some("32") => Some(Trellis::States32),
+            Some("64") => Some(Trellis::States64),
+            _ => None,
+        };
+        Self { trellis, non_linear: flag("BINMODEM_V34_NONLINEAR"), expanded: flag("BINMODEM_V34_EXPANDED") }
+    }
+
+    /// What to ask for when receiving at no more than `receive` times 2400
+    /// on `rate`; `wide` is whether both ends have the 1664-point
+    /// constellation. The trellis code, non-linear encoding, and expanded
+    /// shaping, in that order.
+    ///
+    /// - The trellis code: 64 states. Its free distance is five times the
+    ///   uncoded one, against four for the 16-state and 32-state codes (see
+    ///   `trellis`'s tests), about a decibel more coding gain, and the
+    ///   decoder here decodes all three.
+    /// - Non-linear encoding from [`NON_LINEAR_FROM`].
+    /// - Expanded shaping wherever the far transmitter has the points for it.
+    ///   It gives shaping gain the minimum constellation does not (9.2: "a
+    ///   larger value which allows the achievement of shaping gain"). With
+    ///   the 1664-point constellation at both ends, every row of Table 10
+    ///   fits. Without it, only where the expanded constellation is no larger
+    ///   than the minimum one at 28 800, which a far end without it still
+    ///   has to send.
+    pub fn choose(&self, rate: SymbolRate, receive: u8, wide: bool) -> (Trellis, bool, bool) {
+        let trellis = self.trellis.unwrap_or(Trellis::States64);
+        let non_linear = self.non_linear.unwrap_or(receive >= NON_LINEAR_FROM);
+        let fits = || {
+            if wide {
+                return true;
+            }
+            let points = |primary: u8, expanded: bool| {
+                Framing::new(rate, u32::from(primary) * 2400, false, expanded).map_or(usize::MAX, |f| f.l)
+            };
+            let most = points(probe::ceiling(rate).min(12), false);
+            points(receive, true) <= most
+        };
+        let expanded = self.expanded.unwrap_or_else(fits);
+        (trellis, non_linear, expanded)
+    }
+}
+
 /// "70 ± 5 ms" of silence between INFO1a and the answer modem's S
 /// (11.3.1.2.1).
 const SILENCE_BEFORE_S: f64 = 0.070;
@@ -185,6 +264,15 @@ const MP_PRIME_REPEATS: usize = 8;
 /// sent TRN for two and a half seconds of it, and its E came with less than a
 /// second to spare; waiting longer costs nothing but the wait.
 const E_PATIENCE: f64 = 1.0;
+
+/// Whole MP' sequences the responding end of a cleardown sends before it
+/// terminates. 11.7.2.3 has it terminate once it "has sent an MP' sequence",
+/// and its MP' follows its S-bar with no TRN (11.7.2.2). But the initiating
+/// end's descrambler fills from the first bits after S-bar, and so the first
+/// MP' loses its frame sync there whatever the line. A second one is the
+/// first the initiating end can read; a third is for a jitter buffer's slip,
+/// as with [`MP_PRIME_REPEATS`].
+const CLEARDOWN_MP_PRIME: usize = 3;
 
 /// Symbols of S in a row before data mode believes the far end has stopped
 /// sending data for a rate renegotiation or a cleardown.
@@ -833,6 +921,8 @@ pub struct Modem {
     /// or a renegotiation this end began went unanswered (11.6.2) -- so the
     /// start-up above can go back to phase 2. Read once and cleared.
     wants_retrain: bool,
+    /// What this end's MP asks of the far end's transmitter.
+    asks: Asks,
 }
 
 impl Modem {
@@ -895,6 +985,7 @@ impl Modem {
             found_again: 0,
             retrain_watch: RetrainWatch::new(far_role(settings.role), fs),
             wants_retrain: false,
+            asks: Asks::from_env(),
         };
         match settings.role {
             Role::Call => {
@@ -930,6 +1021,16 @@ impl Modem {
 
     pub fn settings(&self) -> Settings {
         self.settings
+    }
+
+    /// What this end's MP is to ask of the far end's transmitter, from the
+    /// next MP it makes.
+    pub fn set_asks(&mut self, asks: Asks) {
+        self.asks = asks;
+    }
+
+    pub fn asks(&self) -> Asks {
+        self.asks
     }
 
     /// Whether this end is sending the TRN of phase 3.
@@ -1063,7 +1164,7 @@ impl Modem {
             self.rx.rewind(self.off_run as u64 + 32);
         }
         let acquirer = Acquirer::new(params);
-        self.rx.set_grid(acquirer.grid_scale(), acquirer.extent());
+        self.rx.set_bent_grid(acquirer.grid_scale(), acquirer.extent(), acquirer.warp());
         self.decoder = None;
         self.acquirer = Some(acquirer);
         self.strayed = 0;
@@ -1475,7 +1576,11 @@ impl Modem {
                 // symbol is B1's first.
                 if let Some(params) = self.receive_params() {
                     let decoder = Decoder::new(params);
-                    self.rx.set_grid(decoder.grid_scale(), decoder.extent());
+                    // A far end asked for non-linear encoding bends its outer
+                    // points out (9.7), and one asked to precode sends no
+                    // points at all through a flat equaliser (9.6.2): the
+                    // slicer that keeps the loops going has to allow for both.
+                    self.rx.set_precoded_grid(decoder.grid_scale(), decoder.extent(), decoder.warp(), params.precoding);
                     self.b1_left = params.framing.n;
                     self.decoder = Some(decoder);
                 }
@@ -1562,6 +1667,7 @@ impl Modem {
         let receive = ((bits * s.receive.baud() / 2400.0).floor() as u8).clamp(1, probe::ceiling(s.receive.rate));
         let receive = self.receive_cap.map_or(receive, |cap| receive.min(cap.max(1)));
         let transmit = probe::ceiling(s.transmit.rate);
+        let (trellis, non_linear, expanded_shaping) = self.asks.choose(s.receive.rate, wide_cap(receive), s.wide);
         let (call_to_answer, answer_to_call) = match s.role {
             _ if self.clearing && self.initiated => (0, 0),
             Role::Call => (transmit, receive),
@@ -1571,9 +1677,9 @@ impl Modem {
             call_to_answer: wide_cap(call_to_answer),
             answer_to_call: wide_cap(answer_to_call),
             auxiliary: false,
-            trellis: Trellis::States16,
-            non_linear: false,
-            expanded_shaping: false,
+            trellis,
+            non_linear,
+            expanded_shaping,
             acknowledge: false,
             rates: Mp::rates_up_to(14),
             asymmetric: true,
@@ -1748,11 +1854,15 @@ impl Modem {
     }
 
     /// Whether a cleardown has gone as far as 11.7 takes it: the responding
-    /// end once it has the initiating end's MP and has sent an MP' back, the
-    /// initiating end once it is both sending and receiving MP'.
+    /// end once it has the initiating end's MP and has sent its MP' back
+    /// [`CLEARDOWN_MP_PRIME`] times, the initiating end once it is both
+    /// sending and receiving MP'.
     fn cleared(&self) -> bool {
-        let sent = self.source.acknowledged >= 1;
-        if self.initiated { sent && self.far_acknowledged } else { sent && self.far_mp.is_some() }
+        if self.initiated {
+            self.source.acknowledged >= 1 && self.far_acknowledged
+        } else {
+            self.source.acknowledged >= CLEARDOWN_MP_PRIME && self.far_mp.is_some()
+        }
     }
 }
 
@@ -1968,6 +2078,22 @@ mod tests {
         (link.caller, link.answerer, link.at_call, link.at_answer)
     }
 
+    /// The same with both ends' MPs asking for `asks`.
+    fn call_with_asks(asks: Asks, call_data: &[bool], answer_data: &[bool]) -> (Modem, Modem, Vec<bool>, Vec<bool>) {
+        let one_way = 0.030;
+        let mut link = Link::new(one_way, 45.0, 60.0);
+        link.caller.set_asks(asks);
+        link.answerer.set_asks(asks);
+        let ended = |m: &Modem| matches!(m.status(), Status::Failed(_) | Status::Done);
+        let connected = link.run_until(14.0, |l| l.both_connected() || ended(&l.caller) || ended(&l.answerer));
+        if connected && link.both_connected() {
+            link.caller.send_bits(call_data);
+            link.answerer.send_bits(answer_data);
+            link.run_until(0.5 + 2.0 * one_way, |_| false);
+        }
+        (link.caller, link.answerer, link.at_call, link.at_answer)
+    }
+
     fn check_connected(caller: &Modem, answerer: &Modem) {
         for m in [caller, answerer] {
             println!(
@@ -2030,6 +2156,79 @@ mod tests {
         let contains = |haystack: &[bool], needle: &[bool]| haystack.windows(needle.len()).any(|w| w == needle);
         assert!(contains(&at_answer, &from_call), "the answer end did not receive the call end's data ({} bits)", at_answer.len());
         assert!(contains(&at_call, &from_answer), "the call end did not receive the answer end's data ({} bits)", at_call.len());
+    }
+
+    /// Every trellis code, with non-linear encoding on and off and with
+    /// expanded shaping, asked for by both ends: each end's MP carries what
+    /// it asked, the far transmitter sends with it, the decoder reads with
+    /// it, and data crosses both ways bit for bit at 31 200 and 33 600.
+    #[test]
+    fn data_crosses_both_ways_with_each_trellis_code_and_option() {
+        let (from_call, from_answer) = (pattern(6000, 37), pattern(6000, 13));
+        let mut cases = Vec::new();
+        for trellis in [Trellis::States16, Trellis::States32, Trellis::States64] {
+            for (non_linear, expanded) in [(false, false), (true, true)] {
+                cases.push((trellis, non_linear, expanded));
+            }
+        }
+        cases.push((Trellis::States64, true, false));
+        cases.push((Trellis::States32, false, true));
+        for (trellis, non_linear, expanded) in cases {
+            let asks = Asks { trellis: Some(trellis), non_linear: Some(non_linear), expanded: Some(expanded) };
+            let (caller, answerer, at_call, at_answer) = call_with_asks(asks, &from_call, &from_answer);
+            let case = format!("{trellis:?}, non-linear {non_linear}, expanded {expanded}");
+            check_connected(&caller, &answerer);
+            for m in [&caller, &answerer] {
+                let ours = m.our_mp().unwrap();
+                assert_eq!((ours.trellis, ours.non_linear, ours.expanded_shaping), (trellis, non_linear, expanded), "{case}");
+                // The decoder at work and the encoder at work, not only
+                // what the MPs say they should be.
+                let rx = *m.decoder.as_ref().expect("no decoder").params();
+                let tx = *m.source.encoder.as_ref().expect("no encoder").params();
+                for p in [rx, tx] {
+                    assert_eq!((p.code, p.nonlinear, p.framing.expanded), (code_of(trellis), non_linear, expanded), "{case}");
+                }
+            }
+            assert!(contains(&at_answer, &from_call), "{case}: call to answer lost ({} bits)", at_answer.len());
+            assert!(contains(&at_call, &from_answer), "{case}: answer to call lost ({} bits)", at_call.len());
+        }
+    }
+
+    #[test]
+    fn mp_asks_for_64_states_and_for_non_linear_encoding_and_expanded_shaping_where_they_help() {
+        let asks = Asks::default();
+        // The best code, non-linear encoding from 28 800, and expanded
+        // shaping on every row of Table 10 when both ends have 1664 points.
+        assert_eq!(asks.choose(SymbolRate::S3429, 14, true), (Trellis::States64, true, true));
+        assert_eq!(asks.choose(SymbolRate::S3429, 12, true), (Trellis::States64, true, true));
+        assert_eq!(asks.choose(SymbolRate::S3429, 11, true), (Trellis::States64, false, true));
+        assert_eq!(asks.choose(SymbolRate::S2400, 4, true), (Trellis::States64, false, true));
+        // Without them, expanded only where it fits in what 28 800 needs:
+        // at 3000 symbols a second 28 800 is 1152 points minimum and 1408
+        // expanded, while 26 400 expanded is 832.
+        assert!(!asks.choose(SymbolRate::S3000, 12, false).2);
+        assert!(asks.choose(SymbolRate::S3000, 11, false).2);
+        // At 2800, 26 400 is the top row: 1024 points minimum, 1280 expanded.
+        assert!(!asks.choose(SymbolRate::S2800, 11, false).2);
+        assert!(asks.choose(SymbolRate::S2800, 10, false).2);
+        // What is forced is asked for whatever the rate.
+        let forced = Asks { trellis: Some(Trellis::States16), non_linear: Some(false), expanded: Some(false) };
+        assert_eq!(forced.choose(SymbolRate::S3429, 14, true), (Trellis::States16, false, false));
+        let forced = Asks { trellis: Some(Trellis::States32), non_linear: Some(true), expanded: Some(true) };
+        assert_eq!(forced.choose(SymbolRate::S3000, 4, false), (Trellis::States32, true, true));
+    }
+
+    #[test]
+    fn the_mp_made_carries_what_is_asked() {
+        let mut modem = Modem::new(settings(Role::Call, 0.1), FS);
+        modem.set_asks(Asks::default());
+        let mp = modem.make_mp();
+        assert_eq!((mp.trellis, mp.expanded_shaping), (Trellis::States64, true));
+        let asks = Asks { trellis: Some(Trellis::States32), non_linear: Some(false), expanded: Some(false) };
+        modem.set_asks(asks);
+        let mp = modem.make_mp();
+        assert_eq!((mp.trellis, mp.non_linear, mp.expanded_shaping), (Trellis::States32, false, false));
+        assert_eq!(modem.asks(), asks);
     }
 
     /// A pattern no idle line of ones could be mistaken for.
