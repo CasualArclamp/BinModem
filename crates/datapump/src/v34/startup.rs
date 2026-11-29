@@ -442,11 +442,35 @@ impl Modem {
     /// Phases 3 and 4, once phase 2 is over.
     /// What this end's MPs are to ask of the far end's transmitter: the
     /// trellis code, non-linear encoding and shaping (see [`training::Asks`]).
+    pub fn asks(&self) -> training::Asks {
+        self.asks
+    }
+
     pub fn set_asks(&mut self, asks: training::Asks) {
         self.asks = asks;
         if let Some(training) = self.training.as_mut() {
             training.set_asks(asks);
         }
+    }
+
+    /// Bytes for the 200 bit/s auxiliary channel, once data mode carries
+    /// it: both MPs enabling it, which this end's does when its asks say so
+    /// (see [`training::AuxiliaryBytes`] for the framing). Bytes given before
+    /// phases 3 and 4 have begun are dropped.
+    pub fn send_auxiliary_bytes(&mut self, bytes: &[u8]) {
+        if let Some(training) = self.training.as_mut() {
+            training.send_auxiliary_bytes(bytes);
+        }
+    }
+
+    /// The far end's auxiliary channel bytes, taken.
+    pub fn take_auxiliary_bytes(&mut self) -> Vec<u8> {
+        self.training.as_mut().map(training::Modem::take_auxiliary_bytes).unwrap_or_default()
+    }
+
+    /// Whether data mode is carrying the auxiliary channel.
+    pub fn has_auxiliary(&self) -> bool {
+        self.training.as_ref().is_some_and(training::Modem::has_auxiliary)
     }
 
     pub fn training(&self) -> Option<&training::Modem> {

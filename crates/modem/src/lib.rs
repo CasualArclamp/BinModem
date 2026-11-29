@@ -61,6 +61,9 @@ use ec::{Params, Role as EcRole, Stack};
 /// The S-parameter that offers U.S. Robotics x2 (`at::registers`).
 const X2_REGISTER: u8 = 70;
 
+/// The S-register that enables the V.34 auxiliary channel in this end's MP.
+const V34_AUXILIARY_REGISTER: u8 = 75;
+
 fn v92_pcm_upstream_wanted() -> bool {
     match std::env::var("BINMODEM_V92_PCM_UP") {
         Ok(v) => matches!(v.trim(), "1" | "yes" | "on" | "true"),
@@ -2375,6 +2378,40 @@ impl Modem {
         self.at.regs.get(X2_REGISTER) == Ok(1)
     }
 
+    /// Enable the V.34 auxiliary channel in this end's MP from the next call
+    /// on, or not: S75. The channel is used when the far end's MP enables it
+    /// too (V.34 8.3).
+    pub fn set_v34_auxiliary(&mut self, on: bool) {
+        let _ = self.at.regs.set(V34_AUXILIARY_REGISTER, u32::from(on));
+    }
+
+    /// Whether S75 enables the V.34 auxiliary channel.
+    pub fn v34_auxiliary_enabled(&self) -> bool {
+        self.at.regs.get(V34_AUXILIARY_REGISTER) == Ok(1)
+    }
+
+    /// Whether this V.34 call's data mode carries the auxiliary channel.
+    pub fn v34_auxiliary(&self) -> bool {
+        matches!(self.pump.as_ref(), Some(Pump::V34(m)) if m.has_auxiliary())
+    }
+
+    /// Bytes for the V.34 auxiliary channel: a side channel of 20 bytes a
+    /// second beside the data, apart from error control and the DTE. Dropped
+    /// when the call is not V.34 or not yet in phases 3 and 4.
+    pub fn send_v34_auxiliary(&mut self, bytes: &[u8]) {
+        if let Some(Pump::V34(m)) = self.pump.as_mut() {
+            m.send_auxiliary_bytes(bytes);
+        }
+    }
+
+    /// The far end's V.34 auxiliary channel bytes, taken.
+    pub fn take_v34_auxiliary(&mut self) -> Vec<u8> {
+        match self.pump.as_mut() {
+            Some(Pump::V34(m)) => m.take_auxiliary_bytes(),
+            _ => Vec::new(),
+        }
+    }
+
     fn server_info0d(&self) -> datapump::v34::info::Info0d {
         datapump::v34::info::Info0d { a_law: self.network_a_law, ..v90::server::ours() }
     }
@@ -4394,7 +4431,11 @@ impl Modem {
                     Role::Calling => v34::phase2::Role::Call,
                     Role::Answering => v34::phase2::Role::Answer,
                 };
-                Pump::V34(Box::new(v34::startup::Modem::new(role, self.fs)))
+                let mut modem = v34::startup::Modem::new(role, self.fs);
+                if self.v34_auxiliary_enabled() {
+                    modem.set_asks(v34::training::Asks { auxiliary: Some(true), ..modem.asks() });
+                }
+                Pump::V34(Box::new(modem))
             }
             "V32" | "V32B" => {
                 let hs_role = match role {
