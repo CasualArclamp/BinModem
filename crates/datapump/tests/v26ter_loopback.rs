@@ -96,10 +96,6 @@ impl Pair {
         }
     }
 
-    fn connect(caller_ceiling: u32, host_ceiling: u32, snr_db: Option<f64>, rate: u32) -> Self {
-        Self::connect_on(FAR, caller_ceiling, host_ceiling, snr_db, rate)
-    }
-
     fn connect_on(far: f64, caller_ceiling: u32, host_ceiling: u32, snr_db: Option<f64>, rate: u32) -> Self {
         let mut p = Self::new(caller_ceiling, host_ceiling, snr_db);
         p.far = far;

@@ -37,7 +37,7 @@ mkdir -p "$OUT"
 RECS="
 V.8 V.8bis
 V.21 V.22 V.22bis V.23
-V.26bis V.26ter V.27ter V.29
+V.26 V.26bis V.26ter V.27ter V.29
 V.32 V.32bis V.33 V.17
 V.34
 V.90 V.92
