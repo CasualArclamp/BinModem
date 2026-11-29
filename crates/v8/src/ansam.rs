@@ -81,7 +81,7 @@ const STANDING: f64 = 0.75;
 const NOW: f64 = 0.010;
 
 /// Watches for an answering tone and says which of the two it is.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AnswerTone {
     tone: ToneDetector,
     /// Everything on the line, to weigh the tone against.

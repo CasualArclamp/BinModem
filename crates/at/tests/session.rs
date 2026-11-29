@@ -718,3 +718,58 @@ fn factory_defaults_reset_everything_the_table_says_they_do() {
     assert!(!it.config.report_compression);
     assert_eq!(it.config.x, 4);
 }
+
+#[test]
+fn the_hold_parameters_read_back_their_defaults() {
+    // V.250 6.8.2: +PMH defaults to 0, which enables hold. 6.8.3 gives +PMHT
+    // no default; this DCE refuses until told otherwise.
+    let mut it = quiet_dce();
+    assert_eq!(send(&mut it, "AT+PMH?\r").0, "\r\n+PMH: 0\r\n\r\nOK\r\n");
+    assert_eq!(send(&mut it, "AT+PMHT?\r").0, "\r\n+PMHT: 0\r\n\r\nOK\r\n");
+}
+
+#[test]
+fn the_hold_test_replies_list_what_is_accepted() {
+    let mut it = quiet_dce();
+    assert_eq!(send(&mut it, "AT+PMH=?\r").0, "\r\n+PMH: (0,1)\r\n\r\nOK\r\n");
+    assert_eq!(send(&mut it, "AT+PMHT=?\r").0, "\r\n+PMHT: (0-13)\r\n\r\nOK\r\n");
+    for n in 0..=13 {
+        assert_eq!(send(&mut it, &format!("AT+PMHT={n}\r")).0, "\r\nOK\r\n", "{n}");
+        assert_eq!(it.config.moh_timeout, n);
+    }
+    assert_eq!(send(&mut it, "AT+PMHT=14\r").0, "\r\nERROR\r\n");
+    assert_eq!(it.config.moh_timeout, 13, "a refused value changes nothing");
+    assert_eq!(send(&mut it, "AT+PMH=2\r").0, "\r\nERROR\r\n");
+    assert_eq!(send(&mut it, "AT+PMH=1\r").0, "\r\nOK\r\n");
+    assert!(it.config.moh_disabled);
+}
+
+#[test]
+fn pmhr_and_pmhf_parse_as_actions_whose_result_comes_later() {
+    let mut it = quiet_dce();
+    let (out, actions) = send(&mut it, "AT+PMHR\r");
+    assert_eq!(out, "", "the modem answers +PMHR once the far end has");
+    assert_eq!(actions, vec![Action::RequestHold]);
+    let (out, actions) = send(&mut it, "AT+PMHF\r");
+    assert_eq!(out, "");
+    assert_eq!(actions, vec![Action::HookFlash]);
+}
+
+#[test]
+fn pmhr_is_an_error_while_hold_is_disabled() {
+    // 6.8.4: ERROR "if MOH is disabled".
+    let mut it = quiet_dce();
+    send(&mut it, "AT+PMH=1\r");
+    let (out, actions) = send(&mut it, "AT+PMHR\r");
+    assert_eq!(out, "\r\nERROR\r\n");
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn and_f_restores_the_hold_defaults() {
+    let mut it = quiet_dce();
+    send(&mut it, "AT+PMH=1;+PMHT=5\r");
+    send(&mut it, "AT&F\r");
+    assert!(!it.config.moh_disabled);
+    assert_eq!(it.config.moh_timeout, 0);
+}

@@ -912,6 +912,8 @@ impl ScopeApp {
                     }
                 }
                 at::Action::ReturnOnline => self.console.resume_online(),
+                // A recording cannot be put on hold (V.250 6.8.4, 6.8.6).
+                at::Action::RequestHold | at::Action::HookFlash => self.console.refuse(),
                 // Settings that apply to the next call rather than this one.
                 // The interpreter has already recorded them; the scope has no
                 // call of its own to apply them to, since what it is looking at
