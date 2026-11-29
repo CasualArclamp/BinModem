@@ -49,6 +49,10 @@ pub const SPECS: &[Spec] = &[
            note: "1 offers U.S. Robotics x2 when answering as a V.90 or V.92 \
                   server (+MS=V90 or V92) on a mu-law line, to a caller that \
                   offers V.34 and no PCM; 0 does not. BinModem's own" },
+    Spec { number: 75, default: 0,  min: 0, max: 1,   clause: "extension",
+           note: "1 enables the V.34 200 bit/s auxiliary channel in this \
+                  end's MP (V.34 8.3); it is used when the far end's MP \
+                  enables it too. 0 does not. BinModem's own" },
 ];
 
 pub fn spec_for(number: u8) -> Option<&'static Spec> {

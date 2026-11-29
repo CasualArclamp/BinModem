@@ -253,6 +253,23 @@ fn parse(framing: &Framing, high: bool, bits: &[bool]) -> (Vec<bool>, [Group; 4]
     (shell_bits, groups)
 }
 
+/// Where I1 of a mapping frame's first group is among its bits: the bit
+/// that carries the auxiliary channel in the frames AMP marks (8.3). After
+/// the shell mapper's bits, which a low frame has one fewer of (9.3.1); first
+/// when there are none (9.3.2).
+fn first_i1(framing: &Framing, high: bool) -> usize {
+    if framing.b <= 12 {
+        0
+    } else if high {
+        framing.k
+    } else {
+        framing.k - 1
+    }
+}
+
+/// The bit the auxiliary channel sends when it has nothing to send.
+pub const AUXILIARY_IDLE: bool = true;
+
 /// The same the other way: a mapping frame's bits from its shell bits and
 /// groups.
 fn unparse(framing: &Framing, high: bool, shell_bits: &[bool], groups: &[Group; 4]) -> Vec<bool> {
@@ -302,6 +319,8 @@ pub struct Encoder {
     /// E|u|^2, and what a point is multiplied by to leave at unit mean power.
     energy: f64,
     scale: f64,
+    /// Auxiliary channel bits waiting to go.
+    auxiliary: VecDeque<bool>,
 }
 
 impl Encoder {
@@ -320,12 +339,32 @@ impl Encoder {
             ready: VecDeque::new(),
             energy,
             scale: 1.0 / bent.sqrt(),
+            auxiliary: VecDeque::new(),
             params,
         }
     }
 
     pub fn params(&self) -> &Params {
         &self.params
+    }
+
+    /// Bits for the 200 bit/s auxiliary channel (8.3), sent in order in the
+    /// mapping frames AMP marks. With none waiting, [`AUXILIARY_IDLE`] goes.
+    /// Nothing goes without `framing.auxiliary`.
+    pub fn send_auxiliary(&mut self, bits: &[bool]) {
+        if self.params.framing.auxiliary {
+            self.auxiliary.extend(bits.iter().copied());
+        }
+    }
+
+    /// Auxiliary bits not yet sent, taken back.
+    pub fn unsent_auxiliary(&mut self) -> Vec<bool> {
+        self.auxiliary.drain(..).collect()
+    }
+
+    /// Auxiliary bits still waiting.
+    pub fn auxiliary_waiting(&self) -> usize {
+        self.auxiliary.len()
     }
 
     /// Mapping frames begun since B1.
@@ -347,7 +386,16 @@ impl Encoder {
         let within = (self.frame % framing.p as u64) as usize;
         let high = framing.high(within);
         let count = framing.bits_in(within);
-        let bits: Vec<bool> = (0..count).map(|_| self.scrambler.scramble(source())).collect();
+        // 8.3: an auxiliary bit in I1 of the first group where AMP says, in
+        // among the primary channel's scrambled bits. "Auxiliary channel data
+        // is not scrambled" (clause 7).
+        let auxiliary = framing.auxiliary_in(within);
+        let primary = if auxiliary { count - 1 } else { count };
+        let mut bits: Vec<bool> = (0..primary).map(|_| self.scrambler.scramble(source())).collect();
+        if auxiliary {
+            let bit = self.auxiliary.pop_front().unwrap_or(AUXILIARY_IDLE);
+            bits.insert(first_i1(&framing, high), bit);
+        }
         let (shell_bits, groups) = parse(&framing, high, &bits);
         let rings = if framing.k > 0 { self.shell.map(number(&shell_bits) as u64) } else { [0; 8] };
         let theta = self.params.theta();
@@ -600,6 +648,8 @@ pub struct Decoder {
     /// The largest coordinate a point reaches, at unit mean power.
     peak: f64,
     bits: Vec<bool>,
+    /// Auxiliary channel bits decoded so far.
+    auxiliary: Vec<bool>,
     /// Points the decisions put outside the constellation.
     outside: u64,
     /// The best path's cost per 4D symbol, averaged, in grid units squared.
@@ -634,6 +684,7 @@ impl Decoder {
             scale: bent.sqrt(),
             peak: peak(&params) / bent.sqrt(),
             bits: Vec::new(),
+            auxiliary: Vec::new(),
             outside: 0,
             cost: 0.0,
             whole_from: 0,
@@ -695,6 +746,11 @@ impl Decoder {
     /// Bits decoded so far, and taken.
     pub fn take_bits(&mut self) -> Vec<bool> {
         std::mem::take(&mut self.bits)
+    }
+
+    /// Auxiliary channel bits decoded so far, and taken (8.3).
+    pub fn take_auxiliary(&mut self) -> Vec<bool> {
+        std::mem::take(&mut self.auxiliary)
     }
 
     /// One received 2D symbol at unit mean power.
@@ -817,7 +873,11 @@ impl Decoder {
             } else {
                 Vec::new()
             };
-            let bits = unparse(&framing, high, &shell_bits, &self.groups);
+            let mut bits = unparse(&framing, high, &shell_bits, &self.groups);
+            if framing.auxiliary_in(within) {
+                let bit = bits.remove(first_i1(&framing, high));
+                self.auxiliary.push(bit);
+            }
             for bit in bits {
                 let out = self.descrambler.descramble(bit);
                 self.bits.push(out);
@@ -921,6 +981,12 @@ impl Acquirer {
     /// How far out the constellation's points reach, in grid units.
     pub fn extent(&self) -> i32 {
         extent(&self.params.framing)
+    }
+
+    /// The far end's non-linear encoding, for the receiver's slicer: None
+    /// when it uses none.
+    pub fn warp(&self) -> Option<Warp> {
+        self.params.nonlinear.then_some(Warp { theta: self.params.theta(), energy: self.energy })
     }
 
     /// 4D symbols a search reads: a superframe, over which the pattern of
@@ -1170,6 +1236,53 @@ mod tests {
         }
     }
 
+    /// The 200 bit/s auxiliary channel at every symbol rate, at both ends of
+    /// the range of data rates and between: its bits come back in order,
+    /// and the primary channel's around them. 56 auxiliary bits go in a
+    /// superframe (Table 9).
+    #[test]
+    fn the_auxiliary_channel_rides_along_at_every_symbol_rate() {
+        for rate in SymbolRate::ALL {
+            for primary in [2400, 4800, 9600, 19_200, 28_800, 33_600] {
+                let Some(framing) = Framing::new(rate, primary, true, false) else { continue };
+                let p = Params { framing, code: Code::States16, nonlinear: false, precoding: [(0, 0); 3], mode: Mode::Call };
+                let mut encoder = Encoder::new(p);
+                let mut decoder = Decoder::new(p);
+                // More than two superframes' worth, so some idle ones follow.
+                let auxiliary: Vec<bool> = (0..100).map(|i| (i * 7 + 3) % 5 < 2).collect();
+                encoder.send_auxiliary(&auxiliary);
+                let mut seed = 0x1357_9bdf_u32;
+                let mut sent = Vec::new();
+                let symbols = 2 * 8 * framing.p * framing.j * 4;
+                for _ in 0..symbols {
+                    let symbol = encoder.next_symbol(&mut || {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        sent.push(seed & 1 == 1);
+                        seed & 1 == 1
+                    });
+                    decoder.feed(symbol);
+                }
+                let case = format!("{rate:?} at {primary}");
+                assert_eq!(encoder.auxiliary_waiting(), 0, "{case}");
+                let got = decoder.take_auxiliary();
+                assert!(got.len() >= auxiliary.len(), "{case}: {} auxiliary bits", got.len());
+                assert_eq!(&got[..auxiliary.len()], &auxiliary[..], "{case}");
+                assert!(got[auxiliary.len()..].iter().all(|&b| b == AUXILIARY_IDLE), "{case}");
+                // W a data frame: what the decoder has decided so far, give or
+                // take the data frame still in its memory.
+                let frames = got.len() as f64 / framing.w as f64;
+                let decided = (symbols / 2 - DEPTH) as f64 / (4 * framing.p) as f64;
+                assert!((frames - decided).abs() <= 1.0, "{case}: {frames} data frames of auxiliary bits for {decided}");
+                let bits = decoder.take_bits();
+                let wrong = sent.iter().zip(&bits).skip(23).filter(|(a, b)| a != b).count();
+                assert!(bits.len() > 100, "{case}");
+                assert_eq!(wrong, 0, "{case}: the primary channel around them");
+            }
+        }
+    }
+
     /// Symbols from an encoder of random bits, with noise at `snr_db`, and
     /// the bits.
     fn signal(p: Params, symbols: usize, snr_db: f64) -> (Vec<Complex>, Vec<bool>) {
@@ -1339,6 +1452,79 @@ mod tests {
             let wrong = sent.iter().zip(&got).skip(23).filter(|(a, b)| a != b).count();
             assert_eq!(wrong == 0, clean, "{primary} at {snr} dB: {wrong} of {} wrong", got.len());
         }
+    }
+
+    /// Coloured noise, as a linear equaliser leaves it on a line that falls
+    /// away at a band edge, at 32 dB: too much for 33 600 decided as it
+    /// comes. Precoded with the coefficients [`whitening`] finds for that
+    /// noise, and the channel put back in at the receiver, the decoder sees
+    /// the same signal with 4.4 dB less noise, and white, and decodes it
+    /// clean. Nothing decided is fed back, so nothing propagates.
+    ///
+    /// [`whitening`]: crate::v34::receiver::whitening
+    #[test]
+    fn precoding_gives_the_decoder_the_prediction_gain() {
+        let snr_db = 32.0;
+        // e(n) = w(n) + 0.8 e(n - 1): 4.4 dB of prediction gain.
+        let colour = Complex::new(0.56, 0.57);
+        let mut noise_seed = 0x7f4a_7c15_u32;
+        let mut uniform = move || {
+            noise_seed ^= noise_seed << 13;
+            noise_seed ^= noise_seed >> 17;
+            noise_seed ^= noise_seed << 5;
+            f64::from(noise_seed) / f64::from(u32::MAX)
+        };
+        let mut gauss = move || {
+            let (a, b) = (uniform().max(1e-12), uniform());
+            (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()
+        };
+        // Scaled so the coloured noise has the power `snr_db` says.
+        let sigma = 10f64.powf(-snr_db / 20.0) / 2f64.sqrt() * (1.0 - colour.norm_sqr()).sqrt();
+        let noise: Vec<Complex> = {
+            let mut last = Complex::ZERO;
+            (0..40_000)
+                .map(|_| {
+                    last = Complex::new(gauss() * sigma, gauss() * sigma) + colour * last;
+                    last
+                })
+                .collect()
+        };
+        let mut r = [Complex::ZERO; 4];
+        for (m, slot) in r.iter_mut().enumerate() {
+            let sum = (m..noise.len()).fold(Complex::ZERO, |sum, i| sum + noise[i] * noise[i - m].conj());
+            *slot = sum.scale(1.0 / noise.len() as f64);
+        }
+        let (h, gain) = crate::v34::receiver::whitening(r).expect("the noise is coloured");
+        assert!((gain - 4.4).abs() < 0.3, "{gain} dB");
+        assert!((h[0] + colour).norm_sqr() < 1e-3 && h[1].norm_sqr() < 1e-3 && h[2].norm_sqr() < 1e-3, "{h:?}");
+        let quantised = h.map(|c| ((c.re * 16384.0).round() as i16, (c.im * 16384.0).round() as i16));
+        let run = |precoding: [(i16, i16); 3]| {
+            let p = Params { precoding, ..params(SymbolRate::S3429, 33_600, Code::States16, false, false) };
+            let mut encoder = Encoder::new(p);
+            let mut channel = Channel::new(p);
+            let mut decoder = Decoder::new(channel.decoder_params());
+            let mut seed = 0x0bad_cafe_u32;
+            let mut sent = Vec::new();
+            for n in &noise[..30_000] {
+                let x = encoder.next_symbol(&mut || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    sent.push(seed & 1 == 1);
+                    seed & 1 == 1
+                });
+                decoder.feed(channel.feed(x + *n));
+            }
+            let got = decoder.take_bits();
+            let wrong = sent.iter().zip(&got).skip(23).filter(|(a, b)| a != b).count();
+            (wrong, decoder.path_cost())
+        };
+        let (plain_wrong, plain_cost) = run([(0, 0); 3]);
+        let (precoded_wrong, precoded_cost) = run(quantised);
+        assert!(plain_wrong > 0, "33 600 came through 32 dB of coloured noise unprecoded");
+        assert_eq!(precoded_wrong, 0, "precoded: {precoded_wrong} wrong");
+        let less = 10.0 * (plain_cost / precoded_cost).log10();
+        assert!(less > 3.0, "the decoder's noise came down {less:.1} dB");
     }
 
     #[test]

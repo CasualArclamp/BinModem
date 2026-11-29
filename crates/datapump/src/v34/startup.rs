@@ -126,6 +126,8 @@ pub struct Modem {
     left_for: usize,
     worse_looks: u32,
     trace: (f64, f64, f64, usize),
+    /// What each phase 4's MP asks of the far end's transmitter.
+    asks: training::Asks,
 }
 
 impl Modem {
@@ -167,6 +169,7 @@ impl Modem {
             left_for: 0,
             worse_looks: 0,
             trace: (0.0, 0.0, 0.0, 0),
+            asks: training::Asks::from_env(),
         }
     }
 
@@ -437,6 +440,39 @@ impl Modem {
     }
 
     /// Phases 3 and 4, once phase 2 is over.
+    /// What this end's MPs are to ask of the far end's transmitter: the
+    /// trellis code, non-linear encoding and shaping (see [`training::Asks`]).
+    pub fn asks(&self) -> training::Asks {
+        self.asks
+    }
+
+    pub fn set_asks(&mut self, asks: training::Asks) {
+        self.asks = asks;
+        if let Some(training) = self.training.as_mut() {
+            training.set_asks(asks);
+        }
+    }
+
+    /// Bytes for the 200 bit/s auxiliary channel, once data mode carries
+    /// it: both MPs enabling it, which this end's does when its asks say so
+    /// (see [`training::AuxiliaryBytes`] for the framing). Bytes given before
+    /// phases 3 and 4 have begun are dropped.
+    pub fn send_auxiliary_bytes(&mut self, bytes: &[u8]) {
+        if let Some(training) = self.training.as_mut() {
+            training.send_auxiliary_bytes(bytes);
+        }
+    }
+
+    /// The far end's auxiliary channel bytes, taken.
+    pub fn take_auxiliary_bytes(&mut self) -> Vec<u8> {
+        self.training.as_mut().map(training::Modem::take_auxiliary_bytes).unwrap_or_default()
+    }
+
+    /// Whether data mode is carrying the auxiliary channel.
+    pub fn has_auxiliary(&self) -> bool {
+        self.training.as_ref().is_some_and(training::Modem::has_auxiliary)
+    }
+
     pub fn training(&self) -> Option<&training::Modem> {
         self.training.as_ref()
     }
@@ -626,7 +662,11 @@ impl Modem {
             return out;
         }
         if self.phase2.status() == phase2::Status::Done {
-            self.training = self.settings().map(|settings| training::Modem::new(settings, self.fs));
+            self.training = self.settings().map(|settings| {
+                let mut training = training::Modem::new(settings, self.fs);
+                training.set_asks(self.asks);
+                training
+            });
             self.reached_phase4 = false;
             self.reached_data = false;
         }
@@ -727,8 +767,9 @@ mod tests {
                 after += 1;
                 at_call.extend(caller.take_bits());
                 at_answer.extend(answerer.take_bits());
-                // The scope's constellation: 1408 points, minimum shaping.
-                assert_eq!(caller.constellation_size(), Some(1408));
+                // The scope's constellation: 1664 points, the expanded
+                // shaping each end's MP asks for (Table 10, 33 600 at 3429).
+                assert_eq!(caller.constellation_size(), Some(1664));
                 assert!(caller.constellation_peak().is_some_and(|p| (1.3..2.0).contains(&p)), "{:?}", caller.constellation_peak());
                 if after > (0.5 * FS) as usize {
                     break;
@@ -736,6 +777,67 @@ mod tests {
             }
         }
         assert!(sent, "never connected: {} and {}", caller.phase(), answerer.phase());
+        let contains = |haystack: &[bool], needle: &[bool]| haystack.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(&at_answer, &from_call), "call to answer lost ({} bits)", at_answer.len());
+        assert!(contains(&at_call, &from_answer), "answer to call lost ({} bits)", at_call.len());
+    }
+
+    /// A line with gain rather than loss: each end reads the other's L2
+    /// louder than its own signal, asks in INFO1c or INFO1a for the far
+    /// transmitter to come down by the excess, and the far transmitter sends
+    /// phases 3 and 4 and data mode that much lower. Data crosses both ways
+    /// all the same.
+    #[test]
+    fn a_loud_line_has_each_end_reduce_its_power_as_the_other_asks() {
+        // 4.1 dB of gain each way: five whole decibels over.
+        let gain = 1.6;
+        let delay = (0.030 * FS) as usize;
+        let mut caller = Modem::new(Role::Call, FS);
+        let mut answerer = Modem::new(Role::Answer, FS);
+        let mut to_answer: std::collections::VecDeque<f64> = std::iter::repeat_n(0.0, delay).collect();
+        let mut to_call: std::collections::VecDeque<f64> = std::iter::repeat_n(0.0, delay).collect();
+        let from_call: Vec<bool> = (0..3000).map(|i| (i * 37 + 11) % 7 < 3).collect();
+        let from_answer: Vec<bool> = (0..3000).map(|i| (i * 13 + 5) % 5 < 2).collect();
+        let (mut at_call, mut at_answer) = (Vec::new(), Vec::new());
+        let (mut call_power, mut answer_power, mut n) = (0.0, 0.0, 0usize);
+        let mut sent = false;
+        let mut after = 0;
+        for _ in 0..(25.0 * FS) as usize {
+            let out_call = caller.step(to_call.pop_front().unwrap() * gain);
+            let out_answer = answerer.step(to_answer.pop_front().unwrap() * gain);
+            to_answer.push_back(out_call);
+            to_call.push_back(out_answer);
+            let up = |m: &Modem| matches!(m.status(), Status::Connected { .. });
+            if up(&caller) && up(&answerer) {
+                if !sent {
+                    caller.take_bits();
+                    answerer.take_bits();
+                    caller.send_bits(&from_call);
+                    answerer.send_bits(&from_answer);
+                    sent = true;
+                }
+                after += 1;
+                at_call.extend(caller.take_bits());
+                at_answer.extend(answerer.take_bits());
+                call_power += out_call * out_call;
+                answer_power += out_answer * out_answer;
+                n += 1;
+                if after > (0.5 * FS) as usize {
+                    break;
+                }
+            }
+        }
+        assert!(sent, "never connected: {} and {}", caller.phase(), answerer.phase());
+        // Each end asked the other for 5 dB, and each transmitter took it.
+        let (call, answer) = (caller.training().unwrap(), answerer.training().unwrap());
+        assert_eq!(call.settings().power_reduction, 5);
+        assert_eq!(answer.settings().power_reduction, 5);
+        let want = std::f64::consts::FRAC_1_SQRT_2 * 10f64.powf(-5.0 / 20.0);
+        for (who, power) in [("call", call_power), ("answer", answer_power)] {
+            let rms = (power / n as f64).sqrt();
+            let off = 20.0 * (rms / want).log10();
+            assert!(off.abs() < 0.5, "the {who} end's data mode left at {rms:.3} rms, {off:+.2} dB from {want:.3}");
+        }
         let contains = |haystack: &[bool], needle: &[bool]| haystack.windows(needle.len()).any(|w| w == needle);
         assert!(contains(&at_answer, &from_call), "call to answer lost ({} bits)", at_answer.len());
         assert!(contains(&at_call, &from_answer), "answer to call lost ({} bits)", at_call.len());

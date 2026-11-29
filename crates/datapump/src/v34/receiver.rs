@@ -147,6 +147,47 @@ const FREQUENCY_GAIN: f64 = 4e-4;
 const TIMING_GAIN: f64 = 0.01;
 const DRIFT_GAIN: f64 = 1.25e-5;
 
+/// The decisions' errors kept for [`Receiver::noise_prediction`]: about a
+/// third of a second, which phase 4's TRN has time for once the receiver is
+/// trained.
+const NOISE_KEPT: usize = 1024;
+
+/// The fewest errors [`Receiver::noise_prediction`] works from.
+pub const NOISE_LEAST: usize = 256;
+
+/// The precoding coefficients for the noise a linear equaliser leaves: h(1),
+/// h(2) and h(3) of 9.6.2 such that e(n) + h(1) e(n - 1) + h(2) e(n - 2) +
+/// h(3) e(n - 3) is white, by the Levinson-Durbin recursion on the errors'
+/// autocorrelation. With them, the prediction gain in decibels: how much
+/// less noise there is after the whitening than before it.
+///
+/// `r` is r(0) to r(3), r(m) the mean of e(n) times the conjugate of
+/// e(n - m). None if r(0) is zero or the recursion is unstable.
+pub fn whitening(r: [Complex; 4]) -> Option<([Complex; 3], f64)> {
+    let mut a: Vec<Complex> = Vec::new();
+    let mut energy = r[0].re;
+    if energy <= 0.0 {
+        return None;
+    }
+    for m in 1..=3 {
+        let mut sum = r[m];
+        for (j, aj) in a.iter().enumerate() {
+            sum += *aj * r[m - 1 - j];
+        }
+        let k = sum.scale(-1.0 / energy);
+        if k.norm_sqr() >= 1.0 {
+            return None;
+        }
+        let before = a.clone();
+        for (j, aj) in a.iter_mut().enumerate() {
+            *aj += k * before[m - 2 - j].conj();
+        }
+        a.push(k);
+        energy *= 1.0 - k.norm_sqr();
+    }
+    Some(([a[0], a[1], a[2]], 10.0 * (r[0].re / energy.max(1e-30)).log10()))
+}
+
 /// What the decisions that keep the loops going are made against.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Slicer {
@@ -433,6 +474,35 @@ enum Hunted {
     Reversal(u64),
 }
 
+/// The nearest point to `z` with the far end's precoding allowed for: the
+/// channel `h` put in from `past`, the last three symbols as they were taken
+/// to have been sent, newest first, which this moves on by one. The point,
+/// and where it would have arrived. See [`Receiver::set_precoded_grid`].
+fn precoded_decision(slicer: Slicer, h: &[Complex; 3], past: &mut [Complex; 3], z: Complex) -> (Point, Complex) {
+    let (scale, limit, warp) = match slicer {
+        Slicer::Grid { scale, limit } => (scale, limit, None),
+        Slicer::BentGrid { scale, limit, warp } => (scale, limit, Some(warp)),
+        Slicer::Points(_) => return slicer.decide(z),
+    };
+    let arrived = z.scale(scale);
+    let flat = warp.map_or(arrived, |warp| warp.unbend(arrived));
+    let mut added = Complex::ZERO;
+    for (x, c) in past.iter().zip(h.iter()) {
+        added += *x * *c;
+    }
+    // The precoder moves a point by as much as it takes off, to the
+    // nearest 2w: with coefficients of a quarter and symbols forty units
+    // out that is ten units, and more than `limit` has room for.
+    let reach = h.iter().map(|c| c.re.abs() + c.im.abs()).sum::<f64>() * f64::from(limit);
+    let limit = limit + 2 * (reach / 2.0).ceil() as i32;
+    let odd = |v: f64| (2 * ((v - 1.0) / 2.0).round() as i32 + 1).clamp(-limit, limit);
+    let y = flat + added;
+    let point = (odd(y.re), odd(y.im));
+    let sent = Complex::new(f64::from(point.0), f64::from(point.1)) - added;
+    *past = [sent, past[0], past[1]];
+    (point, warp.map_or(sent, |warp| warp.bend(sent)).scale(1.0 / scale))
+}
+
 /// The far end's signal, one end of phases 3 and 4.
 #[derive(Debug, Clone)]
 pub struct Receiver {
@@ -501,6 +571,9 @@ pub struct Receiver {
     /// copies of the loops as they were while the signal was being followed.
     timed: f64,
     earlier: VecDeque<Loops>,
+    /// The decisions' errors at the equaliser's output, newest last, while
+    /// they were trusted: for [`Self::noise_prediction`].
+    noise: VecDeque<Complex>,
 }
 
 /// The loops at one symbol, for putting back.
@@ -575,6 +648,7 @@ impl Receiver {
             power: 0.0,
             timed: 0.0,
             earlier: VecDeque::new(),
+            noise: VecDeque::with_capacity(NOISE_KEPT),
         }
     }
 
@@ -585,6 +659,41 @@ impl Receiver {
     /// Look for S and the change to S-bar.
     pub fn hunt(&mut self) {
         self.mode = Mode3::Hunting(Hunt::default());
+        self.noise.clear();
+    }
+
+    /// The precoding coefficients that would whiten the noise this
+    /// equaliser leaves, and the prediction gain they give in decibels (see
+    /// [`whitening`]), from the errors of the last [`NOISE_KEPT`] decisions.
+    /// None until there are [`NOISE_LEAST`] of them.
+    ///
+    /// The equaliser here is linear, and makes the channel flat. Where the
+    /// line falls away at an edge of the band it lifts the noise there with
+    /// the signal, and the noise it leaves is coloured: each error says
+    /// something about the next. The far end's precoder, given these
+    /// coefficients, takes off each symbol what that colouring adds, and the
+    /// trellis decoder sees what is left -- white noise of less power -- with
+    /// no decisions fed back (9.6.2).
+    /// The decisions' errors kept for [`Self::noise_prediction`].
+    pub fn noise_kept(&self) -> usize {
+        self.noise.len()
+    }
+
+    pub fn noise_prediction(&self) -> Option<([Complex; 3], f64)> {
+        let n = self.noise.len();
+        if n < NOISE_LEAST {
+            return None;
+        }
+        let e: Vec<Complex> = self.noise.iter().copied().collect();
+        let mut r = [Complex::ZERO; 4];
+        for (m, slot) in r.iter_mut().enumerate() {
+            let mut sum = Complex::ZERO;
+            for i in m..n {
+                sum += e[i] * e[i - m].conj();
+            }
+            *slot = sum.scale(1.0 / n as f64);
+        }
+        whitening(r)
     }
 
     /// Hunt from half-symbol sample `from`: through the samples already kept,
@@ -693,32 +802,27 @@ impl Receiver {
     /// The nearest point to `z` and where it would have arrived, by the
     /// slicer, or with the far end's precoding allowed for.
     fn decide_tracked(&mut self, z: Complex) -> (Point, Complex) {
-        let (scale, limit, warp) = match self.slicer {
-            Slicer::Grid { scale, limit } => (scale, limit, None),
-            Slicer::BentGrid { scale, limit, warp } => (scale, limit, Some(warp)),
-            Slicer::Points(_) => return self.slicer.decide(z),
-        };
-        let Some((h, past)) = self.precoded.as_mut() else {
-            return self.slicer.decide(z);
-        };
-        let arrived = z.scale(scale);
-        let flat = warp.map_or(arrived, |warp| warp.unbend(arrived));
-        let mut added = Complex::ZERO;
-        for (x, c) in past.iter().zip(h.iter()) {
-            added += *x * *c;
+        let slicer = self.slicer;
+        match self.precoded.as_mut() {
+            Some((h, past)) => precoded_decision(slicer, h, past, z),
+            None => slicer.decide(z),
         }
-        // The precoder moves a point by as much as it takes off, to the
-        // nearest 2w: with coefficients of a quarter and symbols forty units
-        // out that is ten units, and more than `limit` has room for.
-        let reach = h.iter().map(|c| c.re.abs() + c.im.abs()).sum::<f64>() * f64::from(limit);
-        let limit = limit + 2 * (reach / 2.0).ceil() as i32;
-        let odd = |v: f64| (2 * ((v - 1.0) / 2.0).round() as i32 + 1).clamp(-limit, limit);
-        let y = flat + added;
-        let point = (odd(y.re), odd(y.im));
-        let sent = Complex::new(f64::from(point.0), f64::from(point.1)) - added;
-        *past = [sent, past[0], past[1]];
-        (point, warp.map_or(sent, |warp| warp.bend(sent)).scale(1.0 / scale))
     }
+
+    /// What [`Self::decide_tracked`] would make of `zs` in turn, from a
+    /// precoding memory of nothing: the targets, and how many at the start
+    /// are to be passed over while that memory fills. For a resync, which
+    /// reads a window of symbols at a timing it is only trying out.
+    fn targets(&self, zs: &[Complex]) -> (Vec<Complex>, usize) {
+        match self.precoded {
+            Some((h, _)) => {
+                let mut past = [Complex::ZERO; 3];
+                (zs.iter().map(|z| precoded_decision(self.slicer, &h, &mut past, *z).1).collect(), 3)
+            }
+            None => (zs.iter().map(|z| self.slicer.decide(*z).1).collect(), 0),
+        }
+    }
+
 
     /// The same, for a far end that uses non-linear encoding (9.7): decided
     /// with the bend taken out (see [`Slicer::BentGrid`]). With no bend, the
@@ -1123,6 +1227,10 @@ impl Receiver {
         }
         self.rotation += self.turn;
         if self.lost.is_none() && squared < doubtful {
+            if self.noise.len() == NOISE_KEPT {
+                self.noise.pop_front();
+            }
+            self.noise.push_back(e);
             // The equaliser learns in its own frame, before the carrier is
             // taken out.
             let energy: f64 = row.iter().map(|x| x.norm_sqr()).sum::<f64>() + 1e-9;
@@ -1220,14 +1328,22 @@ impl Receiver {
                 (0..count).map(|m| receiver.interpolate(start_time + m as f64 * half + moved)).collect::<Option<_>>()?;
             Some((0..DENSE_WINDOW).map(|j| apply(&receiver.taps, &read[2 * j + 1..2 * j + 2 + 2 * REACH])).collect())
         };
+        // Decided in turn, so that a far end's precoding is allowed for as
+        // data mode allows for it: each symbol on its own is no point of the
+        // grid then, and every timing would look as wrong as every other.
         let mse = |outputs: &[Complex], c: Complex| {
-            outputs.iter().map(|y| (*y * c - self.slicer.decide(*y * c).1).norm_sqr()).sum::<f64>() / outputs.len() as f64
+            let turned: Vec<Complex> = outputs.iter().map(|y| *y * c).collect();
+            let (targets, skip) = self.targets(&turned);
+            let pairs = turned.iter().zip(&targets).skip(skip);
+            pairs.clone().map(|(z, t)| (*z - *t).norm_sqr()).sum::<f64>() / pairs.count().max(1) as f64
         };
         // Gain and phase, least squares against the decisions, a few rounds.
         let fit = |outputs: &[Complex], mut c: Complex| {
             for _ in 0..4 {
-                let (num, den) = outputs.iter().fold((Complex::ZERO, 0.0), |(num, den), y| {
-                    (num + self.slicer.decide(*y * c).1 * y.conj(), den + y.norm_sqr())
+                let turned: Vec<Complex> = outputs.iter().map(|y| *y * c).collect();
+                let (targets, skip) = self.targets(&turned);
+                let (num, den) = outputs.iter().zip(&targets).skip(skip).fold((Complex::ZERO, 0.0), |(num, den), (y, t)| {
+                    (num + *t * y.conj(), den + y.norm_sqr())
                 });
                 if den > 0.0 {
                     c = num.scale(1.0 / den);
@@ -1490,6 +1606,43 @@ fn bessel_i0(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whitening_filter_undoes_known_colourings() {
+        // An autoregression of order two, e(n) = w(n) - a1 e(n - 1) - a2
+        // e(n - 2), has exactly a1 and a2 for its whitening filter, nothing
+        // for h(3), and a prediction gain of r(0) over w's power. Its
+        // autocorrelation by the Yule-Walker equations.
+        let (a1, a2) = (Complex::new(-0.9, 0.3), Complex::new(0.4, -0.1));
+        let mut seed = 0x2468_ace1_u32;
+        let mut u = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f64::from(seed) / f64::from(u32::MAX) - 0.5
+        };
+        let n = 200_000;
+        let mut e = vec![Complex::ZERO; n];
+        let mut w_power = 0.0;
+        for i in 2..n {
+            let w = Complex::new(u(), u());
+            w_power += w.norm_sqr();
+            e[i] = w - a1 * e[i - 1] - a2 * e[i - 2];
+        }
+        let mut r = [Complex::ZERO; 4];
+        for (m, slot) in r.iter_mut().enumerate() {
+            let sum = (m..n).fold(Complex::ZERO, |sum, i| sum + e[i] * e[i - m].conj());
+            *slot = sum.scale(1.0 / n as f64);
+        }
+        let (h, gain) = whitening(r).expect("coloured");
+        assert!((h[0] - a1).norm_sqr() < 1e-4 && (h[1] - a2).norm_sqr() < 1e-4 && h[2].norm_sqr() < 1e-4, "{h:?}");
+        let want = 10.0 * (r[0].re / (w_power / n as f64)).log10();
+        assert!((gain - want).abs() < 0.1, "{gain} dB, not {want}");
+        // White noise: nothing to gain, and nothing to whiten.
+        let (h, gain) = whitening([Complex::ONE, Complex::ZERO, Complex::ZERO, Complex::ZERO]).unwrap();
+        assert!(h.iter().all(|c| c.norm_sqr() == 0.0) && gain.abs() < 1e-12);
+        assert!(whitening([Complex::ZERO; 4]).is_none());
+    }
     use crate::v34::data::{Decoder, Encoder, Params};
     use crate::v34::dpsk;
     use crate::v34::frame::Framing;
