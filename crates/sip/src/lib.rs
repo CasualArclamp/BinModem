@@ -26,8 +26,12 @@
 //! - [`rtp`], [`jitter`]: RFC 3550 -- the packets, and the small amount of
 //!   patience needed to put them back in order.
 //! - [`g711`]: ITU-T G.711 -- the samples themselves.
-//! - [`ua`]: the user agent: registration, dialogs, transactions, a call.
+//! - [`ua`]: the user agent: registration, dialogs, transactions, a call,
+//!   and the re-INVITE that changes a fax call to T.38 (T.38 Annex D).
 //! - [`media`]: the RTP socket, and the rate conversion to the modem's rate.
+//! - [`udptl`]: T.38 clause 9.1 and Annex C -- the fax packets over UDP,
+//!   with redundancy or parity. The IFP packets inside are the fax crate's
+//!   (`fax::t38`).
 //! - [`line`]: all of it behind the same two methods `line::Duplex` offers, so
 //!   the thing above does not have to know which kind of line it has got.
 //!
@@ -37,10 +41,9 @@
 //! anyway, and encrypting the first hop would hide nothing worth hiding while
 //! making every capture unreadable. No ICE, no STUN: a trunk with symmetric
 //! RTP and rport gets through the ordinary home router, which is the case that
-//! exists here. No codec but G.711, ever -- see [`g711`] for why. T.38 is
-//! meant, and is not here yet; [`sdp`] recognises an `image/udptl` offer so
-//! that a far end asking for one is declined politely rather than confusing
-//! the call.
+//! exists here. No codec but G.711, ever -- see [`g711`] for why. A fax can
+//! leave G.711 for T.38 over UDPTL, which is not a codec but the fax
+//! procedure itself in packets; T.38 over RTP or TCP is not here.
 
 pub mod account;
 pub mod auth;
@@ -54,6 +57,7 @@ pub mod rand;
 pub mod rtp;
 pub mod sdp;
 pub mod ua;
+pub mod udptl;
 pub mod upnp;
 pub mod uri;
 

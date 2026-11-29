@@ -98,8 +98,11 @@ and UDP or TCP. Thus you can set up a trunk without an edit to a file.
 Call types `ATD` at the terminal and does not go around the terminal. Thus
 only one path places a call, and you can watch it.
 
-T.38 is not there yet. BinModem declines a far end that asks for T.38. The
-call stays on G.711, where the fax modulations already work.
+The SIP caller also does T.38 fax over UDPTL. During a fax call, BinModem
+sends a re-INVITE to T.38 when it hears the fax tones of the far end. It also
+accepts the same re-INVITE from the far end. If the far end refuses, the call
+stays on G.711, where the fax modulations also work. The transcript shows
+each step. [Fax](fax.md#t38) gives the detail and the limits.
 
 The SIP caller was compiled and tested against a fake trunk. That trunk
 challenges, refuses, retransmits and renegotiates. Since 2026-09-23 it also

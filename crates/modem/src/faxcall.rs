@@ -21,6 +21,13 @@
 //! which channel it wants ([`Line`]'s `V34*` words) and hands over bits. What
 //! this join does there is map the one onto the other (`plan.md` 10.1), and
 //! keep to the rule that the modem is never given a bit it will not send.
+//!
+//! A call on a SIP line can leave all of that behind. When this end hears
+//! the far end's fax tones on G.711 audio, it says so ([`FaxCall::t38_wanted`]),
+//! the line asks for T.38 by re-INVITE (T.38 D.2.2.4), and once the two ends
+//! agree, [`FaxCall::start_t38`] puts the same T.30 call on IFP packets with
+//! no modulation at all: [`fax::t38::Terminal`] in place of the pumps. If
+//! the far end refuses, nothing changes, and the fax goes on as audio.
 
 use datapump::v34::halfduplex::{self, Event, State};
 use datapump::v34::phase2::{Role as V34Role, Status as Phase2Status};
@@ -31,6 +38,7 @@ use fax::call::{Call, Line, Phase, Role, Speed};
 use fax::coding::Coding;
 use fax::page::{Page, Resolution};
 use fax::t30::Modulation;
+use fax::t38::{Ifp, Syntax, Terminal};
 
 /// Which page carrier a speed calls for, and at which of its rates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,7 +321,118 @@ pub struct FaxCall {
     far_menu: Option<v8::Menu>,
     /// The joint menu V.8 settled, once it has.
     joint_menu: Option<v8::Menu>,
+    /// Listening for the far end's fax tones on audio, which is what starts
+    /// a change to T.38.
+    ear: FaxEar,
+    /// The call on T.38, once it has changed to it.
+    t38: Option<T38>,
     fs: f64,
+}
+
+/// The call on T.38: the terminal that stands in for the pumps, the ASN.1
+/// form the two ends agreed (T.38 clause 5), and the packets made and not
+/// yet taken.
+#[derive(Debug)]
+struct T38 {
+    terminal: Terminal,
+    syntax: Syntax,
+    out: Vec<Vec<u8>>,
+    /// Packets from the far end that would not decode.
+    malformed: u64,
+}
+
+/// How long CNG has to be heard before it counts. It is on for half a second
+/// (T.30 5.1.1), so a quarter of a second of it is the tone and not a click.
+const FAX_TONE_HEARD: f64 = 0.25;
+
+/// How many HDLC flags in a row are the preamble of a DIS. The preamble is a
+/// second of them (T.30 5.3.1), 37 at 300 bit/s; eight is a quarter of a
+/// second, and no tone or voice makes eight flags.
+const FLAGS_HEARD: u32 = 8;
+
+/// The quietest tone that counts: -40 dB from full scale, well under the
+/// level a fax sends at even down the window's drive of a tenth.
+const FAX_TONE_FLOOR: f64 = 0.01;
+
+/// How much of what is on the line has to be the tone: its amplitude
+/// against the amplitude of a sine with the line's mean level. A voice
+/// spreads over the band and comes nowhere near.
+const FAX_TONE_SHARE: f64 = 0.5;
+
+/// The far end's fax tones, heard on audio.
+///
+/// The end that answered listens for CNG, 1100 Hz (T.30 5.1.1). The end
+/// that dialled listens for the HDLC flags of the DIS on V.21 (T.30 5.3.1)
+/// and not for CED: CED starts the moment the call is answered, and an end
+/// that asked for T.38 on it would cross the answering end's re-INVITE. The
+/// flags come three seconds later. The V.21 receiver's carrier is no help
+/// for this: 2100 Hz is near enough to channel 2 to raise it.
+#[derive(Debug)]
+struct FaxEar {
+    tone: v21::ToneDetector,
+    /// The mean of the line's magnitude, for the share of it the tone has.
+    mean: f64,
+    smoothing: f64,
+    /// Seconds the tone has been there without a break.
+    run: f64,
+    /// The last eight V.21 bits, the first in the low bit as HDLC sends
+    /// them, the bits since the last flag, and the flags in a row.
+    shift: u8,
+    since_flag: u32,
+    flags: u32,
+    heard: bool,
+}
+
+impl FaxEar {
+    fn new(fs: f64) -> Self {
+        Self {
+            tone: v21::ToneDetector::new(v21::CNG, fs),
+            mean: 0.0,
+            // The same 30 ms the tone detector smooths over.
+            smoothing: 1.0 - (-1.0 / (0.030 * fs)).exp(),
+            run: 0.0,
+            shift: 0,
+            since_flag: 0,
+            flags: 0,
+            heard: false,
+        }
+    }
+
+    /// One sample, for the end that answered: CNG.
+    fn hear(&mut self, input: f64, step: f64) {
+        if self.heard {
+            return;
+        }
+        self.tone.feed(input);
+        self.mean += (input.abs() - self.mean) * self.smoothing;
+        // A sine of amplitude A has a mean magnitude of 2A/pi.
+        let line = self.mean * std::f64::consts::FRAC_PI_2;
+        let tone = self.tone.amplitude();
+        let present = tone > FAX_TONE_FLOOR && tone > FAX_TONE_SHARE * line;
+        self.run = if present { self.run + step } else { 0.0 };
+        if self.run >= FAX_TONE_HEARD {
+            self.heard = true;
+        }
+    }
+
+    /// One bit off V.21, for the end that dialled: the flags of the DIS.
+    fn flag_bit(&mut self, bit: bool) {
+        if self.heard {
+            return;
+        }
+        self.shift = self.shift >> 1 | if bit { 0x80 } else { 0 };
+        self.since_flag += 1;
+        if self.shift == 0x7E {
+            // A flag eight bits after the last one is the next in a row.
+            self.flags = if self.since_flag == 8 { self.flags + 1 } else { 1 };
+            self.since_flag = 0;
+            if self.flags >= FLAGS_HEARD {
+                self.heard = true;
+            }
+        } else if self.since_flag > 8 {
+            self.flags = 0;
+        }
+    }
 }
 
 impl FaxCall {
@@ -360,6 +479,8 @@ impl FaxCall {
             v34_drained: 0,
             far_menu: None,
             joint_menu: None,
+            ear: FaxEar::new(fs),
+            t38: None,
             fs,
         };
         this.start_v8();
@@ -779,6 +900,66 @@ impl FaxCall {
         self.call.take_exchange()
     }
 
+    // ---- T.38 ------------------------------------------------------------
+
+    /// Whether this end has heard the far end's fax tones on audio and is
+    /// still on audio: the moment to ask a SIP line for T.38.
+    ///
+    /// Never for a call that offers V.34: Super G3 over T.38 is version 3's
+    /// V.34 relay (T.38 clause 10), which is not done here, so such a call
+    /// stays on audio, where V.34 works.
+    pub fn t38_wanted(&self) -> bool {
+        self.ear.heard && self.t38_possible()
+    }
+
+    /// Whether this call can go over T.38 now: not on T.38 already, not a
+    /// call that offers V.34, and not over.
+    pub fn t38_possible(&self) -> bool {
+        self.t38.is_none() && !self.v34_offered && self.v34.is_none() && !self.call.phase().is_over()
+    }
+
+    /// Whether the call is on T.38.
+    pub fn on_t38(&self) -> bool {
+        self.t38.is_some()
+    }
+
+    /// Put the call on T.38, in the ASN.1 form of `version` (T.38 clause 5).
+    ///
+    /// T.30 goes on where it was. Whatever burst was going out as audio is
+    /// cut, as a line that drops for a moment cuts it, and T.30's own
+    /// repetitions (5.4.2) send it again over T.38.
+    pub fn start_t38(&mut self, version: u8) {
+        if !self.t38_possible() {
+            return;
+        }
+        // V.8 has nothing to do on T.38: it was listening for a call menu,
+        // and none comes as a packet here.
+        self.v8 = None;
+        self.line = Line::Quiet;
+        self.t38 = Some(T38 { terminal: Terminal::new(self.fs), syntax: Syntax::of_version(version), out: Vec::new(), malformed: 0 });
+    }
+
+    /// An IFP packet from the far end.
+    pub fn give_ifp(&mut self, octets: &[u8]) {
+        let Some(t38) = self.t38.as_mut() else { return };
+        match Ifp::decode(octets, t38.syntax) {
+            Ok(packet) => t38.terminal.receive(&mut self.call, &packet),
+            // T.38 7.2.1 has a receiver abort the session on a packet that
+            // makes no sense; one lost packet costs a fax less than that.
+            Err(_) => t38.malformed += 1,
+        }
+    }
+
+    /// The IFP packets made since this was last asked, encoded.
+    pub fn take_ifp(&mut self) -> Vec<Vec<u8>> {
+        self.t38.as_mut().map(|t| std::mem::take(&mut t.out)).unwrap_or_default()
+    }
+
+    /// What the T.38 terminal has counted, once the call is on T.38.
+    pub fn t38_counts(&self) -> Option<fax::t38::Counts> {
+        self.t38.as_ref().map(|t| t.terminal.counts())
+    }
+
     /// Whether anything of the far end's is on the line.
     pub fn carrier(&self) -> bool {
         if let Some(HalfDuplex::Modem(modem)) = self.v34.as_ref() {
@@ -1063,6 +1244,22 @@ impl FaxCall {
 
     /// One sample in, one sample out.
     pub fn step(&mut self, input: f64) -> f64 {
+        if let Some(t38) = self.t38.as_mut() {
+            // No signal at all: the line's samples are silence by the clock
+            // (sip::Line), and the call's bits go as packets.
+            t38.terminal.step(&mut self.call);
+            for packet in t38.terminal.take() {
+                // An encoding fails only for a value the agreed form has not
+                // got, and the terminal sends none of those.
+                if let Ok(octets) = packet.encode(t38.syntax) {
+                    t38.out.push(octets);
+                }
+            }
+            return 0.0;
+        }
+        if self.v34.is_none() && self.call.role() == Role::Answerer {
+            self.ear.hear(input, 1.0 / self.fs);
+        }
         if self.v34_trouble.is_some() {
             // The modem gave up and took the line with it: nothing more is
             // sent or heard, and the call is failed (see `phase`).
@@ -1502,6 +1699,9 @@ impl FaxCall {
             Line::Quiet | Line::Listen | Line::CallingTone => {
                 if let Some(bit) = self.control_rx.feed(input) {
                     self.call.control_bit(bit);
+                    if self.call.role() == Role::Caller {
+                        self.ear.flag_bit(bit);
+                    }
                 }
                 self.call.set_control_carrier(self.control_rx.carrier());
             }
@@ -1691,6 +1891,55 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn the_answering_end_hears_cng_and_wants_t38() {
+        let mut call = FaxCall::answer(FS, "1");
+        let mut cng = v21::Tone::new(v21::CNG, FS);
+        // A tenth of full scale, as the window and modem-sip drive the line.
+        for _ in 0..(FS * 0.45) as usize {
+            call.step(cng.next_sample() * 0.1);
+        }
+        assert!(call.t38_wanted(), "half a second of CNG went unheard");
+        call.start_t38(2);
+        assert!(call.on_t38() && !call.t38_wanted());
+    }
+
+    #[test]
+    fn ced_is_not_the_calling_tone_and_the_calling_end_waits_for_flags() {
+        let mut answerer = FaxCall::answer(FS, "1");
+        let mut ced = v21::Tone::new(v21::CED, FS);
+        for _ in 0..FS as usize {
+            answerer.step(ced.next_sample() * 0.1);
+        }
+        assert!(!answerer.t38_wanted(), "CED was taken for CNG");
+
+        // The calling end hears what an answering end sends: three seconds of
+        // CED, then the flags of the DIS.
+        let mut caller = FaxCall::originate(FS, "2", None);
+        let mut far = FaxCall::answer(FS, "1");
+        let mut wanted_at = None;
+        let mut heard = 0.0;
+        for i in 0..(FS * 5.0) as usize {
+            caller.step(heard);
+            heard = far.step(0.0) * 0.1;
+            if wanted_at.is_none() && caller.t38_wanted() {
+                wanted_at = Some(i as f64 / FS);
+            }
+        }
+        let at = wanted_at.expect("the flags of the DIS went unheard");
+        assert!(at > 3.0, "the calling end asked for T.38 at {at:.2} s, before the flags");
+    }
+
+    #[test]
+    fn a_v34_call_never_asks_for_t38() {
+        let mut call = FaxCall::answer(FS, "1").with_v34(true);
+        let mut cng = v21::Tone::new(v21::CNG, FS);
+        for _ in 0..(FS * 0.45) as usize {
+            call.step(cng.next_sample() * 0.1);
+        }
+        assert!(!call.t38_wanted() && !call.t38_possible());
     }
 
     #[test]

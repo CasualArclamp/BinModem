@@ -2040,6 +2040,9 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
             if modem.take_answer_request() || session.take_answer_call() {
                 sip.answer();
             }
+            // A fax call that hears fax tones asks for T.38 (T.38 Annex D),
+            // and once the call is on T.38 its packets go this way.
+            modem.serve_t38(sip);
             // A call on its way out is not a call the modem should still be
             // waiting on, which is what `is_a_call` decides: cancelling and
             // hanging up are both states a call leaves by and never comes

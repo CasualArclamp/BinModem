@@ -94,6 +94,13 @@ pub struct Account {
     /// Which transport the SIP messages themselves travel over. The media
     /// never changes: RTP is UDP whatever this says.
     pub transport: Transport,
+    /// Whether a fax call may change from G.711 audio to T.38 (T.38 Annex
+    /// D): this end sends a re-INVITE for it when it hears fax tones, and
+    /// accepts one from the far end. With it off, a fax goes as audio.
+    pub t38: bool,
+    /// The UDPTL error correction this end offers (`a=T38FaxUdpEC`, Table
+    /// D.2/T.38).
+    pub t38_ec: crate::udptl::ErrorCorrection,
 }
 
 /// How SIP messages reach the trunk. RFC 3261 18, and 7.5 for the framing
@@ -171,6 +178,8 @@ impl Default for Account {
             rtp_port: 0,
             ptime_ms: 20,
             transport: Transport::Udp,
+            t38: true,
+            t38_ec: crate::udptl::ErrorCorrection::Redundancy,
         }
     }
 }
@@ -256,6 +265,19 @@ impl Account {
             "local_port" => self.local_port = parse_number(value, key, number)?,
             "rtp_port" => self.rtp_port = parse_number(value, key, number)?,
             "ptime_ms" => self.ptime_ms = parse_number(value, key, number)?,
+            "t38" => self.t38 = parse_yes_no(value, key, number)?,
+            "t38_ec" => {
+                self.t38_ec = match value.trim().to_ascii_lowercase().as_str() {
+                    "none" => crate::udptl::ErrorCorrection::None,
+                    "redundancy" => crate::udptl::ErrorCorrection::Redundancy,
+                    "fec" => crate::udptl::ErrorCorrection::Fec,
+                    _ => {
+                        return Err(format!(
+                            "line {number}: \"t38_ec\" wants none, redundancy or fec, not \"{value}\""
+                        ));
+                    }
+                };
+            }
             "transport" => {
                 self.transport = Transport::parse(value).ok_or_else(|| {
                     format!("line {number}: \"transport\" wants udp or tcp, not \"{value}\"")
@@ -265,8 +287,8 @@ impl Account {
                 return Err(format!(
                     "line {number}: \"{key}\" is not a setting this understands. The settings are \
                      registrar, domain, username, auth_username, password, display, \
-                     outbound_proxy, register, expires, laws, linear, local_port, rtp_port, ptime_ms \
-                     and transport"
+                     outbound_proxy, register, expires, laws, linear, local_port, rtp_port, ptime_ms, \
+                     transport, t38 and t38_ec"
                 ));
             }
         }
@@ -444,6 +466,17 @@ impl Account {
             }
             if account.transport != fallback.transport {
                 line("transport", &account.transport.to_string().to_ascii_lowercase());
+            }
+            if account.t38 != fallback.t38 {
+                line("t38", if account.t38 { "yes" } else { "no" });
+            }
+            if account.t38_ec != fallback.t38_ec {
+                let ec = match account.t38_ec {
+                    crate::udptl::ErrorCorrection::None => "none",
+                    crate::udptl::ErrorCorrection::Redundancy => "redundancy",
+                    crate::udptl::ErrorCorrection::Fec => "fec",
+                };
+                line("t38_ec", ec);
             }
         }
         out

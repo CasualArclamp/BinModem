@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 
 use crate::account::Account;
 use crate::media::{Media, Stats};
-use crate::sdp::{Direction, Negotiated};
+use crate::sdp::{Direction, Negotiated, NegotiatedT38};
 use crate::ua::{Agent, Event, Status};
+use crate::udptl;
 
 /// How long [`Progress::last_error`] goes on saying what went wrong.
 pub const ERROR_SHOWN: Duration = Duration::from_secs(3);
@@ -111,6 +112,33 @@ pub struct Line {
     /// does, and what came of asking for them.
     upnp: Option<crate::upnp::Mapping>,
     upnp_said: Option<String>,
+    /// The UDPTL socket for T.38, open from the start so that its port can
+    /// go in an answer at once.
+    udptl: Mutex<udptl::Socket>,
+    /// The T.38 session in force, when the call has changed to one, and the
+    /// clock that steps the modem while it is: see [`Line::receive`].
+    fax: Mutex<Option<FaxClock>>,
+    /// Whether this call's change to T.38 was refused, so that it is not
+    /// asked for again and the fax goes on as audio.
+    fax_refused: AtomicBool,
+    /// Whether the agent has been asked for T.38 on this call already: the
+    /// loop above asks on every turn once the tones are heard.
+    fax_asked: AtomicBool,
+    modem_rate: f64,
+}
+
+/// A T.38 session, and the samples of time handed to the modem since it
+/// began.
+///
+/// Over T.38 no audio arrives, and the modem is clocked by what arrives.
+/// The fax engine still keeps T.30's timers by its samples, so this line
+/// hands it silence at the modem's rate, by the wall clock, for as long as
+/// the session lasts.
+#[derive(Debug)]
+struct FaxClock {
+    negotiated: NegotiatedT38,
+    since: Instant,
+    given: u64,
 }
 
 impl Line {
@@ -123,6 +151,9 @@ impl Line {
     pub fn open(account: Account, modem_rate: f64) -> Result<Self, String> {
         let mut account = account;
         let media = Media::open(account.rtp_port, modem_rate)?;
+        // Two above the RTP port when that is fixed, as the port after RTCP's
+        // would be; any free port otherwise.
+        let udptl = udptl::Socket::open(if account.rtp_port == 0 { 0 } else { account.rtp_port.wrapping_add(2) })?;
         let name = account.name.clone();
         // The router is asked before the agent starts, since what it says
         // its outside address is goes into everything the agent sends. A
@@ -130,7 +161,7 @@ impl Line {
         // works wherever no router is in the way.
         let (mut upnp, mut upnp_said) = (None, None);
         if account.upnp {
-            match crate::upnp::Mapping::open(&[account.local_port, media.local_port()]) {
+            match crate::upnp::Mapping::open(&[account.local_port, media.local_port(), udptl.local_port()]) {
                 Ok(mapping) => {
                     upnp_said = Some(format!(
                         "UPnP: the router forwards UDP {} and {} to {}; the far end reaches this one at {}:{}",
@@ -146,7 +177,7 @@ impl Line {
                 Err(why) => upnp_said = Some(format!("{why}. Calls on this network still work")),
             }
         }
-        let agent = Agent::start(account, media.local_port())?;
+        let agent = Agent::start_with_fax(account, media.local_port(), udptl.local_port())?;
         Ok(Self {
             agent,
             media,
@@ -156,6 +187,11 @@ impl Line {
             account: name,
             upnp,
             upnp_said,
+            udptl: Mutex::new(udptl),
+            fax: Mutex::new(None),
+            fax_refused: AtomicBool::new(false),
+            fax_asked: AtomicBool::new(false),
+            modem_rate,
         })
     }
 
@@ -184,6 +220,7 @@ impl Line {
     pub fn hang_up(&self) {
         self.agent.hang_up();
         self.media.disconnect();
+        self.stop_fax();
         // The next call on this line starts able to talk. A hold that was
         // never taken off before the call ended would otherwise leave the
         // transmitter shut for the call after it, which is a silent line with
@@ -195,20 +232,118 @@ impl Line {
         self.agent.register(on);
     }
 
-    /// Whether audio is flowing: the modem's idea of carrier, near enough.
+    /// Whether audio is flowing, or a T.38 session in its place: the modem's
+    /// idea of carrier, near enough.
     pub fn up(&self) -> bool {
-        self.media.connected()
+        self.media.connected() || self.t38().is_some()
     }
 
-    /// Everything the far end has sent, at the modem's rate.
+    /// Everything the far end has sent, at the modem's rate. Silence by the
+    /// clock while the call is on T.38 (see [`FaxClock`]).
     pub fn receive(&self, into: &mut Vec<f32>) {
+        if self.fax_silence(into) {
+            return;
+        }
         self.media.receive(into);
     }
 
     /// The same, and beside it what arrived at the network's own 8000 Hz
     /// (see [`Media::receive_both`]).
     pub fn receive_both(&self, into: &mut Vec<f32>, network: &mut Vec<f32>) {
+        if self.fax_silence(into) {
+            return;
+        }
         self.media.receive_both(into, Some(network));
+    }
+
+    /// While a T.38 session is up: the samples of silence the clock owes
+    /// the modem since the last call, and true.
+    fn fax_silence(&self, into: &mut Vec<f32>) -> bool {
+        let Ok(mut fax) = self.fax.lock() else { return false };
+        let Some(clock) = fax.as_mut() else { return false };
+        let due = (clock.since.elapsed().as_secs_f64() * self.modem_rate) as u64;
+        // A loop that stalled for longer than a fifth of a second does not
+        // get it back all at once: the fax engine's timers would jump.
+        let owed = due.saturating_sub(clock.given).min((self.modem_rate * 0.2) as u64);
+        clock.given = due;
+        into.extend(std::iter::repeat_n(0.0, owed as usize));
+        true
+    }
+
+    // ---- T.38 ------------------------------------------------------------
+
+    /// Say whether the modem is on a fax call. A far end's re-INVITE to T.38
+    /// is accepted only while it is.
+    pub fn set_fax(&self, on: bool) {
+        self.agent.set_fax_ready(on);
+    }
+
+    /// Ask the far end to change the call to T.38 (T.38 D.2.2.4). Once per
+    /// call: after a refusal the fax goes on as audio and this does nothing.
+    pub fn want_t38(&self) {
+        if !self.fax_refused.load(Ordering::Relaxed)
+            && self.t38().is_none()
+            && !self.fax_asked.swap(true, Ordering::Relaxed)
+        {
+            self.agent.want_fax();
+        }
+    }
+
+    /// The T.38 session in force, if the call has changed to one.
+    pub fn t38(&self) -> Option<NegotiatedT38> {
+        self.fax.lock().ok().and_then(|f| f.as_ref().map(|c| c.negotiated.clone()))
+    }
+
+    /// Whether this call's change to T.38 was refused or went unanswered.
+    pub fn t38_refused(&self) -> bool {
+        self.fax_refused.load(Ordering::Relaxed)
+    }
+
+    /// Send one IFP packet (T.38 clause 7) in a UDPTL datagram.
+    pub fn send_ifp(&self, ifp: &[u8]) {
+        if let Ok(mut socket) = self.udptl.lock() {
+            socket.send(ifp);
+        }
+    }
+
+    /// The IFP packets that have arrived, in order.
+    pub fn receive_ifp(&self) -> Vec<Vec<u8>> {
+        self.udptl.lock().map(|mut s| s.receive()).unwrap_or_default()
+    }
+
+    /// What the UDPTL receiver has counted.
+    pub fn t38_counts(&self) -> udptl::ReceiveCounts {
+        self.udptl.lock().map(|s| s.counts()).unwrap_or_default()
+    }
+
+    fn start_fax(&self, negotiated: &NegotiatedT38) -> Result<SocketAddr, String> {
+        let remote = resolve_media(&negotiated.address, negotiated.port)?;
+        let mut fax = self.fax.lock().map_err(|_| "the T.38 state is poisoned".to_owned())?;
+        if let Some(clock) = fax.as_mut()
+            && clock.negotiated.address == negotiated.address
+            && clock.negotiated.port == negotiated.port
+        {
+            // The same session described again: a refresh, not a new one.
+            // Starting the sequence numbers again would lose packets.
+            clock.negotiated = negotiated.clone();
+            return Ok(remote);
+        }
+        self.media.disconnect();
+        if let Ok(mut socket) = self.udptl.lock() {
+            socket.start(remote, negotiated.error_correction, negotiated.far_max_datagram);
+        }
+        *fax = Some(FaxClock { negotiated: negotiated.clone(), since: Instant::now(), given: 0 });
+        Ok(remote)
+    }
+
+    fn stop_fax(&self) {
+        self.fax_asked.store(false, Ordering::Relaxed);
+        if let Ok(mut fax) = self.fax.lock() {
+            *fax = None;
+        }
+        if let Ok(mut socket) = self.udptl.lock() {
+            socket.stop();
+        }
     }
 
     /// And what the modem has to say.
@@ -220,7 +355,8 @@ impl Line {
     /// the moment the hold is taken off. Stopping the packets instead would
     /// win nothing and could cost the rest of the call.
     pub fn transmit(&self, samples: &[f32]) {
-        if !self.sending.load(Ordering::Relaxed) {
+        // On T.38 there is no audio to send: the fax goes as packets.
+        if !self.sending.load(Ordering::Relaxed) || self.t38().is_some() {
             return;
         }
         self.media.transmit(samples);
@@ -230,7 +366,7 @@ impl Line {
     /// rate conversion: a digital modem's codewords (see
     /// [`Media::transmit_exact`]).
     pub fn transmit_exact(&self, levels: &[f32]) {
-        if !self.sending.load(Ordering::Relaxed) {
+        if !self.sending.load(Ordering::Relaxed) || self.t38().is_some() {
             return;
         }
         self.media.transmit_exact(levels);
@@ -336,6 +472,25 @@ impl Line {
                     self.sending.store(true, Ordering::Relaxed);
                     said.push(format!("sip: the call ended: {reason}"));
                     said.extend(self.closing_report());
+                    self.stop_fax();
+                    self.fax_refused.store(false, Ordering::Relaxed);
+                }
+                Event::Fax(negotiated) => match self.start_fax(&negotiated) {
+                    Ok(remote) => said.push(format!(
+                        "sip: the call is now T.38 fax, UDPTL with {remote}, version {}, {}",
+                        negotiated.version,
+                        negotiated.error_correction.token()
+                    )),
+                    Err(e) => {
+                        let text = format!("sip: the call changed to T.38 but UDPTL could not start: {e}");
+                        self.remember_error(&text);
+                        said.push(text);
+                        self.hang_up();
+                    }
+                },
+                Event::FaxRefused { reason } => {
+                    self.fax_refused.store(true, Ordering::Relaxed);
+                    said.push(format!("sip: no T.38 ({reason}); the fax goes on as audio"));
                 }
                 Event::Failed { code, reason } => {
                     // Only if the failure was about the call the media is
@@ -348,6 +503,8 @@ impl Line {
                     if !crate::ua::state::is_a_call(&self.agent.status().call) {
                         self.media.disconnect();
                         self.sending.store(true, Ordering::Relaxed);
+                        self.stop_fax();
+                        self.fax_refused.store(false, Ordering::Relaxed);
                     }
                     let text = if code == 0 {
                         // Not a status code: nothing came back to carry one,
@@ -377,14 +534,22 @@ impl Line {
     /// one with a hundred concealed octets failed in the network. Saying so at
     /// the end of every call saves working it out afterwards from a capture.
     fn closing_report(&self) -> Vec<String> {
+        let mut said = Vec::new();
+        if self.t38().is_some() {
+            let c = self.t38_counts();
+            said.push(format!(
+                "sip: T.38: {} datagrams in, {} packets rebuilt from redundancy or parity, {} lost, {} duplicates",
+                c.datagrams, c.recovered, c.lost, c.duplicates
+            ));
+        }
         let stats = self.media.stats();
         if stats.packets_received == 0 && stats.packets_sent == 0 {
-            return Vec::new();
+            return said;
         }
-        let mut said = vec![format!(
+        said.push(format!(
             "sip: {} packets in, {} out",
             stats.packets_received, stats.packets_sent
-        )];
+        ));
         if stats.jitter.lost > 0 || stats.jitter.concealed > 0 {
             said.push(format!(
                 "sip: {} packets lost, {} samples of silence handed to the modem",
@@ -498,6 +663,9 @@ impl Line {
     }
 
     fn start_media(&self, negotiated: &Negotiated) -> Result<SocketAddr, String> {
+        // A description of audio after T.38 is the call going back to audio:
+        // the UDPTL session ends here.
+        self.stop_fax();
         let remote = resolve_media(&negotiated.address, negotiated.port)?;
         if negotiated.linear {
             self.media.connect_linear(

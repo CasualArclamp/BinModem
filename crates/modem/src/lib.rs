@@ -4478,6 +4478,40 @@ impl Modem {
         self.fax.as_ref().or(self.fax_result.as_ref())
     }
 
+    /// Join a fax call to a SIP line's T.38 (T.38 Annex D). Called once round
+    /// the line loop, beside the samples.
+    ///
+    /// It tells the line whether a far end's change to T.38 may be accepted,
+    /// asks for one when the fax call has heard fax tones, and once the line
+    /// is on T.38 passes the IFP packets both ways. The samples go on as
+    /// before: on T.38 the line hands over silence by the clock, and the fax
+    /// call keeps T.30's timers by it.
+    pub fn serve_t38(&mut self, line: &sip::Line) {
+        let Some(fax) = self.fax.as_mut() else {
+            line.set_fax(false);
+            return;
+        };
+        line.set_fax(fax.t38_possible() || fax.on_t38());
+        match line.t38() {
+            None => {
+                if fax.t38_wanted() {
+                    line.want_t38();
+                }
+            }
+            Some(session) => {
+                if !fax.on_t38() {
+                    fax.start_t38(session.version);
+                }
+                for packet in line.receive_ifp() {
+                    fax.give_ifp(&packet);
+                }
+            }
+        }
+        for packet in fax.take_ifp() {
+            line.send_ifp(&packet);
+        }
+    }
+
     /// A page a fax call received, with its number in the call, handed over
     /// once and then gone.
     pub fn take_received_page(&mut self) -> Option<(usize, fax::page::Page)> {

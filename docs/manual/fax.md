@@ -87,3 +87,78 @@ To send:
 Colour is tested between two BinModem ends in loopback, not with a real colour
 fax machine.
 [The colour fax specification](../design/colour-fax/spec.md) lists the clauses.
+
+## T.38
+
+On a SIP call, a fax can change from G.711 audio to T.38. T.38 sends the T.30
+frames and the page data as packets, with no modulation. Thus loss and jitter
+in the network cannot damage a modem signal.
+
+The change occurs as T.38 Annex D gives it:
+
+1. The call starts as G.711 audio, as every SIP call does.
+2. The answering end hears the calling tone (CNG, 1100 Hz) of the far end.
+   The calling end hears the V.21 flags of the DIS.
+3. The end that hears its tone first sends a re-INVITE. The re-INVITE has one
+   `m=image` line with UDPTL and `t38`.
+4. The far end accepts. Then both ends send IFP packets in UDPTL datagrams.
+   The T.30 call continues from the point where it was.
+
+BinModem also accepts a re-INVITE to T.38 from the far end, but only during a
+fax call. If the far end refuses T.38, the call stays on audio. The fax then
+goes on V.17, V.29 or V.27 ter, as before.
+
+The T.30 engine connects directly to the IFP indicators and data:
+
+- A V.21 frame or an ECM frame goes as `hdlc-data` and `hdlc-fcs-OK`.
+- A page without ECM, and the training check, go as `t4-non-ecm-data`.
+- The tones go as the `cng` and `ced` indicators. Each burst starts with the
+  indicator of its signal, for example `v21-preamble` or
+  `v17-14400-long-training`.
+- The packets leave at the bit rate of the modulation that they replace. Thus
+  a gateway at the far end gets the data at the rate that it expects.
+
+What BinModem supports:
+
+- The IFP packet in both ASN.1 forms of T.38 Annex A: the 1998 form (version
+  0) and the 2002 form (version 1 and higher). BinModem offers version 2. If
+  the far end answers with a lower version, BinModem uses that version.
+- UDPTL with redundancy, or with the parity FEC of T.38 Annex C. The receiver
+  rebuilds a lost packet from either. It puts packets back in order, and it
+  waits 100 ms for a gap to fill.
+- The rate management `transferredTCF` (T.38 clause 8.2): the training check
+  goes across. BinModem refuses `localTCF`.
+- The SDP attributes `T38FaxVersion`, `T38MaxBitRate`, `T38FaxRateManagement`,
+  `T38FaxMaxBuffer`, `T38FaxMaxDatagram` and `T38FaxUdpEC`. No datagram from
+  BinModem is larger than the `T38FaxMaxDatagram` of the far end.
+
+Two settings in `sip.txt` control T.38 for an account:
+
+- `t38 = no` turns T.38 off. Then a fax always goes as audio.
+- `t38_ec = none`, `redundancy` or `fec` sets the error correction that
+  BinModem offers. The default is `redundancy`.
+
+These items are not supported:
+
+- A call that starts as T.38. BinModem refuses an INVITE that has T.38 and no
+  audio.
+- Super G3 over T.38 (the V.34 procedures of T.38 clause 10). A fax call that
+  offers V.34 stays on audio.
+- T.38 over RTP or over TCP. Only UDPTL is supported.
+
+### What is tested
+
+- Unit tests check the PER codec against the ASN.1 of T.38 Annex A and the
+  examples of clause 7.4. The expected octets come from a calculation by hand
+  with the rules of X.691.
+- Unit tests check UDPTL against Figure 8, Figure C.1 and clause C.2.2 of
+  T.38, and with lost, repeated and reordered datagrams.
+- Unit tests check the SDP against Example 1 of T.38 Annex D (Table D.3).
+- A loop test runs two BinModem ends over the SIP stack. The call starts as
+  audio and changes to T.38. Then three pages go across with ECM at 14 400,
+  and each page arrives exactly as it left.
+- A second loop test turns T.38 off at the answering end. That end refuses
+  the re-INVITE, and the page goes across as audio on V.17.
+
+BinModem has not yet met a real T.38 gateway or ATA. The encodings come from
+the Recommendation and not from a capture of another implementation.

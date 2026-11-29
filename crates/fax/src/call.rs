@@ -958,6 +958,13 @@ impl Call {
         self.sender.next_bit()
     }
 
+    /// Whether the high-speed burst going out is HDLC frames -- a partial
+    /// page under error correction mode (T.4 Annex A) -- and not a plain run
+    /// of bits. T.38 carries the two in different fields (Table 5/T.38).
+    pub fn fast_is_framed(&self) -> bool {
+        self.ecm && self.phase == Phase::Sending
+    }
+
     /// The next bit for the high-speed carrier, if any.
     pub fn next_fast_bit(&mut self) -> Option<bool> {
         let bit = *self.fast_out.get(self.fast_at)?;
