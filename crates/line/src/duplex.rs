@@ -67,6 +67,43 @@ const RESERVE: usize = 2048;
 /// samples reach a modem they are indistinguishable from a line.
 const SETTLE: usize = 4000;
 
+/// Which channels of a stereo card a direction uses.
+///
+/// Both, by default: a two-wire tap is mono however many channels the card
+/// has, and every channel carries the one signal. A four-wire circuit, as
+/// V.33's, has a pair for each direction, and one stereo jack can carry both:
+/// the transmit pair on one channel of the output and the receive pair on one
+/// channel of the input. `BINMODEM_LINE_OUT` and `BINMODEM_LINE_IN` set to
+/// `left` or `right` choose them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel {
+    #[default]
+    Both,
+    Left,
+    Right,
+}
+
+impl Channel {
+    /// The channel an environment variable names, or both.
+    pub fn from_env(name: &str) -> Self {
+        match std::env::var(name).map(|v| v.to_ascii_lowercase()).as_deref() {
+            Ok("left" | "l") => Self::Left,
+            Ok("right" | "r") => Self::Right,
+            _ => Self::Both,
+        }
+    }
+
+    /// The index of the channel in a frame, or None for all of them. A card
+    /// with one channel has only that one.
+    fn index(self, channels: usize) -> Option<usize> {
+        match self {
+            Self::Both => None,
+            Self::Left => Some(0),
+            Self::Right => Some(1.min(channels.saturating_sub(1))),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Counters {
     /// Input samples dropped because whatever is reading was not keeping up.
@@ -192,6 +229,8 @@ impl Duplex {
         let out_rate = out_config.sample_rate();
         let in_channels = in_config.channels() as usize;
         let out_channels = out_config.channels() as usize;
+        let listen_on = Channel::from_env("BINMODEM_LINE_IN").index(in_channels);
+        let send_on = Channel::from_env("BINMODEM_LINE_OUT").index(out_channels);
 
         let shared = Arc::new(Shared {
             incoming: Mutex::new(VecDeque::with_capacity(BUFFER)),
@@ -212,8 +251,12 @@ impl Duplex {
                     converted.clear();
                     for frame in data.chunks(in_channels) {
                         // A two-wire tap is mono however many channels the
-                        // card insists on presenting.
-                        let mono = frame.iter().sum::<f32>() / in_channels as f32;
+                        // card insists on presenting. A four-wire receive pair
+                        // is on the one channel it was given.
+                        let mono = match listen_on {
+                            Some(i) => frame.get(i).copied().unwrap_or(0.0),
+                            None => frame.iter().sum::<f32>() / in_channels as f32,
+                        };
                         down.process(f64::from(mono), &mut converted);
                     }
                     let Ok(mut queue) = capture.incoming.try_lock() else {
@@ -293,8 +336,8 @@ impl Duplex {
                     }
                     for frame in out.chunks_mut(out_channels) {
                         let s = ready.pop_front().unwrap_or(0.0) as f32;
-                        for slot in frame.iter_mut() {
-                            *slot = s;
+                        for (i, slot) in frame.iter_mut().enumerate() {
+                            *slot = if send_on.is_none_or(|on| on == i) { s } else { 0.0 };
                         }
                     }
                 },
@@ -369,5 +412,19 @@ impl Duplex {
 
     pub fn contended(&self) -> u64 {
         self.shared.counters.contended.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Channel;
+
+    #[test]
+    fn a_channel_is_its_index_in_the_frame() {
+        assert_eq!(Channel::Both.index(2), None);
+        assert_eq!(Channel::Left.index(2), Some(0));
+        assert_eq!(Channel::Right.index(2), Some(1));
+        // A mono card has its one channel whichever is asked for.
+        assert_eq!(Channel::Right.index(1), Some(0));
     }
 }

@@ -23,7 +23,7 @@ trunk.
 
 | Function | Summary |
 |---|---|
-| **Modulations** | Bell 103, Bell 212A, Bell 202, V.21, V.22, V.22bis, V.32, V.32bis, V.34 (4800 to 33600), V.90 analogue and digital modems (28000 to 56000 PCM down), U.S. Robotics x2 as a server |
+| **Modulations** | Bell 103, Bell 212A, Bell 202, V.21, V.22, V.22bis, V.32, V.32bis, V.33 (four-wire), V.34 (4800 to 33600), V.90 analogue and digital modems (28000 to 56000 PCM down), U.S. Robotics x2 as a server |
 | **Negotiation** | V.8 and ANSam, and the V.25 answer tone |
 | **Error control** | V.42 LAPM |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ) |
@@ -106,7 +106,7 @@ follow it. The session that it carried comes out as text.
 | [docs/manual/window-and-sip.md](docs/manual/window-and-sip.md) | The window and its scopes, the SIP caller and the dialler |
 | [docs/manual/review.md](docs/manual/review.md) | How to read a recording of a call between other parties |
 | [docs/manual/constellations.md](docs/manual/constellations.md) | The received constellation of every mode, over a line with noise |
-| [docs/manual/roadmap.md](docs/manual/roadmap.md) | Work in progress (V.ARC and others) and next steps (V.33, V.92) |
+| [docs/manual/roadmap.md](docs/manual/roadmap.md) | Work in progress (V.ARC and others) and next steps (V.33 on a real circuit, V.92) |
 | [docs/manual/linux.md](docs/manual/linux.md) | Build on Linux |
 | [docs/design/architecture.md](docs/design/architecture.md) | The design and the milestone ladder |
 | [docs/design/v-arc.md](docs/design/v-arc.md) | The design of V.ARC |
@@ -124,7 +124,8 @@ These items are not complete:
 
 - **x2** has not met a real x2 modem yet.
 - **T.38** is not there yet.
-- **V.33** is next.
+- **V.33** has not met a real V.33 modem or a real leased circuit yet.
+- **V.32terbo** is not there: no published document gives its signal.
 
 [docs/manual/roadmap.md](docs/manual/roadmap.md) has the detail.
 

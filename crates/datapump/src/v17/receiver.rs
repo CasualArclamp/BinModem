@@ -44,7 +44,7 @@ use dsp::qam::{Band, Constellation, Core, Heard, Options, Point, Slicer, Trainin
 
 use super::super::v32::trellis::Decoder;
 use super::super::v32::{CONSTELLATION_RMS, Scrambler};
-use super::{BAUD, CARRIER, Rate, State, Training, scrambler, segment_two};
+use super::{BAUD, CARRIER, Conditioning, Rate, State, Training, bridge_turn, scrambler, segment_two, train};
 
 /// The least level at which the far carrier is taken to be present, and the
 /// least at which it is still there: V.32's receiver's, on the same core's
@@ -155,6 +155,10 @@ struct Tables {
     /// Segment 2 of a long train, as states and at unit power.
     states: Vec<State>,
     known: Vec<Complex>,
+    /// The scrambler as segment 2 leaves it, which is the descrambler segment
+    /// 3 needs: both hold the last 23 bits on the line, and those bits are
+    /// known.
+    after_two: Scrambler,
 }
 
 fn tables() -> &'static Tables {
@@ -168,7 +172,12 @@ fn tables() -> &'static Tables {
         });
         let states = segment_two();
         let known = states.iter().map(|s| s.unit()).collect();
-        Tables { four, coded, states, known }
+        let mut conditioning = Conditioning::new();
+        for _ in 0..train::EQUALIZER {
+            conditioning.next_dibit();
+        }
+        let after_two = conditioning.into_scrambler();
+        Tables { four, coded, states, known, after_two }
     })
 }
 
@@ -181,6 +190,9 @@ fn four_label(z: Complex) -> usize {
 fn table(rate: Rate) -> Slicer {
     tables().coded[rate.bits() - 3].clone()
 }
+
+/// What reads a rate out of the bits of segment 3.
+pub type RateReader = fn(&[bool]) -> Option<Rate>;
 
 /// What the receiver is doing with the burst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +277,19 @@ pub struct Receiver {
     heard: Option<Training>,
     via: Option<Via>,
     s_offset_hz: Option<f64>,
+    /// Segment 3 of the last long train, read back: the bits after the
+    /// descrambler, the state before the next symbol, and the descrambler.
+    three: Vec<bool>,
+    three_last: Option<usize>,
+    three_descrambler: Scrambler,
+    /// What reads a rate out of segment 3, for V.33, whose rate signal is
+    /// there (8.3/V.33), and what it found the last time.
+    rate_reader: Option<RateReader>,
+    rate_read: Option<Option<Rate>>,
+    /// Symbols made in all, and how far the last one in data was from the
+    /// nearest point of the rate's constellation, at unit power.
+    made: u64,
+    miss: f64,
 }
 
 impl Receiver {
@@ -295,7 +320,69 @@ impl Receiver {
             heard: None,
             via: None,
             s_offset_hz: None,
+            three: Vec::new(),
+            three_last: None,
+            three_descrambler: scrambler(),
+            rate_reader: None,
+            rate_read: None,
+            made: 0,
+            miss: 0.0,
         }
+    }
+
+    /// Take the rate from segment 3 of each long train, by `reader`, in place
+    /// of the rate [`set_rate`](Self::set_rate) gave. V.33 puts its rate
+    /// signal where V.17 has the bridge (8.3/V.33). A segment 3 that `reader`
+    /// cannot read leaves the rate as it was, and
+    /// [`rate_read`](Self::rate_read) says so.
+    pub fn read_rate_from_segment_three(&mut self, reader: RateReader) {
+        self.rate_reader = Some(reader);
+    }
+
+    /// What the reader found in the last long train's segment 3: `None`
+    /// before one has ended, `Some(None)` if it read nothing.
+    pub fn rate_read(&self) -> Option<Option<Rate>> {
+        self.rate_read
+    }
+
+    /// Symbols made since the receiver was built: it counts up once for
+    /// each symbol, so a caller can see each one.
+    pub fn symbols_made(&self) -> u64 {
+        self.made
+    }
+
+    /// How far the last symbol in data was from the nearest point of the
+    /// rate's constellation, in the units of
+    /// [`point_spacing`](Self::point_spacing). One symbol, not an average:
+    /// what a continuous carrier needs to see a new synchronizing signal
+    /// begin within a few symbols.
+    pub fn last_miss(&self) -> f64 {
+        self.miss
+    }
+
+    /// The bits of the last long train's segment 3, descrambled.
+    pub fn segment_three(&self) -> &[bool] {
+        &self.three
+    }
+
+    /// Give up whatever burst is being followed and listen for segment 1
+    /// again, with circuit 109 left as it is.
+    ///
+    /// For a continuous carrier, as V.33's: the far end starts a new
+    /// synchronizing signal with no gap in front of it (clause 9/V.33), so
+    /// there is no silence to end the old burst.
+    pub fn listen_again(&mut self) {
+        // A new core: the old one may have been following the far signal as
+        // lost, with its timing and gain pulled about by the change, and the
+        // synchronizing signal that comes next is a long train, which teaches
+        // the line from nothing.
+        self.core = Core::new(Band::new(self.fs, BAUD, CARRIER), Options::fixed(), tables().four.clone());
+        self.taught = false;
+        self.slips = 0;
+        self.end_burst();
+        self.rate_read = None;
+        self.three.clear();
+        self.three_last = None;
     }
 
     /// Set the rate the burst about to arrive is at, which a fax receiver
@@ -355,6 +442,7 @@ impl Receiver {
             }
             self.fresh = self.fresh.saturating_sub(1);
             self.symbol += 1;
+            self.made += 1;
             self.moved_on();
             // A training asked for from the symbols themselves.
             if !self.core.is_tracking() {
@@ -546,6 +634,9 @@ impl Receiver {
 
     /// What the loops should take one symbol to be, and its bits.
     fn decide(&mut self, point: &Point) -> Complex {
+        if matches!(self.part, Part::Training { .. }) {
+            self.read_three(point.z);
+        }
         match &mut self.part {
             Part::Waiting | Part::Training { .. } => point.nearest,
             Part::Telling { kept, checked } => {
@@ -555,10 +646,38 @@ impl Receiver {
                 point.nearest
             }
             Part::Data => {
+                self.miss = (point.z - point.nearest).norm_sqr().sqrt();
                 let target = self.data(point.z);
                 if self.fresh > 0 { point.nearest } else { target.unwrap_or(point.nearest) }
             }
         }
+    }
+
+    /// One symbol of a long train's segments 2 and 3, for segment 3's bits:
+    /// each change of state is a dibit by Table 6 (Table 1B/V.33), and the
+    /// dibits are scrambled. The last symbol of segment 2 is the state the
+    /// first change is from.
+    fn read_three(&mut self, z: Complex) {
+        let last_of_two = train::EQUALIZER - 1;
+        let end = train::EQUALIZER + train::BRIDGE;
+        if self.symbol == last_of_two {
+            self.three.clear();
+            self.three_last = Some(four_label(z));
+            self.three_descrambler = tables().after_two.clone();
+            return;
+        }
+        if !(train::EQUALIZER..end).contains(&self.symbol) {
+            return;
+        }
+        let Some(last) = self.three_last else { return };
+        let label = four_label(z);
+        let turn = ((label + 4 - last) % 4) as u8;
+        let dibit = (0..4u8).find(|d| bridge_turn(*d) == turn).unwrap_or(0);
+        for bit in [dibit & 2 != 0, dibit & 1 != 0] {
+            let out = self.three_descrambler.descramble(bit);
+            self.three.push(out);
+        }
+        self.three_last = Some(label);
     }
 
     /// One symbol of segment 4 or the data through the trellis decoder: its
@@ -637,6 +756,15 @@ impl Receiver {
 
     /// Segment 4: the channel's own constellation from here on.
     fn enter_data(&mut self) {
+        if let Some(reader) = self.rate_reader
+            && self.heard == Some(Training::Long)
+        {
+            let read = reader(&self.three);
+            if let Some(rate) = read {
+                self.rate = rate;
+            }
+            self.rate_read = Some(read);
+        }
         self.core.set_slicer(table(self.rate));
         self.trellis.set_coding(self.rate.coded());
         self.fresh = FRESH;

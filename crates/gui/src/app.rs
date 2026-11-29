@@ -228,6 +228,8 @@ impl Modulation {
             13 => &[7200, 9600, 12_000, 14_400],
             // The 1986 HST: 9600 and nothing else.
             14 => &[9600],
+            // V.33 clause 3: 14 400, and 12 000 to fall back to.
+            15 => &[12_000, 14_400],
             // V.34 5.1: "2400 bit/s to 33 600 bit/s in multiples of 2400".
             _ => &[
                 2400, 4800, 7200, 9600, 12_000, 14_400, 16_800, 19_200, 21_600, 24_000, 26_400,
@@ -1143,7 +1145,7 @@ impl ScopeApp {
     ///
     /// Positions are what the rate lists, the ceilings and the default go by,
     /// so a new one goes on the end rather than where it might read best.
-    const CARRIERS: [(&'static str, &'static str); 15] = [
+    const CARRIERS: [(&'static str, &'static str); 16] = [
         ("B103", "Bell 103 - 300 bit/s"),
         ("V22B", "V.22bis - 1200 or 2400"),
         ("V32", "V.32 - 4800 or 9600"),
@@ -1185,6 +1187,10 @@ impl ScopeApp {
         (
             "HST96",
             "HST 9600 - the first Courier HST, of 1986: 9600 one way and 300 the other, with the channels swapping as the traffic does. Only another HST modem answers it",
+        ),
+        (
+            "V33",
+            "V.33 - 14400 or 12000 on a four-wire leased line: one pair of wires each way, no dialling, no answer tone and no echo canceller. For two sound cards wired out to in, or another V.33 modem on a leased circuit",
         ),
     ];
 
@@ -5363,7 +5369,7 @@ impl ScopeApp {
     /// A modulation and nothing else. The rate is the modem's to find: every
     /// one of these settles on the fastest the line will carry, and a ceiling
     /// set on purpose is in the Advanced window with the rest of AT+MS.
-    const MODES: [(usize, &'static str); 15] = [
+    const MODES: [(usize, &'static str); 16] = [
         (7, "V.92"),
         (5, "V.90"),
         (4, "V.34"),
@@ -5377,6 +5383,8 @@ impl ScopeApp {
         // Not a Recommendation's, and only for another of its kind.
         (13, "HST"),
         (14, "HST 9600"),
+        // A leased line, not a call.
+        (15, "V.33"),
         // Not slower than the rest: not for the same kind of line at all.
         (8, "V.ARC"),
         (9, "V.ARC/QAM"),
@@ -7366,9 +7374,11 @@ mod modulation_tests {
         assert_eq!(Modulation::rates(11), &[300, 1200]);
         assert_eq!(ScopeApp::CARRIERS[12].0, "B202");
         assert_eq!(Modulation::rates(12), &[1200]);
-        assert_eq!(ScopeApp::CARRIERS.len(), 15);
+        assert_eq!(ScopeApp::CARRIERS.len(), 16);
         assert_eq!(ScopeApp::CARRIERS[14].0, "HST96");
         assert_eq!(Modulation::rates(14), &[9600]);
+        assert_eq!(ScopeApp::CARRIERS[15].0, "V33");
+        assert_eq!(Modulation::rates(15), &[12_000, 14_400]);
     }
 
     /// The two V.32 carriers are two ceilings on one modulation, and the
