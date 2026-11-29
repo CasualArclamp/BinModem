@@ -3,8 +3,9 @@
 //!
 //! No ITU-T Recommendation describes MNP class 5. V.42 Annex A (10/96) is
 //! MNP's link layer only. What this module does comes from the published
-//! descriptions of class 5, and the details below are this implementation's
-//! where those descriptions are silent. Each such detail is named here, so
+//! descriptions of class 5 and from a Courier's firmware (supervisor 7.1.4,
+//! dated 02/25/97; addresses below are in it). The details below are this
+//! implementation's where neither says. Each such detail is named here, so
 //! that a capture from a real modem can confirm or correct it:
 //!
 //! - **Two stages.** The run-length stage goes first and its output, count
@@ -18,8 +19,9 @@
 //!   r - 2^g. Codes are therefore 4 to 10 bits long.
 //! - **Adaptation.** After each code the octet's count goes up by one, and
 //!   the octet moves up past every octet with a lower count. A count that
-//!   reaches [`MAX_COUNT`] halves all counts. At the start, the rank of an
-//!   octet is its value.
+//!   reaches [`MAX_COUNT`] halves all counts (the firmware's 0xFE, at
+//!   8000:693C). At the start, the rank of an octet is its value and every
+//!   count is zero (the firmware's tables at 8000:6864).
 //! - **Bits** go least significant first, header before body. Each frame
 //!   ends on an octet boundary, padded with 1 bits. A padding of 7 bits or
 //!   fewer cannot hold a whole code that starts with 1 bits, so the decoder
@@ -35,7 +37,7 @@ use std::collections::VecDeque;
 pub const MAX_REPEAT: u8 = 250;
 
 /// The count at which all counts are halved.
-pub const MAX_COUNT: u16 = 255;
+pub const MAX_COUNT: u16 = 0xFE;
 
 /// The longest code, in bits: a 3-bit header and a 7-bit body.
 const LONGEST_CODE: usize = 10;

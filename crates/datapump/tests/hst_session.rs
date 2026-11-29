@@ -256,3 +256,33 @@ fn when_the_line_clears_the_rate_climbs_back() {
     assert!(call.run_until(20.0, &|c| c.at_caller.len() >= 4000));
     assert!(call.at_caller == file);
 }
+
+#[test]
+fn every_forward_rate_carries_a_file_with_and_without_mnp5() {
+    // 16 800 is HST's own 256 points, from the Courier's DSP mask ROM.
+    let rates: [&'static [Rate]; 5] = [&[Rate::R7200], &[Rate::R9600], &[Rate::R12000], &[Rate::R14400], &[Rate::R16800]];
+    for rates in rates {
+        for mnp5 in [false, true] {
+            let cfg = Config { rates, mnp5, fallback: false, ..Config::default() };
+            let mut call = Call::new(cfg, cfg);
+            // Quiet enough for 16 800, which works at about 30 dB.
+            call.noise = 0.0015;
+            call.echo = 0.3;
+            assert!(call.run_until(12.0, &|c| c.answerer.is_connected() && c.caller.is_connected()), "{rates:?}: no link");
+            assert_eq!(connected(&call.answerer_events), Some(rates[0]));
+            assert_eq!(call.answerer.compressing(), mnp5);
+            assert_eq!(call.caller.compressing(), mnp5);
+            // Text, which MNP 5 shrinks, and noise, which it does not.
+            let mut file = b"HST forward channel, byte for byte. ".repeat(150);
+            file.extend(Rng(5).bytes(3000));
+            let back = b"typed on the back channel".to_vec();
+            call.answerer.send(&file);
+            call.caller.send(&back);
+            let done = call.run_until(40.0, &|c| c.at_caller.len() >= file.len() && c.at_answerer.len() >= back.len());
+            println!("{rates:?} mnp5 {mnp5}: {} of {} in {:.1} s", call.at_caller.len(), file.len(), call.seconds);
+            assert!(done, "{rates:?} mnp5 {mnp5}: did not finish");
+            assert!(call.at_caller == file, "{rates:?} mnp5 {mnp5}: corrupted");
+            assert_eq!(call.at_answerer, back, "{rates:?} mnp5 {mnp5}");
+        }
+    }
+}

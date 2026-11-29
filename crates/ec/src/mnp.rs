@@ -24,9 +24,22 @@
 //!   firmware builds it at 0x85A82 and reads it at 0x85422; the responder
 //!   keeps only the rates both ends allow.
 //!
-//! The Courier's other USR frame types (an acknowledgement variant, data
-//! with a piggybacked acknowledgement, and short data frames) are not used
-//! here; this end neither sends nor needs them.
+//! **USR's other frames**, once HST is agreed, from a later Courier's
+//! firmware (supervisor 7.1.4, 02/25/97; its receive dispatch at
+//! 8000:6143 and 8000:6163, its builder at 8000:633A):
+//!
+//! - `08 seq nr credit` + data: data with a piggybacked acknowledgement.
+//! - `03 nr credit`: an acknowledgement that asks for everything after `nr`
+//!   again (handler 8000:6277).
+//! - A short data frame of one to three octets: one header octet,
+//!   `(seq mod 16) << 4 | (8 + length)`, then the data. The receiver puts the
+//!   high bits of `seq` back from its own count (8000:66E4). The firmware
+//!   sends these only from one end, which this module takes to be the end on
+//!   the back channel ([`Link::set_short_frames`]); that is an inference.
+//!
+//! Not done: the repeat frames `seq << 4 | C` and `| D`, which the firmware's
+//! check sequence covers together with an 0xFF that is not sent, and which
+//! repeat the last short frame's data.
 //!
 //! The same link also runs as V.42's alternative procedure, Annex A of the
 //! 10/96 edition, on the other modulations ([`Flavour::AnnexA`]). The frames
@@ -99,9 +112,9 @@ pub struct Lr {
 ///
 /// Not in V.42 Annex A, which A.7.1.5.6 lets an end ignore: "the responder
 /// shall ignore all unknown parameters", and its answer then leaves the
-/// parameter out, so a far end without class 5 turns it off. The number and
-/// the bit are those of the published MNP descriptions, not verified against
-/// a real modem.
+/// parameter out, so a far end without class 5 turns it off. A Courier's
+/// firmware (supervisor 7.1.4, 02/25/97) builds `09 01 v` at 8000:5C06 with
+/// bit 0 for class 5, and the responder keeps the bits both ends set.
 pub const LR_COMPRESSION: u8 = 9;
 pub const COMPRESSION_MNP5: u8 = 0x01;
 
@@ -131,6 +144,22 @@ pub enum Frame {
     La { seq: u8, credit: u8 },
     Ln { seq: u8, code: u8 },
     Lna { seq: u8 },
+    /// USR: data with an acknowledgement of the other direction.
+    LtAck { seq: u8, nr: u8, credit: u8, data: Vec<u8> },
+    /// USR: one to three octets with the low four bits of their sequence
+    /// number.
+    Short { low: u8, data: Vec<u8> },
+    /// USR: an acknowledgement that asks for what follows it again.
+    LaAgain { seq: u8, credit: u8 },
+}
+
+/// USR's frame types (8000:6143).
+pub mod usr {
+    pub const LA_AGAIN: u8 = 3;
+    pub const LT_ACK: u8 = 8;
+    /// The low nibble of a short data frame is 8 plus its length.
+    pub const SHORT: u8 = 8;
+    pub const SHORT_MAX: usize = 3;
 }
 
 /// Which header layout frames use.
@@ -165,6 +194,17 @@ impl Frame {
     pub fn encode(&self, header: Header) -> Vec<u8> {
         use kind::*;
         match (self, header) {
+            (Frame::LtAck { seq, nr, credit, data }, _) => {
+                let mut b = vec![usr::LT_ACK, *seq, *nr, *credit];
+                b.extend(data);
+                b
+            }
+            (Frame::Short { low, data }, _) => {
+                let mut b = vec![(low & 0x0F) << 4 | (usr::SHORT + data.len() as u8)];
+                b.extend(data);
+                b
+            }
+            (Frame::LaAgain { seq, credit }, _) => vec![usr::LA_AGAIN, *seq, *credit],
             (Frame::Lt { seq, data }, Header::Fixed) => {
                 let mut b = vec![2, LT, *seq];
                 b.extend(data);
@@ -272,14 +312,24 @@ impl Frame {
         use kind::*;
         let ty = *b.first()?;
         match ty {
+            usr::LT_ACK => Some(Frame::LtAck { seq: *b.get(1)?, nr: *b.get(2)?, credit: *b.get(3)?, data: b.get(4..)?.to_vec() }),
+            usr::LA_AGAIN => Some(Frame::LaAgain { seq: *b.get(1)?, credit: *b.get(2)? }),
             LT => Some(Frame::Lt { seq: *b.get(1)?, data: b[2..].to_vec() }),
             LA => Some(Frame::La { seq: *b.get(1)?, credit: *b.get(2)? }),
             LN => Some(Frame::Ln { seq: *b.get(1)?, code: *b.get(2)? }),
             LNA => Some(Frame::Lna { seq: *b.get(1)? }),
             LD => Some(Frame::Ld { reason: b.get(1).copied().unwrap_or(0) }),
-            // A link request always goes in the standard layout.
-            _ if b.len() > 1 && b[1] == LR => Self::decode_standard(b),
-            _ => None,
+            // A link request always goes in the standard layout: its length
+            // indication, type 1, and constant parameter 1, which is 2
+            // (V.42 A.6.4.1.3). Its length indication can look like a short
+            // frame's header, so it is tried first.
+            _ if b.len() == usize::from(ty) + 1 && b.get(1) == Some(&LR) && b.get(2) == Some(&2) => Self::decode_standard(b),
+            _ => {
+                // A short data frame says its own length (8000:18D4).
+                let n = usize::from(ty & 0x0F);
+                let short = usize::from(usr::SHORT) + 1..=usize::from(usr::SHORT) + usr::SHORT_MAX;
+                (short.contains(&n) && b.len() == 1 + n - 8).then(|| Frame::Short { low: ty >> 4, data: b[1..].to_vec() })
+            }
         }
     }
 }
@@ -489,7 +539,18 @@ pub struct Link {
     /// The last frame in was an LR: an originator whose confirmation was lost
     /// answers it, and a framing layer sends that answer as it sent the first.
     heard_lr: bool,
+    /// USR: send data of three octets or fewer as short frames.
+    short_frames: bool,
+    /// USR: data came out of order, so ask for it again with an `03`; and
+    /// how long until another may go (the firmware's timer [3DE]).
+    again_due: bool,
+    again_ms: u32,
 }
+
+/// How long after one `03` another may go: the firmware loads 0x3C into its
+/// timer (8000:6410), and its timers tick at 100 per second, so 600 ms. The
+/// tick rate is an assumption.
+const AGAIN_MS: u32 = 600;
 
 impl Link {
     /// A link of V.42 Annex A's flavour: the alternative procedure.
@@ -529,7 +590,24 @@ impl Link {
             last_la: None,
             fast_retransmit: None,
             heard_lr: false,
+            short_frames: false,
+            again_due: false,
+            again_ms: 0,
         }
+    }
+
+    /// Whether USR's own frames are in use: an HST link with HST agreed.
+    fn usr(&self) -> bool {
+        self.flavour == Flavour::Hst
+            && self.tx_header == Header::Optimized
+            && self.agreed.is_some_and(|a| a.hst.is_some())
+    }
+
+    /// USR: send small data as short frames. The firmware does this from one
+    /// end only; HST's session sets it on the end that holds the back
+    /// channel.
+    pub fn set_short_frames(&mut self, on: bool) {
+        self.short_frames = on;
     }
 
     pub fn flavour(&self) -> Flavour {
@@ -668,9 +746,17 @@ impl Link {
         if self.state != State::Connected {
             return None;
         }
-        if self.ack_due {
+        let credit = self.agreed.map_or(1, |a| a.window);
+        if self.usr() && self.again_due && self.again_ms == 0 {
+            self.again_due = false;
             self.ack_due = false;
-            let credit = self.agreed.map_or(1, |a| a.window);
+            self.again_ms = AGAIN_MS;
+            return Some(self.encode(&Frame::LaAgain { seq: self.expected.wrapping_sub(1), credit }));
+        }
+        // An acknowledgement rides on new data where USR's frames allow.
+        let piggyback = self.usr() && self.ack_due && self.can_send_new();
+        if self.ack_due && !piggyback {
+            self.ack_due = false;
             return Some(self.encode(&Frame::La { seq: self.expected.wrapping_sub(1), credit }));
         }
         // A retransmission due.
@@ -698,9 +784,23 @@ impl Link {
                 self.timer_ms = 0;
             }
             self.unacked.push_back((seq, data.clone(), false));
+            if self.usr() && self.ack_due {
+                self.ack_due = false;
+                let nr = self.expected.wrapping_sub(1);
+                return Some(self.encode(&Frame::LtAck { seq, nr, credit, data }));
+            }
+            if self.usr() && self.short_frames && data.len() <= usr::SHORT_MAX {
+                return Some(self.encode(&Frame::Short { low: seq & 0x0F, data }));
+            }
             return Some(self.encode(&Frame::Lt { seq, data }));
         }
         None
+    }
+
+    fn can_send_new(&self) -> bool {
+        !self.outgoing.is_empty()
+            && self.unacked.len() < usize::from(self.credit)
+            && !self.unacked.iter().any(|(_, _, due)| *due)
     }
 
     pub fn tick(&mut self, dt_ms: u32) {
@@ -726,6 +826,7 @@ impl Link {
                 }
             }
             State::Connected => {
+                self.again_ms = self.again_ms.saturating_sub(dt_ms);
                 if !self.unacked.is_empty() {
                     self.timer_ms += dt_ms;
                     if self.timer_ms >= self.timing.retransmit_ms {
@@ -768,6 +869,31 @@ impl Link {
             Frame::Ld { reason } => self.finish(reason),
             Frame::La { seq, credit } => self.on_la(seq, credit),
             Frame::Lt { seq, data } => self.on_lt(seq, data),
+            Frame::LtAck { seq, nr, credit, data } => {
+                self.on_la(nr, credit);
+                self.on_lt(seq, data);
+            }
+            Frame::Short { low, data } => {
+                // The nearest sequence number to the one expected with these
+                // low four bits.
+                let mut seq = self.expected & 0xF0 | low & 0x0F;
+                let d = seq.wrapping_sub(self.expected) as i8;
+                if d >= 8 {
+                    seq = seq.wrapping_sub(16);
+                } else if d < -8 {
+                    seq = seq.wrapping_add(16);
+                }
+                self.on_lt(seq, data);
+            }
+            Frame::LaAgain { seq, credit } => {
+                self.on_la(seq, credit);
+                if self.state == State::Connected {
+                    for f in &mut self.unacked {
+                        f.2 = true;
+                    }
+                    self.timer_ms = 0;
+                }
+            }
             Frame::Ln { seq, code } => {
                 if self.state != State::Connected {
                     return;
@@ -899,6 +1025,9 @@ impl Link {
                 None => self.incoming.extend(data),
             }
             self.expected = self.expected.wrapping_add(1);
+        } else if seq.wrapping_sub(self.expected) < 128 {
+            // Ahead of what was expected: one went missing.
+            self.again_due = true;
         }
         self.ack_due = true;
     }
@@ -1047,6 +1176,68 @@ mod tests {
             assert!(a.is_connected() && b.is_connected(), "losing frame {lost}");
             assert_eq!(b.read(), b"after the handshake", "losing frame {lost}");
         }
+    }
+
+    #[test]
+    fn usr_frames_survive_their_layout() {
+        let frames = vec![
+            Frame::LtAck { seq: 9, nr: 3, credit: 8, data: b"piggy".to_vec() },
+            Frame::LaAgain { seq: 4, credit: 8 },
+            Frame::Short { low: 0xA, data: b"x".to_vec() },
+            Frame::Short { low: 0x1, data: b"xyz".to_vec() },
+        ];
+        for f in &frames {
+            assert_eq!(Frame::decode(&f.encode(Header::Optimized), Header::Optimized).as_ref(), Some(f), "{f:?}");
+        }
+        // 8000:66FB: the header is the low four bits of N(S), then 8 plus the
+        // length.
+        assert_eq!(Frame::Short { low: 5, data: vec![1, 2] }.encode(Header::Optimized), vec![0x5A, 1, 2]);
+        // A link request whose length indication looks like a short header
+        // is still a link request.
+        let r = Frame::Lr(Lr { compression: 1, ..lr(None) });
+        let b = r.encode(Header::Standard);
+        assert_eq!(b[0] & 0x0F, 0x0A, "{b:02x?}");
+        assert_eq!(Frame::decode(&b, Header::Optimized), Some(r));
+    }
+
+    #[test]
+    fn short_frames_and_piggybacked_acknowledgements_carry_typing() {
+        let (mut a, mut b) = pair();
+        run(&mut a, &mut b, 10, &mut |_| false);
+        a.set_short_frames(true);
+        let mut sent = Vec::new();
+        let mut seen_short = false;
+        let mut seen_piggy = false;
+        // Keystrokes one at a time from a, a file from b; lose one frame in
+        // eleven.
+        let file: Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
+        b.send_data(&file);
+        let mut n = 0;
+        for i in 0..4000 {
+            if i % 7 == 0 && sent.len() < 300 {
+                let k = b'a' + (sent.len() % 26) as u8;
+                sent.push(k);
+                a.send_data(&[k]);
+            }
+            for from_a in [true, false] {
+                let (x, y) = if from_a { (&mut a, &mut b) } else { (&mut b, &mut a) };
+                if let Some(f) = x.poll_transmit() {
+                    n += 1;
+                    if from_a {
+                        seen_short |= f[0] & 0x0F > 8;
+                    }
+                    seen_piggy |= f[0] == usr::LT_ACK;
+                    if n % 11 != 0 {
+                        y.receive(&f);
+                    }
+                }
+            }
+            a.tick(50);
+            b.tick(50);
+        }
+        assert!(seen_short && seen_piggy, "short {seen_short} piggyback {seen_piggy}");
+        assert_eq!(b.read(), sent);
+        assert_eq!(a.read(), file);
     }
 
     #[test]

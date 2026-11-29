@@ -2193,6 +2193,8 @@ impl Modem {
                 _ => "establishing",
             },
             Phase::Transparent => "none",
+            Phase::Alternative if ec.is_connected() => "connected",
+            Phase::Alternative => "establishing",
         }
     }
 
@@ -2204,6 +2206,12 @@ impl Modem {
     /// in 65536 through while it does.
     pub fn error_control_detail(&self) -> &'static str {
         match self.ec.as_ref() {
+            Some(ec) if ec.is_connected() && ec.alternative_class().is_some() => match ec.alternative_class() {
+                Some(2) => "MNP 2",
+                Some(3) => "MNP 3",
+                Some(4) => "MNP 4",
+                _ => "MNP 5",
+            },
             Some(ec) if ec.is_connected() => match ec.fcs() {
                 ec::hdlc::Fcs::Bits32 => "V.42, FCS-32",
                 ec::hdlc::Fcs::Bits16 => "V.42, FCS-16",
@@ -3115,6 +3123,18 @@ impl Modem {
                         // ends' proposals, so these are ceilings twice over.
                         stack.offer_dictionary(c.max_dict, c.max_string);
                     }
+                    // V.42's alternative procedure, MNP, where the terminal
+                    // asked for it (V.250 Table 20, `\N`, `&Q`). Last, since
+                    // MNP only starts the call at once in place of V.42.
+                    let when = match self.at.error_control.alternative(answering) {
+                        at::Alternative::Never => ec::stack::AltUse::Never,
+                        at::Alternative::Fallback => ec::stack::AltUse::Fallback,
+                        at::Alternative::Only => ec::stack::AltUse::Only,
+                    };
+                    if when != ec::stack::AltUse::Never && self.want_error_control {
+                        let offer = ec::alt::Offer { mnp5: self.at.mnp5, ..ec::alt::Offer::default() };
+                        stack = stack.with_alternative(when, offer);
+                    }
                     if std::env::var_os("V92_EC_TRACE").is_some() {
                         eprintln!("V92EC created at {:.2}s", self.call_samples as f64 / self.fs);
                     }
@@ -3181,10 +3201,11 @@ impl Modem {
         self.state = State::Data;
         self.escape.reset();
 
-        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A,
-        // which this modem does not do, so the report is between two.
+        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A:
+        // MNP.
         if self.at.config.report_error_control {
-            let kind = if self.error_controlled() { "LAPM" } else { "NONE" };
+            let mnp = self.ec.as_ref().is_some_and(|e| e.alternative_class().is_some());
+            let kind = if mnp { "ALT" } else if self.error_controlled() { "LAPM" } else { "NONE" };
             self.at.emit(ResultCode::Extended(format!("+ER: {kind}")));
         }
         // Table 29/V.250. Both are negotiated as a pair here -- both
@@ -3192,8 +3213,11 @@ impl Modem {
         // arise. It used to say V42B whenever anything was compressing,
         // V.44 included.
         if self.at.config.report_compression {
+            // MNP 5 has no value in Table 29, which leaves "other
+            // compression" out of scope; this one names it as modems did.
             let kind = match self.compression_name() {
                 Some("V.44") => "V44",
+                Some("MNP 5") => "MNP5",
                 Some(_) => "V42B",
                 None => "NONE",
             };
@@ -3561,6 +3585,13 @@ impl Modem {
                     }
                 }
             }
+        }
+        // V.42 A.7.2: an LD, or N400 used up, ends an MNP link, and "the
+        // entity shall terminate all protocol procedures and terminate the
+        // physical connection".
+        if self.ec.as_ref().is_some_and(Stack::released) {
+            self.end_call(Ended::CarrierLost);
+            return;
         }
         self.announce_connect();
 
@@ -4681,9 +4712,9 @@ impl Modem {
         // The original Courier HST of 1986: one forward rate and the slower
         // back channel, which is what it had before 14 400 and 450 came.
         let cfg = if self.at.modulation.carrier == "HST96" {
-            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, ..hst::Config::default() }
+            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, mnp5: self.at.mnp5, ..hst::Config::default() }
         } else {
-            hst::Config { rates, ..hst::Config::default() }
+            hst::Config { rates, mnp5: self.at.mnp5, ..hst::Config::default() }
         };
         self.hst = Some(hst::call::Call::new(self.fs, side, cfg));
     }

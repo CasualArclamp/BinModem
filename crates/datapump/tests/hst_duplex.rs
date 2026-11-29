@@ -126,6 +126,8 @@ fn every_forward_rate_works_alongside_the_back_channel() {
     for rate in [Rate::R7200, Rate::R9600, Rate::R12000, Rate::R14400] {
         check(16_000.0, rate, BackRate::B450, &ECHOEY);
     }
+    // 16 800 works at about 30 dB, so on a quieter line.
+    check(16_000.0, Rate::R16800, BackRate::B450, &Line { loss: 0.3, echo: 0.3, noise: 0.001 });
 }
 
 #[test]
