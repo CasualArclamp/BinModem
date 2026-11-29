@@ -2714,6 +2714,37 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                     snr_db: report.snr_db as f32,
                     trim_db: trim as f32,
                 });
+                f.v34_link = modem.v34_link_reports().map(|(ours, far)| {
+                    let figures = |r: datapump::v34::link::LinkReport| telemetry::LinkFigures {
+                        snr_db: r.snr_db as f32,
+                        band_snr_db: r.band_snr_db.map(|b| b as f32),
+                        margin_db: r.margin_db as f32,
+                        receive_rate: u32::from(r.receive_rate) * 2400,
+                        best_rate: u32::from(r.best_rate) * 2400,
+                        level_db: r.level_db as f32,
+                        clipped: u32::from(r.clipped),
+                        echo_loss_db: r.echo_loss_db.map(|db| db as f32),
+                        drift_ppm: r.drift_ppm as f32,
+                        precoding_gain_db: r.precoding_gain_db as f32,
+                        strays: u32::from(r.strays),
+                        frame_errors: u32::from(r.frame_errors),
+                        renegotiations: u32::from(r.renegotiations),
+                        retrains: u32::from(r.retrains),
+                    };
+                    let (actions, last) = modem.v34_automatic_actions();
+                    telemetry::V34Link {
+                        ours: figures(ours),
+                        far: far.map(figures),
+                        actions,
+                        last_action: match last {
+                            Some(datapump::v34::training::Action::Up) => "up",
+                            Some(datapump::v34::training::Action::Down) => "down",
+                            Some(datapump::v34::training::Action::Level(_)) => "level",
+                            None => "",
+                        },
+                        reduction_db: modem.v34_transmit_reduction(),
+                    }
+                });
                 f.tones = modem.states();
                 f.constellation_peak = modem.constellation_peak();
                 f.symbol_label = modem.shape();
