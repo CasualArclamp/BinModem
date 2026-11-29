@@ -173,9 +173,9 @@ and one table.
 |---|---|
 | **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) |
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
-| **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128 |
-| **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band |
-| **Commands** | V.250 AT: `+MS`, `+ES`, `+DS`, `+DS44`, `+ER`, `+DR`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, our own), `+++` |
+| **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128. MNP classes 2 to 4, the alternative procedure of V.42 Annex A (10/96 edition), on V.22, V.22bis, V.32, V.32bis and V.34. See [MNP](#mnp) |
+| **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band. MNP class 5 on MNP and HST links |
+| **Commands** | V.250 AT: `+MS`, `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
 | **Terminal** | ANSI/CP437 with mouse reports. Telnet (RFC 854) lets you use the terminal alone |
 | **Settings** | kept between runs, so the modem starts again in the state in which you left it |
 | **Files** | ZMODEM send and receive |
@@ -183,6 +183,47 @@ and one table.
 | **Network** | PPP (RFC 1661/1662) with LCP, PAP and CHAP, and IPCP, Van Jacobson header compression (RFC 1144), and a ping over it. A dial-in login prompt, and a login script for calls that BinModem places |
 | **Internet** | our own TCP (RFC 9293) and an HTTP/HTTPS proxy (RFC 9112): pages directly to the internet through a provider, or through a far BinModem that has it |
 | **Line** | full-duplex sound card, or a WAV to replay |
+
+## MNP
+
+LAPM stays the default. MNP runs only when the terminal asks for it:
+
+| Command | Error control |
+|---|---|
+| `\N3` or `&Q5` | V.42 first. If the far end does not answer the detection phase, MNP. Then none |
+| `\N2` or `+ES=4,4,6` | MNP only. The call ends without it |
+| `\N4` | LAPM only. The call ends without it |
+| `\N0` or `&Q6` | none, buffered |
+| `\N1` or `&Q0` | none, direct |
+| `+MNP=2`, `3` or `4` | the highest MNP class to offer. The default is 4 |
+| `%C0` to `%C3` | none, MNP 5, V.42bis, both. MNP 5 runs when both ends offer it |
+
+How it works:
+
+- A caller that hears no answer detection pattern in T400 sends an MNP link
+  request (V.42 7.2.1.2).
+- An answerer that hears no ODP looks for a link request in the bits it
+  heard. Then it waits 4 s more for one (7.2.1.3).
+- An MNP-only answerer does not answer the ODP, and does not offer LAPM in
+  V.8.
+- Class 2 uses start-stop frames: SYN DLE STX, DLE ETX and a 16-bit FCS
+  (A.3). Classes 3 and 4 use HDLC frames (A.4). Class 4 adds the optimized
+  data phase (A.6.4.1.8).
+- MNP 5 is run-length coding, then adaptive frequency coding.
+- `+ER: ALT` reports MNP. `+DR: MNP5` reports MNP 5.
+
+Tests: two BinModem ends call each other on V.22, V.22bis, V.32, V.32bis and
+V.34, in classes 2, 3, 4 and 5. The data in each direction is correct byte
+for byte.
+
+Not verified against a real MNP modem:
+
+- The start-stop FCS starts at zero and goes low octet first. Annex A does
+  not say.
+- The details of MNP 5 (code layout, run-length count, frame flush) come from
+  published descriptions and from a 1997 Courier firmware.
+- The 4 s wait of the answerer and the timers of the link request are our
+  own values.
 
 ## Portability
 

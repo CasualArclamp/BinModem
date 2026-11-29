@@ -1779,6 +1779,7 @@ impl Modem {
                 Some(s) if s.holding() == hst::Holding::Forward => "8DPSK",
                 // The forward channel is V.32bis's trellis code.
                 Some(s) => match s.points() {
+                    256 => "256TCM",
                     128 => "128TCM",
                     64 => "64TCM",
                     32 => "32TCM",
@@ -4865,7 +4866,7 @@ impl Modem {
 }
 
 /// The forward rates an HST call may offer, slowest first.
-static HST_RATES: [hst::Rate; 4] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400];
+static HST_RATES: [hst::Rate; 5] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400, hst::Rate::R16800];
 /// How long an HST call may take from going off hook to MNP being up.
 const HST_WAIT_MS: u32 = 60_000;
 /// Octets an HST call holds unacknowledged before it stops taking more from

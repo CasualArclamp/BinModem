@@ -215,7 +215,7 @@ fn a_noisy_line_still_delivers_everything() {
         for _ in 0..60_000 {
             for _ in 0..PER_MS {
                 n = n.wrapping_mul(69_069).wrapping_add(1);
-                let flip = n % 4000 == 0;
+                let flip = n.is_multiple_of(4000);
                 let (x, y) = (a.next_bit(), b.next_bit());
                 a.feed_bit(y);
                 b.feed_bit(x ^ flip);

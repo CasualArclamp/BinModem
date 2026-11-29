@@ -560,7 +560,7 @@ mod tests {
             let mut x = 99u32;
             run(&mut a, &mut b, 9600 * 30, 10, &mut |_| {
                 x = x.wrapping_mul(69_069).wrapping_add(1);
-                x % 6000 == 0
+                x.is_multiple_of(6000)
             });
             let got = b.take_received();
             assert!(got == one, "class {class}: {} of {}", got.len(), one.len());

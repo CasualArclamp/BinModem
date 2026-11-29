@@ -31,7 +31,8 @@ working notes with every address live outside this repository.
 - `ForwardTx` / `ForwardRx`: the forward channel on the existing V.17 engine,
   which is V.32bis's modulation one way with a fixed training. A tenth-order
   560 Hz high-pass guard sits on the transmitter's output and in front of the
-  receiver, to keep the two channels apart. Rates 7200 to 14 400.
+  receiver, to keep the two channels apart. Rates 7200 to 16 800 (16 800
+  since milestone 4).
 - `BackTx` / `BackRx`: the back channel from the firmware's description:
   phase-step table, scrambler 1 + x^-14 + x^-17, both speeds. The pulse
   (root-raised-cosine, 35%) and the 60-symbol preamble are this
@@ -111,15 +112,52 @@ then run `datapump::hst::call::Call`:
 
 The tone lengths are V.25's, not measured from a Courier.
 
+## Milestone 4: 16 800, MNP 5 and USR's frames
+
+These facts come from two sources outside this repository. The first is the
+Courier's DSP mask ROM. The second is a later Courier firmware: supervisor
+7.1.4, dated 02/25/97. The 06/09/95 image of the earlier milestones was not
+found again. The 1997 addresses are in the source.
+
+- **16 800.** The forward channel runs at 16 800 on HST's own 256 points. The
+  ROM has them at program word 0x0340. The ROM index is the label of this
+  repository's trellis tables with its bits in the opposite order. The ROM's
+  12 000 and 14 400 tables agree with that, point for point. At 16 800 the
+  closest two points in one trellis subset are eight times as far apart as
+  the closest two of all, as at 14 400. `v17::Rate::R16800` is the rate. Only
+  HST asks for it. The link request offers rate code 7, and the online
+  fallback climbs to it at 30 dB.
+- **MNP 5.** LR parameter 9, bit 0, offers it (`09 01 01`). The responder
+  keeps the bits that both ends set. The coder is `ec::mnp5`. Its counts
+  halve at 0xFE, as the firmware's do.
+- **USR's frames.** Once HST is agreed, the link sends and reads these:
+  - `08 seq nr credit` and data: data with a piggybacked acknowledgement.
+  - `03 nr credit`: an acknowledgement that asks for all frames after `nr`
+    again. It goes when data arrives out of order, at most once in 600 ms.
+  - A short data frame of 1 to 3 octets: one header octet,
+    `(seq mod 16) << 4 | (8 + length)`, and the data. The receiver puts back
+    the high bits of `seq` from its own count.
+  - The firmware sends short frames from one end only. This implementation
+    sends them from the end on the back channel. That is an inference.
+
+`crates/datapump/tests/hst_session.rs` carries a file at each forward rate,
+7200 to 16 800, with MNP 5 and without, byte for byte.
+`crates/datapump/tests/hst_duplex.rs` runs both channels at 16 800.
+
 ## Not yet
 
 - Interoperating with a real Courier: the forward channel's start-up is
   V.17's 1.4 s train rather than HST's (180 + 72 + 200 or 3096 symbols), its
   pulse is V.17's rather than the Courier's, and the back channel's pulse and
-  preamble are guesses. 4800 and 16 800 are missing. The handover and
-  fallback timings are this implementation's.
-- USR's other frame types (piggybacked acknowledgement, short data frames)
-  and MNP class 5 compression.
+  preamble are guesses. The handover and fallback timings are this
+  implementation's.
+- 4800. It is uncoded and differential, on four points. The V.17 engine has
+  only trellis-coded rates, so 4800 needs a path of its own in the
+  transmitter and in the receiver.
+- The repeat frames, `seq << 4 | C` and `| D`. Their check sequence covers an
+  0xFF that does not go on the line, so `ec::hdlc` cannot read them.
 - Automode on a dual-standard answer: falling back to V.32bis or V.22bis
-  behind the tone when the caller is not HST.
+  behind the tone when the caller is not HST. How a Courier selects HST on an
+  answer is not read from its firmware. This implementation does not guess
+  that start-up.
 - USR's own S-registers and `&N` link-rate commands.

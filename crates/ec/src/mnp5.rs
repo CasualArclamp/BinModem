@@ -307,7 +307,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for r in 0..=255u8 {
             let (g, body, bits) = code(r);
-            assert!(bits >= 1 && bits <= 7 && g <= 7);
+            assert!((1..=7).contains(&bits) && g <= 7);
             assert!(seen.insert((g, body)), "rank {r}");
         }
         assert_eq!(code(0), (0, 0, 1));
