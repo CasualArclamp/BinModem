@@ -216,7 +216,7 @@ mod tests {
             }
         }
         let text = String::from_utf8_lossy(&screen).into_owned();
-        assert!(text.contains("CONNECT 14400/ARQ/HST"), "{text:?}");
+        assert!(text.contains("CONNECT 16800/ARQ/HST"), "{text:?}");
         assert!(text.contains("\x1b[1;37mWWIV test board"), "the banner, colour and all: {text:?}");
         assert!(text.contains("Goodbye."), "the board's last screen before the line went: {text:?}");
         // MNP's LD hangs the caller up at once rather than after a silence.

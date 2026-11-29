@@ -973,7 +973,7 @@ mod tests {
             }
         }
         let text = String::from_utf8_lossy(&seen).into_owned();
-        assert!(text.contains("CONNECT 14400/ARQ/HST"), "{text:?}");
+        assert!(text.contains("CONNECT 16800/ARQ/HST"), "{text:?}");
         assert!(seen.ends_with(&[0xFF, 0x03]), "carrier on DCD: {seen:?}");
     }
 
