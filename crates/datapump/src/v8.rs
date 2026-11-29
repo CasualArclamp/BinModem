@@ -754,6 +754,16 @@ impl Modem {
         Pcm::pair(ours, far, self.role == Role::Calling)
     }
 
+    /// Whether the menus make a V.91 pair: b7 of the PCM category in this
+    /// end's menu and in the far end's, which from the calling end is the
+    /// joint menu and carries the category back only for a pair (6.3/V.8).
+    pub fn v91(&self) -> bool {
+        match (self.menu.pcm, self.far_menu.and_then(|m| m.pcm)) {
+            (Some(ours), Some(far)) => Pcm::v91_pair(ours, far),
+            _ => false,
+        }
+    }
+
     pub fn status(&self) -> Status {
         match self.state {
             State::Done(s) => s,

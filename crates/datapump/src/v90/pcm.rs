@@ -74,6 +74,12 @@ const PERIOD: usize = 2 * INTERVALS;
 /// Symbols of S-bar-d, between the reversal and TRN1d (8.4.4).
 const SD_BAR_SYMBOLS: usize = 48;
 
+/// x2's preamble: 22 octets sixteen times, then the first eleven of them
+/// turned over, and TRN straight after (libv90modem's
+/// `docs/history/x2-facts.md`, "Phase 3 script"; see [`crate::x2::script`]).
+const X2_PERIOD: usize = 22;
+const X2_TURNED: usize = 11;
+
 /// Symbols of TRN1d trained on: the first few left out while the line's
 /// memory of S-bar-d clears, and the rest well inside the 2040 symbols TRN1d
 /// is sent for at least (9.3.1.4) -- which 9.3.2.5 has the analogue modem
@@ -311,8 +317,9 @@ enum Stage {
     Trained,
 }
 
-/// Looks for Sd and its change to S-bar-d in half-symbol samples.
-#[derive(Debug, Clone, Default)]
+/// Looks for Sd and its change to S-bar-d in half-symbol samples -- or, for
+/// x2, for its preamble and the turn of its last eleven symbols.
+#[derive(Debug, Clone)]
 struct Hunt {
     recent: VecDeque<f64>,
     /// The last period's products with a period before, and powers.
@@ -322,22 +329,31 @@ struct Hunt {
     armed: usize,
     /// Where the match went through zero on the way down.
     crossed: Option<u64>,
+    /// The pattern's period, in half-symbol samples.
+    period: usize,
+    x2: bool,
 }
 
 impl Hunt {
-    /// Halves of Sd in a row before a reversal is looked for: eight periods.
-    const HELD: usize = 8 * PERIOD;
+    fn v90() -> Self {
+        Self { recent: VecDeque::new(), products: VecDeque::new(), held: 0, armed: 0, crossed: None, period: PERIOD, x2: false }
+    }
+
+    fn x2() -> Self {
+        Self { period: 2 * X2_PERIOD, x2: true, ..Self::v90() }
+    }
 
     /// One half-symbol sample. The index of the first sample of S-bar-d, if
     /// this is where the change is sure.
     fn feed(&mut self, half: f64, index: u64) -> Option<u64> {
+        let period = self.period;
         self.recent.push_back(half);
-        if self.recent.len() <= PERIOD {
+        if self.recent.len() <= period {
             return None;
         }
         let before = self.recent.pop_front().unwrap_or(0.0);
         self.products.push_back((half * before, half * half));
-        if self.products.len() > PERIOD {
+        if self.products.len() > period {
             self.products.pop_front();
         }
         let (together, power) = self.products.iter().fold((0.0, 0.0), |(c, p), &(x, y)| (c + x, p + y));
@@ -348,16 +364,31 @@ impl Hunt {
             self.armed = 0;
             return None;
         }
+        // Halves of the pattern in a row before a change is looked for:
+        // eight periods.
         if share > 0.7 {
             self.held += 1;
-            if self.held >= Self::HELD {
-                self.armed = PERIOD + PERIOD / 2;
+            if self.held >= 8 * period {
+                self.armed = period + period / 2;
                 self.crossed = None;
             }
             return None;
         }
         self.held = 0;
         if self.armed == 0 {
+            return None;
+        }
+        if self.x2 {
+            // Only eleven symbols of x2's preamble are turned over, half a
+            // period, and TRN follows them: the match falls from one to
+            // nothing and stays there. It is down to a quarter with 17 of
+            // the 44 halves in the window turned; where TRN starts is found
+            // to the sample later, against TRN itself.
+            if share < 0.25 {
+                self.armed = 0;
+                return Some(index.saturating_sub((3 * period / 8) as u64));
+            }
+            self.armed -= 1;
             return None;
         }
         // S-bar-d is Sd turned over, which for a pattern this symmetric is
@@ -370,7 +401,7 @@ impl Hunt {
         if share < -0.5 {
             self.armed = 0;
             let crossed = self.crossed.unwrap_or(index);
-            return Some(crossed.saturating_sub(PERIOD as u64 / 2 - 1));
+            return Some(crossed.saturating_sub(period as u64 / 2 - 1));
         }
         self.armed -= 1;
         None
@@ -538,6 +569,8 @@ pub struct Receiver {
     stage: Stage,
     heard: VecDeque<Heard>,
     uinfo: u8,
+    /// Training on x2's TRN rather than V.90's TRN1d (see [`Self::hunt_x2`]).
+    x2: bool,
 
     taps: Vec<f64>,
     feedback: Vec<f64>,
@@ -610,6 +643,7 @@ impl Receiver {
             stage: Stage::Idle,
             heard: VecDeque::new(),
             uinfo: 0,
+            x2: false,
             taps,
             feedback: vec![0.0; FEEDBACK],
             past: VecDeque::from(vec![0.0; FEEDBACK]),
@@ -639,7 +673,17 @@ impl Receiver {
     /// Listen for Sd, to train on the TRN1d of `uinfo` after it.
     pub fn hunt(&mut self, uinfo: u8) {
         self.uinfo = uinfo;
-        self.stage = Stage::Hunting(Hunt::default());
+        self.x2 = false;
+        self.stage = Stage::Hunting(Hunt::v90());
+    }
+
+    /// Listen for x2's preamble, to train on the TRN after it: GPC's
+    /// scrambled ones from state zero, a one negative, at the level of
+    /// `ucode` (x2-facts, "Phase 3 script": octet `b1` for a 0, `31` for a 1).
+    pub fn hunt_x2(&mut self, ucode: u8) {
+        self.uinfo = ucode;
+        self.x2 = true;
+        self.stage = Stage::Hunting(Hunt::x2());
     }
 
     /// Stop making symbols.
@@ -817,14 +861,17 @@ impl Receiver {
                 if let Some(at) = hunt.feed(half, index) {
                     self.heard.push_back(Heard::Reversal { at });
                     // TRN1d follows S-bar-d's 48 symbols.
-                    self.stage = Stage::Collecting { start: at + 2 * SD_BAR_SYMBOLS as u64, base: 0, tries: 0 };
+                    // TRN1d follows S-bar-d's 48 symbols; x2's TRN follows the
+                    // eleven turned-over symbols of its preamble.
+                    let gap = if self.x2 { X2_TURNED } else { SD_BAR_SYMBOLS };
+                    self.stage = Stage::Collecting { start: at + 2 * gap as u64, base: 0, tries: 0 };
                 }
             }
             Stage::Collecting { start, base, tries } => {
                 let (start, base, tries) = (*start, *base, *tries);
                 // A later stretch is looked for a slip either way of where
                 // it should be, and all of that has to have arrived.
-                let reach = if tries > 0 { 2 * COARSE_SYMBOLS as u64 } else { 0 };
+                let reach = if tries > 0 || self.x2 { 2 * COARSE_SYMBOLS as u64 } else { 0 };
                 let needed = start + 2 * base as u64 + reach + SEARCH as u64 + 2 * TRAIN_TO as u64 + REACH as u64 + 1;
                 if self.made > needed {
                     self.finish_training(start, base, tries);
@@ -859,8 +906,10 @@ impl Receiver {
     fn trn1d(&self, from: usize, to: usize) -> Vec<f64> {
         let level = ucode::level(self.law, self.uinfo);
         let mut scrambler = Scrambler::new(Mode::Call);
+        // x2 sends a scrambled one negative, V.90 positive.
+        let sign = if self.x2 { -1.0 } else { 1.0 };
         (0..to)
-            .map(|_| if scrambler.scramble(true) { level } else { -level })
+            .map(|_| if scrambler.scramble(true) { sign * level } else { -sign * level })
             .skip(from)
             .collect()
     }
@@ -964,7 +1013,7 @@ impl Receiver {
         let mut start = first + 2 * base as u64;
         // A later stretch may not be where the first was: the cut that
         // spoiled the first moved everything after it.
-        if tries > 0
+        if (tries > 0 || self.x2)
             && let Some(lag) = self.coarse(start, &self.trn1d(base, base + TRAIN_TO))
         {
             start = start.saturating_add_signed(lag);

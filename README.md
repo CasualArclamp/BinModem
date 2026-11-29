@@ -136,6 +136,9 @@ Those notes came from D-Modem, from courier-emu and from its own study of the
 server firmware. The level banks for each rate are data from the published
 numbers of D-Modem.
 
+The K56flex design note cites the K56flex facts of libv90modem, the study of
+D-Modem and a recording that Gough Lui published. No code of them is used.
+
 ## Licence
 
 GPL-3.0-or-later. The ITU-T Recommendations themselves are not redistributed
