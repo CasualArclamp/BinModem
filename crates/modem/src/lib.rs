@@ -31,6 +31,7 @@ use datapump::hst;
 use datapump::v21;
 use datapump::v22bis;
 use datapump::v32;
+use datapump::v33;
 use datapump::v34;
 use datapump::v90;
 pub use datapump::v92::memo::Recognized;
@@ -222,6 +223,9 @@ enum Pump {
     /// V.90's digital modem, answering: codewords downstream at exactly the
     /// levels the far end's encoder turns back into them, and V.34 upstream.
     V90Server(Box<v90::server::Line>),
+    /// V.33: 14 400 or 12 000 on a four-wire leased circuit, each end
+    /// sending all the time, with no echo canceller and no answer tone.
+    V33(Box<v33::Modem>),
 }
 
 impl Pump {
@@ -258,6 +262,7 @@ impl Pump {
             Self::V34(m) => m.step(line),
             Self::V90(m) => m.step(line),
             Self::V90Server(m) => m.step(line),
+            Self::V33(m) => m.step(line),
         }
     }
 
@@ -319,6 +324,12 @@ impl Pump {
                 v90::startup::Status::Retraining => Progress::Retraining,
                 v90::startup::Status::ClearedDown | v90::startup::Status::Failed(_) => Progress::Failed,
             },
+            Self::V33(m) => match m.status() {
+                v33::Status::Negotiating => Progress::Negotiating,
+                v33::Status::Connected(rate) => Progress::both_ways(rate),
+                v33::Status::Retraining => Progress::Retraining,
+                v33::Status::Failed => Progress::Failed,
+            },
         }
     }
 
@@ -334,7 +345,8 @@ impl Pump {
             Self::V90(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
             Self::V90Server(m) => m.modem().round_trip().map(|s| (s * 1000.0).round() as u32),
             Self::V22bis(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
-            Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) => None,
+            // A leased circuit has no round trip that anything measures.
+            Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) | Self::V33(_) => None,
         }
     }
 
@@ -354,6 +366,7 @@ impl Pump {
             Self::V34(m) => m.carrier(),
             Self::V90(m) => m.carrier(),
             Self::V90Server(m) => m.modem().carrier(),
+            Self::V33(m) => m.carrier(),
         }
     }
 
@@ -367,6 +380,7 @@ impl Pump {
             Self::V34(m) => m.take_bits(),
             Self::V90(m) => m.take_bits(),
             Self::V90Server(m) => m.modem_mut().take_bits(),
+            Self::V33(m) => m.take_bits(),
         }
     }
 
@@ -380,6 +394,7 @@ impl Pump {
             Self::V34(m) => m.send_bits(bits),
             Self::V90(m) => m.send_bits(bits),
             Self::V90Server(m) => m.modem_mut().send_bits(bits),
+            Self::V33(m) => m.send_bits(bits),
         }
     }
 
@@ -394,7 +409,7 @@ impl Pump {
             Self::V34(m) => m.accepts_bits(),
             Self::V90(m) => m.accepts_bits(),
             Self::V90Server(m) => m.modem().accepts_bits(),
-            Self::V22bis(_) | Self::V32(_) | Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) => true,
+            Self::V22bis(_) | Self::V32(_) | Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) | Self::V33(_) => true,
         }
     }
 
@@ -433,6 +448,7 @@ impl Pump {
             Self::V34(m) => m.pending_bits(),
             Self::V90(m) => m.pending_bits(),
             Self::V90Server(m) => m.modem().pending_bits(),
+            Self::V33(m) => m.pending_bits(),
         }
     }
 
@@ -453,6 +469,7 @@ impl Pump {
             // Upstream is V.34's, and that is what this end reads.
             Self::V90Server(m) => m.modem().constellation_point(),
             Self::Bell212(m) => m.constellation_point(),
+            Self::V33(m) => Some(m.constellation_point()),
             Self::Bell103(_) | Self::Bell202(_) => None,
         }
     }
@@ -498,6 +515,7 @@ impl Pump {
             Self::V22bis(m) => Some(m.residual_error()),
             Self::Bell212(m) => m.residual_error(),
             Self::V32(m) => Some(m.residual_error()),
+            Self::V33(m) => Some(m.residual_error()),
             // V.34 keeps its error as a power in decibels; as a distance it
             // is the root of that.
             Self::V34(m) => m.snr_db().map(|db| 10f64.powf(-db / 20.0)),
@@ -518,6 +536,7 @@ impl Pump {
     fn reception(&self) -> Option<f64> {
         match self {
             Self::V32(m) => Some(m.residual_error() / m.point_spacing()),
+            Self::V33(m) => Some(m.residual_error() / m.point_spacing()),
             Self::V22bis(_)
             | Self::Bell103(_)
             | Self::Bell212(_)
@@ -553,13 +572,14 @@ impl Pump {
             Self::V90(m) if m.is_v90() => m.points(),
             Self::V90(m) => m.v34().constellation_size().unwrap_or(2),
             Self::V90Server(m) => m.modem().constellation_size().unwrap_or(2),
+            Self::V33(m) => m.constellation_size(),
         }
     }
 
     /// Short name for the signal shape, as a faceplate would print it.
     fn shape(&self) -> &'static str {
         match self {
-            Self::V22bis(_) | Self::V32(_) => match self.states() {
+            Self::V22bis(_) | Self::V32(_) | Self::V33(_) => match self.states() {
                 // A trellis code carries one bit fewer than its alphabet
                 // suggests; the extra one is the encoder's, so the name says
                 // coded rather than a larger alphabet.
@@ -627,6 +647,7 @@ impl Pump {
             Self::V90Server(m) if m.modem().is_v92() => "V.92",
             Self::V90Server(m) if m.modem().is_v90() || m.modem().v34().training().is_none() => "V.90",
             Self::V90Server(_) => "V.34",
+            Self::V33(_) => "V.33",
         }
     }
 
@@ -642,6 +663,7 @@ impl Pump {
             Self::V34(m) => m.phase(),
             Self::V90(m) => m.phase(),
             Self::V90Server(m) => m.phase(),
+            Self::V33(m) => m.phase(),
         }
     }
 
@@ -1746,6 +1768,7 @@ impl Modem {
             Some(Pump::V90Server(m)) if m.modem().is_v92() => m.modem().constellation_peak().map_or(1.0, |peak| peak as f32),
             // Otherwise the server plots what comes up, which is V.34's.
             Some(Pump::V90Server(m)) => m.modem().constellation_peak().map_or(1.0, |peak| peak.max(1.0) as f32),
+            Some(Pump::V33(m)) if m.constellation_size() > 4 => m.constellation_peak() as f32,
             _ => 1.0,
         }
     }
@@ -1825,6 +1848,7 @@ impl Modem {
                 "B103" => "Bell 103",
                 "B212" => "Bell 212A",
                 "B202" => "Bell 202",
+                "V33" => "V.33",
                 "V21" => "V.21",
                 _ => "V.22bis",
             },
@@ -3914,7 +3938,8 @@ impl Modem {
             // answers with V.25's tone, as a V.21 modem does, rather than
             // ANSam, and nothing after V.8 has been taught to skip it.
             // Nor for the Bell modems: V.8 is for V-series ones.
-            "B103" | "V21" | "B212" | "B202" => None,
+            // Nor for V.33, which has no switched-network start-up at all.
+            "B103" | "V21" | "B212" | "B202" | "V33" => None,
             _ => Some(Modulation::V22bis),
         }) else {
             return Modulations::NONE;
@@ -4465,6 +4490,13 @@ impl Modem {
                     Role::Answering => bell103::Role::Answer,
                 };
                 Pump::Bell202(Box::new(bell202::Modem::new(hs_role, self.fs)))
+            }
+            // Both ends of a leased circuit are the same: each starts its
+            // synchronizing signal at once (clause 8/V.33), whichever of D
+            // and A put it on the line. A ceiling under 14 400 is 12 000.
+            "V33" => {
+                let most = if self.rate_range().1 >= 14_400 { v33::Rate::R14400 } else { v33::Rate::R12000 };
+                Pump::V33(Box::new(v33::Modem::new(most, self.fs)))
             }
             _ => {
                 let hs_role = match role {

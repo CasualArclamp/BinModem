@@ -41,6 +41,31 @@ bits that go through without a change is different, from one to four. The
 redundant bit gives nine decibels at each rate. That is why 14 400 fits in the
 same channel as 4800.
 
+## V.33
+
+V.33 operates at 14 400 and 12 000 on a four-wire leased circuit. Set
+`AT+MS=V33` at both ends, or select V.33 in the mode box. Then `ATD` or `ATA`
+puts each end on the line. There is no dialling and no answer tone. An end
+with a ceiling under 14 400 runs at 12 000, and the other end comes down to
+it.
+
+V.33 uses the symbols, the trellis code and the training of V.17. Only
+segment 3 of the training is different: it carries the rate signal. Each end
+sends all the time, and each end sends a new synchronizing signal when
+clause 9 says so.
+
+V.33 has no echo canceller. Each direction needs its own path: two virtual
+cables, two sound cards, or one channel of a stereo jack for each direction
+(`BINMODEM_LINE_OUT` and `BINMODEM_LINE_IN`).
+
+Two BinModems on a pair of virtual cables connect at each rate. They carry
+data both ways with no incorrect octet at 28 dB of noise at 14 400 and 25 dB
+at 12 000. The modem tests run V.42 over the line. The datapump tests carry
+the bits with nothing over them. A retrain from either end connects both
+ends again. V.33 has not met a real V.33 modem or a real leased circuit. The
+multiplexer of clause 10 is not done. See
+[docs/design/v33.md](../design/v33.md).
+
 ## V.34
 
 V.34 works on real calls. Through a VoIP trunk to real modems it has connected
@@ -140,7 +165,7 @@ and one table.
 
 | | |
 |---|---|
-| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) |
+| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.33 (12000/14400, four-wire leased circuit), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) |
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
 | **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128 |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band |
