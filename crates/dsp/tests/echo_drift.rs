@@ -681,3 +681,117 @@ fn a_line_that_does_not_drift_is_cancelled_as_well_as_ever() {
     );
     assert_eq!(jumps, 0);
 }
+
+/// A SIP trunk as on live calls to NIST: no near echo, and the far hybrid's
+/// reflection a second back, 21 dB under the far modem.
+struct Trunk {
+    sent: Qam,
+    far: Qam,
+    history: VecDeque<f64>,
+    /// Samples back the echo is, and how loud.
+    delay: usize,
+    level: f64,
+}
+
+impl Trunk {
+    const ROUND_TRIP: usize = 16_000;
+
+    fn new() -> Self {
+        Self {
+            sent: Qam::new(0x2545_f491_4f6c_dd1d),
+            far: Qam::new(0x9e37_79b9_7f4a_7c15),
+            history: VecDeque::from(vec![0.0; Self::ROUND_TRIP + 2_000]),
+            delay: Self::ROUND_TRIP,
+            level: 0.09,
+        }
+    }
+
+    /// What goes out, what the far modem sends, and the echo, this sample.
+    fn step(&mut self, far_talks: bool) -> (f64, f64, f64) {
+        let x = self.sent.next();
+        self.history.pop_back();
+        self.history.push_front(x);
+        let far = if far_talks { self.far.next() } else { 0.0 };
+        (x, far, self.level * self.history[self.delay])
+    }
+
+    /// A canceller as V.32 has it on this line once training is over: the
+    /// far taps placed and learned with the far end silent, and following
+    /// only the echo's jumps.
+    fn trained(&mut self) -> EchoCanceller {
+        let mut ec = EchoCanceller::new(64, 0.25);
+        ec.remember(17_600);
+        ec.watch_far_echo(Self::ROUND_TRIP - 32, 64);
+        for _ in 0..(3.0 * FS) as usize {
+            let (x, _, echo) = self.step(false);
+            ec.process(x, echo);
+        }
+        ec.follow_drift(true);
+        ec.hold_drift_rate();
+        ec.set_adapting(false);
+        ec
+    }
+}
+
+#[test]
+fn a_network_echo_that_steps_under_the_far_end_is_found_again() {
+    // In data on a live V.32bis call, the far echo came back 10 ms later,
+    // and then 20 ms later again, with the far end talking 21 dB over it.
+    // What was left grew by 1 % and the jump search never started.
+    let mut trunk = Trunk::new();
+    let mut ec = trunk.trained();
+    let (mut jumps, mut found) = (0, Vec::new());
+    let (mut wrong, mut echo) = (0.0, 0.0);
+    for n in 0..(12.0 * FS) as usize {
+        if n == (2.0 * FS) as usize {
+            trunk.delay += 160;
+        }
+        if n == (7.0 * FS) as usize {
+            trunk.delay += 320;
+        }
+        let (x, far, e) = trunk.step(true);
+        let left = ec.process(x, far + e);
+        if ec.jumps() != jumps {
+            jumps = ec.jumps();
+            found.push(n as f64 / FS);
+        }
+        if n >= (10.0 * FS) as usize {
+            wrong += (left - far) * (left - far);
+            echo += e * e;
+        }
+    }
+    println!("jumps at {found:?} s; {:.1} dB of the echo left", 10.0 * (wrong / echo).log10());
+    assert_eq!(found.len(), 2, "jumps at {found:?} s");
+    assert!(found[0] > 2.0 && found[0] < 3.0, "the 10 ms step found at {:.2} s", found[0]);
+    assert!(found[1] > 7.0 && found[1] < 8.0, "the 20 ms step found at {:.2} s", found[1]);
+    assert!(wrong < 0.1 * echo, "{:.1} dB of the echo left", 10.0 * (wrong / echo).log10());
+}
+
+#[test]
+fn a_network_echo_that_stays_put_is_not_moved() {
+    // The searches start on the gain's chance readings, several a second at
+    // 21 dB under the far end. None of them may move an echo that is where
+    // it was.
+    let mut trunk = Trunk::new();
+    let mut ec = trunk.trained();
+    for _ in 0..(30.0 * FS) as usize {
+        let (x, far, e) = trunk.step(true);
+        ec.process(x, far + e);
+    }
+    assert_eq!(ec.jumps(), 0);
+}
+
+#[test]
+fn a_network_echo_that_goes_is_not_looked_for_anywhere_else() {
+    // NIST's line: a canceller in the network takes the echo out once the
+    // far end talks. The gain goes to nothing, and a search every four
+    // seconds finds nothing to go to.
+    let mut trunk = Trunk::new();
+    let mut ec = trunk.trained();
+    trunk.level = 0.0;
+    for _ in 0..(30.0 * FS) as usize {
+        let (x, far, e) = trunk.step(true);
+        ec.process(x, far + e);
+    }
+    assert_eq!(ec.jumps(), 0);
+}

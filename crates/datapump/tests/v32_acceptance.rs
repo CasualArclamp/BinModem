@@ -427,6 +427,13 @@ struct Direction {
     /// The noise changed to a new Es/N0: when, from the start of data, and
     /// to what, in dB.
     snr_in_data: Vec<(f64, f64)>,
+    /// With a hybrid: how loud the far hybrid's reflection of this end is.
+    talker: f64,
+    /// With a hybrid: the far hybrid's reflection comes back later by this
+    /// many samples, from when, in seconds from the start of data. A jitter
+    /// buffer on the far side of a SIP trunk does this, and the far end's
+    /// signal does not move with it.
+    echo_steps_in_data: Vec<(f64, usize)>,
 }
 
 impl Default for Direction {
@@ -443,6 +450,8 @@ impl Default for Direction {
             limiter: false,
             loss_in_data: None,
             snr_in_data: Vec::new(),
+            talker: TALKER,
+            echo_steps_in_data: Vec::new(),
         }
     }
 }
@@ -486,6 +495,10 @@ struct Path {
     received: f64,
     /// Changes of the noise still to come: when, and the deviation after.
     noises: VecDeque<(usize, f64)>,
+    /// See [`Direction::talker`] and [`Direction::echo_steps_in_data`]:
+    /// the steps by the sample they happen at.
+    talker: f64,
+    echo_steps: VecDeque<(usize, usize)>,
     now: usize,
     /// Samples the line had nothing to give for, which only a mistake in this
     /// file could cause.
@@ -539,6 +552,8 @@ impl Path {
             loss: None,
             received,
             noises: VecDeque::new(),
+            talker: direction.talker,
+            echo_steps: VecDeque::new(),
             now: 0,
             underruns: 0,
         };
@@ -561,11 +576,26 @@ impl Path {
         for &(at, snr) in &direction.snr_in_data {
             self.noises.push_back((from + (at * FS) as usize, noise_for(self.received, snr)));
         }
+        for &(at, samples) in &direction.echo_steps_in_data {
+            self.echo_steps.push_back((from + (at * FS) as usize, samples));
+        }
         if let Some((at, seconds)) = direction.loss_in_data {
             // Loud: four times the power of the far end it replaces.
             let sigma = 2.0 * direction.attenuation * power.sqrt();
             let at = from + (at * FS) as usize;
             self.loss = Some((at, at + (seconds * FS) as usize, sigma));
+        }
+    }
+
+    /// How many samples later the far hybrid's reflection comes back from
+    /// now on than until now.
+    fn echo_step(&mut self) -> usize {
+        match self.echo_steps.front() {
+            Some(&(at, samples)) if at <= self.now => {
+                self.echo_steps.pop_front();
+                samples
+            }
+            _ => 0,
         }
     }
 
@@ -754,8 +784,14 @@ impl Wiring {
                     answering_sent.push_back(from_answering);
                     let calling_back = calling_sent.pop_front().unwrap_or(0.0);
                     let answering_back = answering_sent.pop_front().unwrap_or(0.0);
-                    heard_by_calling += ECHO * from_calling + TALKER * calling_back;
-                    heard_by_answering += ECHO * from_answering + TALKER * answering_back;
+                    heard_by_calling += ECHO * from_calling + to_calling.talker * calling_back;
+                    heard_by_answering += ECHO * from_answering + to_answering.talker * answering_back;
+                    // Silence where the buffer has made the echo later.
+                    for (path, sent) in [(&mut *to_calling, &mut *calling_sent), (&mut *to_answering, &mut *answering_sent)] {
+                        for _ in 0..path.echo_step() {
+                            sent.push_front(0.0);
+                        }
+                    }
                 }
                 (heard_by_calling, heard_by_answering)
             }
@@ -1594,7 +1630,7 @@ fn every_row() -> Vec<Row> {
         let mut rng = Rng::new(0x400 + k as u64);
         let mut direction = || Direction {
             delay: 8,
-            snr_db: Some(speed.working_snr() + 3.0),
+            snr_db: Some(speed.working_snr()),
             slips_in_data: spread(&mut rng, one_sample_slips(), 60.0),
             ..Direction::default()
         };
@@ -1683,6 +1719,32 @@ fn every_row() -> Vec<Row> {
         let direction = || Direction { delay, snr_db: Some(speed.working_snr()), ..Direction::default() };
         let line = Line::TwoWire { to_calling: direction(), to_answering: direction(), hybrid: Some(2 * delay) };
         add("sip_line_with_far_echo", format!("SIP {}", speed.name()), call(speed, line, 30.0, 0xC00 + k as u64), Pass::Clean(0.95));
+    }
+
+    // The same SIP trunk to NIST as on a live call on 2026-11-28: the far
+    // hybrid's reflection 21 dB under the far end, and in data it came back
+    // later by 10 ms and then by 20 ms more (921, 931 and 951 ms). On a
+    // second call it moved by 50 ms (958 and 1008 ms). The far end talks
+    // all through.
+    //
+    // The canceller needs about 0.6 s to find the echo again at this level,
+    // and the data in that time is lost. So the noise is 3 dB under the
+    // working SNR: at the working SNR, reception sits 0.03 under the line
+    // where 7's retrain starts, and 0.6 s of an echo in the wrong place
+    // always takes it over that line for a second.
+    for (k, steps) in [vec![(4.0, PACKET / 2), (12.0, PACKET)], vec![(4.0, 5 * PACKET / 2)]].into_iter().enumerate() {
+        let speed = Speed::At14400T;
+        let delay = (0.5 * FS) as usize;
+        let direction = Direction {
+            delay,
+            snr_db: Some(speed.working_snr() + 3.0),
+            talker: 0.09,
+            echo_steps_in_data: steps.clone(),
+            ..Direction::default()
+        };
+        let label = steps.iter().map(|&(_, n)| format!("+{} ms", n * 1000 / FS as usize)).collect::<Vec<_>>().join(" ");
+        let line = Line::TwoWire { to_calling: direction.clone(), to_answering: direction, hybrid: Some(2 * delay) };
+        add("sip_far_echo_steps_in_data", format!("SIP 14400T, echo {label}"), call(speed, line, 20.0, 0xE00 + k as u64), Pass::Clean(0.9));
     }
 
     // `v32_call.rs`'s line with length -- a hybrid at each end, 20 ms each way,
@@ -1887,6 +1949,15 @@ fn rorys_voip_line() {
 #[test]
 fn sip_line_with_far_echo() {
     check("sip_line_with_far_echo");
+}
+
+/// The far echo of a SIP trunk moves later in data by 10, 20 and 50 ms
+/// while the far end talks, as on live calls to NIST: the canceller finds
+/// it again, the call holds 14 400 with no retrain, and 90 % of blocks are
+/// clean. Each step costs the 0.6 s the search takes.
+#[test]
+fn sip_far_echo_steps_in_data() {
+    check("sip_far_echo_steps_in_data");
 }
 
 /// A hybrid at each end, a reflection off the far one, a trunk that shifts the
