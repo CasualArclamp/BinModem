@@ -48,7 +48,7 @@ const PREAMBLE: [u8; 22] = [
     0xab, 0xbd, 0xab, 0x2b, 0x3d, 0x2b, 0xab, 0x2b, 0x3d, 0xbd, 0x3d, //
     0xbd, 0xab, 0xbd, 0x3d, 0x2b, 0x3d, 0xbd, 0x3d, 0x2b, 0xab, 0x2b,
 ];
-const ALIGNMENT: [u8; FRAME] = [0x9e, 0x28, 0xa1, 0x21, 0xa8, 0x1e];
+pub(crate) const ALIGNMENT: [u8; FRAME] = [0x9e, 0x28, 0xa1, 0x21, 0xa8, 0x1e];
 
 const LEAD: usize = 20;
 const PRE: usize = 363;
@@ -65,8 +65,8 @@ const RECORDS: usize = 43;
 
 /// TRN and J words: magnitude `b1` (3772 linear); ones `c1`, 6.3 dB lower
 /// (x2-facts, "Disagreements settled" 1).
-const TRN_LEVEL: u8 = 0xb1;
-const ONES_LEVEL: u8 = 0xc1;
+pub(crate) const TRN_LEVEL: u8 = 0xb1;
+pub(crate) const ONES_LEVEL: u8 = 0xc1;
 const SILENCE: u8 = 0x7f;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

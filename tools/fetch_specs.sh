@@ -40,7 +40,7 @@ V.21 V.22 V.22bis V.23
 V.26 V.26bis V.26ter V.27ter V.29
 V.32 V.32bis V.33 V.17
 V.34
-V.90 V.92
+V.90 V.91 V.92
 V.42 V.42bis V.44 V.14
 V.42@200011
 V.24 V.25 V.25bis V.250

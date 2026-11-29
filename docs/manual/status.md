@@ -287,6 +287,45 @@ These items are not done:
 V.250 Table 13 has the names `V23C`, `V23S` and `V26B`. It has no names for
 V.26 and V.26 ter. `V26`, `V26ALTB` and `V26T` are our own names.
 
+## x2 client
+
+BinModem dials a U.S. Robotics x2 server with `ATS70=2`. See
+[x2.md](x2.md). The tests connect it to the BinModem x2 server over the
+simulated G.711 network. It has not met a real x2 server.
+
+## V.91
+
+V.91 is the ITU-T PCM modem for a digital path at both ends. Both ends send
+G.711 codewords, and no codec is between them. Use `AT+MS=V91` at both ends.
+Over a sound card, the digital path is a G.711 SIP call.
+
+BinModem does these parts of V.91:
+
+- V.8 with the V.91 bit of the PCM category (Table 5/V.8)
+- Ez, INFO and INFO' (Table 6), J, PHIL, Eu and Em
+- the default DIL (Table 5) and a DIL that a modem asks for in J
+- the choice of constellations from the DIL, robbed bits included
+- CP and CP' (Table 4), Es and B1
+- data from 28 000 to 62 666 with the encoder of V.90 (S = 6, Sr = 0)
+- transparent mode at 64 000 when the DIL shows an unrestricted channel
+- the control channel (Table 3), retrain and cleardown
+
+Two BinModems connect over G.711 at 62 666 and carry V.42 text. The SIP line
+of BinModem changes mu-law's negative zero to positive zero. Thus the channel
+is not unrestricted, and transparent mode is not granted. On a channel that
+keeps every octet, the tests connect in transparent mode at 64 000.
+
+These parts are not done:
+
+- The escape to V.34 of 8.3. A V.91 start-up that fails ends the call.
+- A test against a real V.91 modem. BinModem has met only itself.
+
+## K56flex
+
+BinModem does not have K56flex. See
+[docs/design/k56flex.md](../design/k56flex.md) for what the public sources
+give, and why it is not in this release.
+
 ## How the constellations were read
 
 Every constellation was read from the figures by position, not from extracted
@@ -304,11 +343,11 @@ and one table.
 
 | | |
 |---|---|
-| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.23 (1200/75 and 600/75 in both directions, and 1200 or 600 half duplex), V.26 (2400, alternatives A and B), V.26 bis (2400/1200 half duplex), V.26 ter (2400/1200 duplex with an echo canceller), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.33 (12000/14400, four-wire leased circuit), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) |
+| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.23 (1200/75 and 600/75 in both directions, and 1200 or 600 half duplex), V.26 (2400, alternatives A and B), V.26 bis (2400/1200 half duplex), V.26 ter (2400/1200 duplex with an echo canceller), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.33 (12000/14400, four-wire leased circuit), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) and as a client (an analogue PCM receiver, V.34 up), V.91 (28000 to 62666 PCM both ways, 64000 in transparent mode) |
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
 | **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128. MNP classes 2 to 4, the alternative procedure of V.42 Annex A (10/96 edition), on V.22, V.22bis, V.32, V.32bis and V.34. See [MNP](#mnp) |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band. MNP class 5 on MNP and HST links |
-| **Commands** | V.250 AT: `+MS` (with the receive rates), `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, `+PMH`, `+PMHT`, `+PMHR`, `+PMHF`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, S76: V.34 automatic link actions, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
+| **Commands** | V.250 AT: `+MS` (with the receive rates), `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, `+PMH`, `+PMHT`, `+PMHR`, `+PMHF`, S-registers (S70: x2 as a server and as a client, S75: V.34 auxiliary channel, S76: V.34 automatic link actions, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
 | **Terminal** | ANSI/CP437 with mouse reports. Telnet (RFC 854) lets you use the terminal alone |
 | **Settings** | kept between runs, so the modem starts again in the state in which you left it |
 | **Files** | ZMODEM send and receive |
