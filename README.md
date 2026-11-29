@@ -23,7 +23,7 @@ trunk.
 
 | Function | Summary |
 |---|---|
-| **Modulations** | Bell 103, Bell 212A, Bell 202, V.21, V.22, V.22bis, V.32, V.32bis, V.33 (four-wire), V.34 (4800 to 33600), V.90 analogue and digital modems (28000 to 56000 PCM down), U.S. Robotics x2 as a server |
+| **Modulations** | Bell 103, Bell 212A, Bell 202, V.21, V.22, V.22bis, V.23, V.26, V.26 bis, V.26 ter, V.32, V.32bis, V.33 (four-wire), V.34 (4800 to 33600), V.90 analogue and digital modems (28000 to 56000 PCM down), U.S. Robotics x2 as a server |
 | **Negotiation** | V.8 and ANSam, and the V.25 answer tone |
 | **Error control** | V.42 LAPM |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ) |

@@ -92,6 +92,12 @@ pub struct Modulation {
     /// V.32 to its slower rate for every terminal that had not said otherwise.
     pub min_rate: u32,
     pub max_rate: u32,
+    /// The same for the receive direction alone, where it differs: 6.4.1,
+    /// "these can be used to select either direction for asymmetric
+    /// modulations like ITU-T Rec. V.23 with constant carrier". Zero is no
+    /// limit, and the two above then apply both ways.
+    pub min_rx_rate: u32,
+    pub max_rx_rate: u32,
 }
 
 /// What `+ES` asked for, in the terms of V.250 Table 20.
@@ -134,7 +140,7 @@ impl Default for Modulation {
         // V.250 6.4.1: automode on, and both rates unspecified. "If
         // unspecified (set to 0), they are determined by the modulation means
         // selected", so zero is the absence of a limit rather than a slow one.
-        Self { carrier: "V22B".into(), automode: true, min_rate: 0, max_rate: 0 }
+        Self { carrier: "V22B".into(), automode: true, min_rate: 0, max_rate: 0, min_rx_rate: 0, max_rx_rate: 0 }
     }
 }
 
@@ -483,6 +489,14 @@ impl Interpreter {
             // is not one. V92 is V.90 with V.92's phase 2 in it, and with PCM
             // upstream when the far end offers it (V.92 9.3).
             //
+            // V23C and V23S are V.23 with constant and with switched carrier,
+            // and V26B is V.26 bis, by those names in V.250 Table 13. The
+            // table has none for V.26 or V.26 ter, and the note under it
+            // keeps names that begin with V for the Recommendations, so
+            // V26, V26ALTB and V26T are this modem's own, after the pattern
+            // the table sets: V.26 alternative A, V.26 alternative B, and
+            // V.26 ter.
+            //
             // HST is USRobotics' own: the Courier's asymmetric 14 400/450
             // modulation with MNP over it, and nobody's Recommendation.
             // HST96 is the first of them, the 1986 Courier HST: 9600 one
@@ -498,7 +512,10 @@ impl Interpreter {
             // end in 2W said the line was one pair of wires. Every V.ARC
             // call finds that out for itself now, and they are the first
             // three under names that old settings still use.
-            modulations: ["V92", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "HST", "HST96", "V33", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W"]
+            modulations: [
+                "V92", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
+                "V26ALTB", "V26B", "V26T", "HST", "HST96", "V33", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W",
+            ]
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
@@ -836,13 +853,18 @@ impl Interpreter {
         match op {
             ExtOp::Read => {
                 let m = &self.modulation;
-                let text = format!(
+                let mut text = format!(
                     "+MS: {},{},{},{}",
                     m.carrier,
                     u8::from(m.automode),
                     m.min_rate,
                     m.max_rate
                 );
+                // The receive rates only where they were set: a terminal that
+                // never used them reads back the four it wrote.
+                if m.min_rx_rate != 0 || m.max_rx_rate != 0 {
+                    text.push_str(&format!(",{},{}", m.min_rx_rate, m.max_rx_rate));
+                }
                 self.fmt.info(&text, &self.regs, &mut self.out);
                 Ok(None)
             }
@@ -880,11 +902,18 @@ impl Interpreter {
                 if max_rate != 0 && min_rate > max_rate {
                     return Err(ResultCode::Error);
                 }
+                let min_rx_rate = number(parts.next(), 0)?;
+                let max_rx_rate = number(parts.next(), 0)?;
+                if max_rx_rate != 0 && min_rx_rate > max_rx_rate {
+                    return Err(ResultCode::Error);
+                }
                 self.modulation = Modulation {
                     carrier,
                     automode: automode == 1,
                     min_rate,
                     max_rate,
+                    min_rx_rate,
+                    max_rx_rate,
                 };
                 Ok(Some(Action::SelectModulation(self.modulation.clone())))
             }
