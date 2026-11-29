@@ -1100,6 +1100,7 @@ pub struct Refinder {
 /// and its path.
 #[derive(Debug, Clone)]
 struct Retrial {
+    shift: i64,
     pairing: usize,
     first: u64,
     metrics: Vec<f64>,
@@ -1121,7 +1122,7 @@ impl Refinder {
                 // The first symbol fed is 2D symbol `at` as B1 counts them.
                 let at = (expected as i64 + k).rem_euclid(superframe as i64) as u64;
                 let pairing = (at % 2) as usize;
-                Retrial { pairing, first: ((at + at % 2) / 2) % (superframe / 2), metrics: vec![0.0; states], cost: 0.0 }
+                Retrial { shift: k, pairing, first: ((at + at % 2) / 2) % (superframe / 2), metrics: vec![0.0; states], cost: 0.0 }
             })
             .collect();
         Self {
@@ -1181,6 +1182,12 @@ impl Refinder {
         let mut order: Vec<&Retrial> = self.trials.iter().collect();
         order.sort_by(|a, b| a.cost.total_cmp(&b.cost));
         let (best, runner) = (order[0], order[1]);
+        if std::env::var_os("V34_REFIND_TRACE").is_some() {
+            eprintln!(
+                "refind: n {n}, best shift {} cost {:.2}/sym, runner shift {} margin {:.1}, third shift {} margin {:.1}",
+                best.shift, best.cost / n as f64, runner.shift, runner.cost - best.cost, order[2].shift, order[2].cost - best.cost
+            );
+        }
         if best.cost / n as f64 > SEARCH_COST || runner.cost - best.cost < SEARCH_MARGIN {
             return None;
         }

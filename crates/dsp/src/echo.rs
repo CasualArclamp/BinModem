@@ -654,6 +654,34 @@ const NETWORK_OFF: f64 = 0.5;
 /// Measurements in a row, all off the same way, before the gain moves.
 const NETWORK_AGREE: u32 = 4;
 
+/// The most measurements the gain is read over at once: 1.6 s.
+///
+/// A measurement's noise is the far end against the echo estimate. On
+/// NIST's line the echo was 18 dB under the far end, and four
+/// measurements were enough. On a V.34 call over a SIP trunk
+/// (live-1795942607) it was 25 dB under, a measurement had noise of 0.7,
+/// and four in a row came out half a gain off by chance every few seconds:
+/// the gain went 0, 1.5, 0.56, 1.45, 0.48 and on with the echo as steady as
+/// it was in training, and the far end came in at 28 dB where it had been
+/// at 34. So the gain is read over the newest [`NETWORK_AGREE`], twice
+/// that, or this many measurements, the fewest that can tell, and only
+/// moves when they put the echo [`NETWORK_SIGMAS`] times their own noise
+/// away from it. Only those three, as each length tried is one more chance
+/// for noise to pass.
+const NETWORK_LONGEST: usize = 16;
+
+/// How many times its own noise a reading over several measurements must be
+/// away from the gain in use for the gain to move.
+const NETWORK_SIGMAS: f64 = 4.0;
+
+/// How much noisier a measurement is than the far end's power over the
+/// estimate's would make it, were both white: the two are band-limited, so
+/// fewer of their samples are independent than there are samples. On
+/// live-1795942607 the spread of the measurements was 1.8 times what their
+/// powers predict, and neighbouring measurements were correlated by 0.28,
+/// which makes a reading over several of them a quarter noisier again.
+const NETWORK_COLOUR: f64 = 2.2;
+
 /// A new gain this close to nothing or to one is taken as that.
 const NETWORK_SNAP: f64 = 0.25;
 
@@ -778,10 +806,11 @@ const NETWORK_RETRY: usize = 64_000;
 /// over the estimate's power, reads `g` less the gain in use; the far end,
 /// which has nothing to do with this end's signal, adds only noise. That
 /// reading is taken a tenth of a second at a time. The gain holds still
-/// until [`NETWORK_AGREE`] readings in a row put the echo more than
-/// [`NETWORK_OFF`] from it on the same side, and then goes to their mean.
-/// It so changes in 0.4 s when the echo goes or comes back, and not for the
-/// noise of the far end.
+/// until the newest readings, together, put the echo more than
+/// [`NETWORK_OFF`] from it and well clear of their own noise (see
+/// [`NETWORK_LONGEST`]), and then goes to what they read. With the echo 18
+/// dB under the far end it so changes in 0.4 s when the echo goes or comes
+/// back; 25 dB under, in 1.6 s; and not for the noise of the far end.
 ///
 /// An echo that moves reads as gone, too. So a reading that puts the echo
 /// under the gain also starts a search for it elsewhere: see
@@ -792,9 +821,15 @@ struct NetworkGain {
     score: f64,
     power: f64,
     count: usize,
-    /// Readings in a row that are off the same way, and their sum.
+    /// What is left, squared, over the measurement now running: the far end,
+    /// mostly, which is the measurement's noise.
+    left_power: f64,
+    /// The newest measurements, newest last: what is left set against the
+    /// estimate, the estimate's power, and what was left's power, each
+    /// summed over one.
+    recent: VecDeque<(f64, f64, f64)>,
+    /// Readings in a row that are off the same way.
     agree: u32,
-    readings: f64,
     /// Which way they are off: up when the echo is more than the gain.
     up: bool,
     /// Samples gathered since the echo seemed to move, while it is looked
@@ -820,8 +855,9 @@ impl NetworkGain {
             score: 0.0,
             power: 0.0,
             count: 0,
+            left_power: 0.0,
+            recent: VecDeque::with_capacity(NETWORK_LONGEST),
             agree: 0,
-            readings: 0.0,
             up: false,
             gathering: None,
             candidate: None,
@@ -882,25 +918,56 @@ impl NetworkGain {
         self.idle = 0;
     }
 
+    /// The gain the newest measurements call for, if they can tell: read over
+    /// the fewest of them, of [`NETWORK_AGREE`], twice and four times that,
+    /// that put the echo more
+    /// than [`NETWORK_OFF`] and [`NETWORK_SIGMAS`] times their noise away
+    /// from the gain in use.
+    fn read_gain(&self) -> Option<f64> {
+        let (mut score, mut power, mut left) = (0.0, 0.0, 0.0);
+        for (n, &(s, p, l)) in self.recent.iter().rev().enumerate() {
+            (score, power, left) = (score + s, power + p, left + l);
+            let tried = (n + 1) / NETWORK_AGREE as usize;
+            if (n + 1) % NETWORK_AGREE as usize != 0 || !tried.is_power_of_two() || power <= 1e-12 {
+                continue;
+            }
+            let off = score / power;
+            let samples = ((n + 1) * NETWORK_WINDOW) as f64;
+            let noise = NETWORK_COLOUR * (left / samples / power).sqrt();
+            if off.abs() > NETWORK_OFF && off.abs() > NETWORK_SIGMAS * noise {
+                return Some(Self::snap(self.gain + off));
+            }
+        }
+        None
+    }
+
     fn measure(&mut self, left: f64, estimate: f64) {
         self.score += left * estimate;
         self.power += estimate * estimate;
+        self.left_power += left * left;
         self.count += 1;
         if self.count < NETWORK_WINDOW {
             return;
         }
+        if self.recent.len() == NETWORK_LONGEST {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((self.score, self.power, self.left_power));
         if self.power > 1e-12 {
             let off = self.score / self.power;
             if std::env::var_os("ECHO_NET_TRACE").is_some() {
-                eprintln!("echo net: reading off {off:+.2}, gain {:.2}, agree {}, gathering {:?}", self.gain, self.agree, self.gathering);
+                let noise = NETWORK_COLOUR * (self.left_power / NETWORK_WINDOW as f64 / self.power).sqrt();
+                eprintln!(
+                    "echo net: reading off {off:+.2}, gain {:.2}, noise {noise:.2}, agree {}, gathering {:?}",
+                    self.gain, self.agree, self.gathering
+                );
             }
             if off.abs() > NETWORK_OFF {
                 let up = off > 0.0;
                 if self.agree == 0 || up != self.up {
-                    (self.agree, self.readings, self.up) = (0, 0.0, up);
+                    (self.agree, self.up) = (0, up);
                 }
                 self.agree += 1;
-                self.readings += self.gain + off;
                 // Less echo than the taps expect: it went, or it moved.
                 //
                 // A second reading in a row starts the search again from the
@@ -923,16 +990,22 @@ impl NetworkGain {
                         Some(_) => {}
                     }
                 }
-                if self.agree >= NETWORK_AGREE {
-                    self.gain = Self::snap(self.readings / f64::from(self.agree));
-                    (self.agree, self.readings) = (0, 0.0);
-                }
             } else {
-                (self.agree, self.readings) = (0, 0.0);
+                self.agree = 0;
+            }
+            if let Some(gain) = self.read_gain() {
+                // Moved, or left where it was by the snap: either way the
+                // measurements behind it are spent.
+                if gain != self.gain {
+                    self.gain = gain;
+                }
+                self.recent.clear();
+                self.agree = 0;
             }
         }
         self.score = 0.0;
         self.power = 0.0;
+        self.left_power = 0.0;
         self.count = 0;
     }
 }
@@ -1747,7 +1820,8 @@ impl EchoCanceller {
         // over half a second has noise of a third of itself, and 1.35 of an
         // echo left the far end 1 dB worse until the readings caught up.
         network.gain = 1.0;
-        (network.agree, network.readings) = (0, 0.0);
+        network.agree = 0;
+        network.recent.clear();
         network.gathering = None;
         drift.realigning = REALIGN_AFTER_JUMP;
         drift.jumps += 1;
