@@ -3128,6 +3128,12 @@ impl Modem {
         self.reflection
     }
 
+    /// What the canceller has done with the echo since training: see
+    /// [`dsp::EchoCanceller::echo_state`].
+    pub fn echo_state(&self) -> dsp::EchoState {
+        self.echo.echo_state()
+    }
+
     /// Which of 9600's two modulations the rate exchange settled on.
     pub fn coding(&self) -> Coding {
         self.startup.coding()

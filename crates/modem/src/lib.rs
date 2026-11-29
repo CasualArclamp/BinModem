@@ -1917,6 +1917,16 @@ impl Modem {
         }
     }
 
+    /// What the echo canceller has done with the echo since training, on a
+    /// V.32 or V.34 call.
+    pub fn echo_state(&self) -> Option<datapump::v34::startup::EchoState> {
+        match self.pump.as_ref() {
+            Some(Pump::V32(m)) => Some(m.echo_state()),
+            Some(Pump::V34(m)) => Some(m.echo_state()),
+            _ => None,
+        }
+    }
+
     /// Characters whose stop bit was not where it should have been.
     ///
     /// Only meaningful on a connection with no error control, which is the

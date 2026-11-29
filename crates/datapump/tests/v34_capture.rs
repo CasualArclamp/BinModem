@@ -395,6 +395,9 @@ fn a_captured_call_through_the_start_up() {
     // is this end's own signal heard as the far end heard it.
     let channel = std::env::var("V34_CHANNEL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let samples = wav.channel(channel);
+    // `V34_SENT=1`: the canceller is fed this end's own signal from channel 1
+    // of a live recording, so its echo in channel 0 is the echo it sees.
+    let sent_channel = std::env::var_os("V34_SENT").is_some().then(|| wav.channel(1));
     let mut modem = Modem::new(role, fs);
     let (mut phase, mut status) = ("", Status::Running);
     let mut bits: Vec<bool> = Vec::new();
@@ -402,7 +405,15 @@ fn a_captured_call_through_the_start_up() {
     let mut slips = 0;
     for (i, &x) in samples[(skip * fs) as usize..].iter().enumerate() {
         let now = skip + i as f64 / fs;
-        modem.step(f64::from(x));
+        match &sent_channel {
+            Some(sent) => {
+                let n = (skip * fs) as usize + i;
+                modem.step_replayed(f64::from(x), f64::from(sent[n.saturating_sub(1)]));
+            }
+            None => {
+                modem.step(f64::from(x));
+            }
+        }
         if modem.phase() != phase || modem.status() != status {
             (phase, status) = (modem.phase(), modem.status());
             println!("{now:8.3} {phase}, {status:?}");

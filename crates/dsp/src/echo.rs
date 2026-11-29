@@ -703,6 +703,19 @@ const NETWORK_CLEAR: f64 = 2.0;
 /// The same, among the shifts near whole packets (see [`NETWORK_PACKET`]).
 const NETWORK_CLEAR_PACKET: f64 = 1.5;
 
+/// How many times more a shift away from whole packets may explain than the
+/// best shift near them, for the one near them still to be believed.
+///
+/// The shifts near whole packets are a guess at where a jitter buffer puts
+/// the echo, and they break a tie. They may not outvote a clearly better
+/// shift elsewhere. On a V.34 call over a SIP trunk (live-1795936286), the
+/// best whole packet stood 25 times over the median at 1278 samples and was
+/// clear of the other packets by 3.2, while the echo was in fact at -364,
+/// which stood 51 times over: the canceller jumped to the packet, and the
+/// echo came back 22 dB under the far end for the rest of the call. Where
+/// the jumps were right, both searches found the same shift.
+const NETWORK_PACKET_OUTVOTED: f64 = 1.5;
+
 /// Most the shift the taps read the echo at may explain, over the median,
 /// for the echo to count as gone from there. Before the right jumps it
 /// explained 0 to 5 times the median. Before the wrong ones, with the echo
@@ -878,6 +891,9 @@ impl NetworkGain {
         }
         if self.power > 1e-12 {
             let off = self.score / self.power;
+            if std::env::var_os("ECHO_NET_TRACE").is_some() {
+                eprintln!("echo net: reading off {off:+.2}, gain {:.2}, agree {}, gathering {:?}", self.gain, self.agree, self.gathering);
+            }
             if off.abs() > NETWORK_OFF {
                 let up = off > 0.0;
                 if self.agree == 0 || up != self.up {
@@ -1114,6 +1130,19 @@ impl EchoCanceller {
     /// underrun each, on a cable. Zero when not following.
     pub fn jumps(&self) -> u32 {
         self.drift.as_ref().map_or(0, |d| d.jumps)
+    }
+
+    /// What the canceller has done with the echo since its taps were learned.
+    ///
+    /// In data mode the far end is in what arrives and in what is left, so
+    /// [`Self::echo_return_loss`] reads near 0 dB there whatever the
+    /// canceller does. This is what can be said instead.
+    pub fn echo_state(&self) -> EchoState {
+        EchoState {
+            jumps: self.jumps(),
+            moved: self.drift.as_ref().map_or(0, |d| d.whole),
+            network_gain: self.drift.as_ref().and_then(|d| d.network.as_ref()).map(|n| n.gain),
+        }
     }
 
     /// Whether the delay is being held while something on the line changes
@@ -1554,6 +1583,9 @@ impl EchoCanceller {
         let believed = least < BETTER * stayed
             || (least < WORSE * normal && stayed - least > (WORSE - 1.0) / 2.0 * normal);
         if believed {
+            if std::env::var_os("ECHO_NET_TRACE").is_some() {
+                eprintln!("echo net: CABLE JUMP by {best} to whole {} (least {least:.3e} stayed {stayed:.3e})", drift.whole + best);
+            }
             drift.whole += best;
             drift.realigning = REALIGN_AFTER_JUMP;
             drift.jumps += 1;
@@ -1678,12 +1710,22 @@ impl EchoCanceller {
             return;
         };
         let packets = judge(&packet);
+        if std::env::var_os("ECHO_NET_TRACE").is_some() {
+            eprintln!(
+                "echo net: search {window}, any {any:?}, packets {packets:?}, at 0 {:.1}x median, gain {:.2}, candidate {:?}",
+                explained[NETWORK_REACH] / median, network.gain, network.candidate
+            );
+        }
         // Still where the taps read it: nothing more to look for.
         let still = |verdict: &Verdict, clear: f64| verdict.shift.abs() <= NETWORK_SLACK && verdict.clear > clear;
         if still(&any, NETWORK_CLEAR) || packets.is_some_and(|v| still(&v, NETWORK_CLEAR_PACKET)) {
             network.gathering = None;
             return;
         }
+        // A whole packet that a better shift elsewhere outvotes is no guess.
+        let packets = packets.filter(|p| {
+            (any.shift - p.shift).abs() <= NETWORK_SLACK || any.stands <= NETWORK_PACKET_OUTVOTED * p.stands
+        });
         let possible: Vec<Verdict> = [(Some(any), NETWORK_CLEAR), (packets, NETWORK_CLEAR_PACKET)]
             .into_iter()
             .filter_map(|(verdict, clear)| verdict.filter(|v| v.possible(clear)))
@@ -1697,6 +1739,9 @@ impl EchoCanceller {
         let Some(Verdict { shift, .. }) = confirmed else {
             return;
         };
+        if std::env::var_os("ECHO_NET_TRACE").is_some() {
+            eprintln!("echo net: JUMP by {shift} to whole {}", drift.whole + shift);
+        }
         drift.whole += shift;
         // The echo moved, and its level with the taps did not. A gain read
         // over half a second has noise of a third of itself, and 1.35 of an
@@ -1756,6 +1801,21 @@ impl EchoCanceller {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// What a canceller has done with its echo since its taps were learned. See
+/// [`EchoCanceller::echo_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EchoState {
+    /// Times the echo was found to have jumped, and followed.
+    pub jumps: u32,
+    /// How far it has moved in all, in whole samples: positive when it comes
+    /// back later.
+    pub moved: i64,
+    /// How much of a network echo the taps put back now: 1 while the echo is
+    /// where they read it, 0 while it seems gone from there. `None` with no
+    /// network echo watched.
+    pub network_gain: Option<f64>,
 }
 
 /// Where a reflection of our own signal is coming back from.

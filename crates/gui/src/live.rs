@@ -2684,6 +2684,8 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                     f.fax_trouble = call.trouble().map(str::to_owned);
                 }
                 f.echo_at = modem.reflection().map(|r| (r.delay, r.strength));
+                let echo = modem.echo_state().unwrap_or_default();
+                (f.echo_moves, f.echo_moved, f.echo_network_gain) = (echo.jumps, echo.moved, echo.network_gain);
                 f.code = modem.varc_code().map(|(n, k)| (n as u16, k as u16));
                 f.squeeze = modem.varc_compression();
                 // The band a carrier at a time, thinned to what a small

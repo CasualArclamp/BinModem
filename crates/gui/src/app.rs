@@ -5965,27 +5965,40 @@ impl ScopeApp {
                 // constellation full of noise looks the same whether the noise
                 // is the line or this modem listening to itself.
                 if let Some(db) = f.echo_loss_db {
+                    let ms = |samples: f64| samples * 1000.0 / f.sample_rate;
                     let found = match f.echo_at {
-                        Some((delay, strength)) => format!(
-                            "reflection at {:.0} ms, {strength:.2} strong",
-                            delay as f64 * 1000.0 / f.sample_rate
+                        Some((delay, strength)) if f.echo_moved != 0 => format!(
+                            "reflection at {:.0} ms ({:.0} in training), {strength:.2} strong",
+                            ms(delay as f64 + f.echo_moved as f64),
+                            ms(delay as f64)
                         ),
+                        Some((delay, strength)) => {
+                            format!("reflection at {:.0} ms, {strength:.2} strong", ms(delay as f64))
+                        }
                         None => "reflection not found".into(),
                     };
                     // In data the far end is in what arrives and in what is
-                    // left, so the live figure reads near 0 dB on a line
-                    // whose echo is far below the far end. What training
-                    // reached is the figure that means something then.
+                    // left, so a figure in decibels reads near 0 dB there
+                    // whatever the canceller does. What training reached
+                    // means something, and so does what has happened to the
+                    // echo since: whether it moved, and whether it is still
+                    // where the taps read it.
                     let (shown, text) = match f.echo_trained_db {
-                        Some(trained) if f.bit_rate.is_some() => (
-                            trained,
-                            format!("took out {trained:.1} dB in training · now {db:.1} dB\n{found}"),
-                        ),
+                        Some(trained) if f.bit_rate.is_some() => {
+                            let since = match (f.echo_network_gain, f.echo_moves) {
+                                (Some(0.0), _) => "echo gone from its place, looking".to_owned(),
+                                (_, 0) => "echo held in place".to_owned(),
+                                (_, 1) => "echo moved once, followed".to_owned(),
+                                (_, n) => format!("echo moved {n} times, followed"),
+                            };
+                            (trained, format!("took out {trained:.1} dB in training · {since}\n{found}"))
+                        }
                         _ => (db, format!("taking out {db:.1} dB\n{found}")),
                     };
+                    let lost = f.bit_rate.is_some() && f.echo_network_gain == Some(0.0) && f.echo_at.is_some();
                     stage(
                         ui,
-                        if shown >= 6.0 && f.echo_at.is_some() { theme::good() } else { theme::warn() },
+                        if shown >= 6.0 && f.echo_at.is_some() && !lost { theme::good() } else { theme::warn() },
                         "Echo canceller",
                         text,
                     );

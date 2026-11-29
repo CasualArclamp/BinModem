@@ -279,6 +279,13 @@ pub struct Frame {
     pub fax_class: bool,
     /// Where the reflection was found, in samples, and how strong it was.
     pub echo_at: Option<(usize, f64)>,
+    /// How many times the echo moved after training and was followed, and
+    /// how far it moved in all, in samples.
+    pub echo_moves: u32,
+    pub echo_moved: i64,
+    /// How much of a network echo the canceller puts back now: 1 while the
+    /// echo is where its taps read it, 0 while it seems gone from there.
+    pub echo_network_gain: Option<f64>,
 }
 
 impl Frame {
@@ -336,6 +343,9 @@ impl Frame {
             fax_trouble: None,
             fax_class: false,
             echo_at: None,
+            echo_moves: 0,
+            echo_moved: 0,
+            echo_network_gain: None,
             tx_bytes: 0,
         }
     }
