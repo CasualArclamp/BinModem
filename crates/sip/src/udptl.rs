@@ -469,9 +469,14 @@ pub struct Socket {
     remote: Option<SocketAddr>,
     sender: Sender,
     receiver: Receiver,
-    /// Datagrams from somewhere other than the address in the SDP, followed
-    /// there (symmetric UDP, as the RTP side does it).
+    /// Whether a datagram of this session has arrived yet.
+    heard: bool,
+    /// Times the far end's datagrams came from somewhere other than the
+    /// address in the SDP and were followed there: once at most, before the
+    /// first one, as a far end behind a router does it.
     pub latched: u64,
+    /// Datagrams from anywhere else after that, dropped.
+    pub strangers: u64,
 }
 
 impl Socket {
@@ -487,7 +492,9 @@ impl Socket {
             remote: None,
             sender: Sender::new(ErrorCorrection::Redundancy, DEFAULT_MAX_DATAGRAM),
             receiver: Receiver::new(),
+            heard: false,
             latched: 0,
+            strangers: 0,
         })
     }
 
@@ -496,17 +503,24 @@ impl Socket {
     }
 
     /// Start a session to `remote`, from sequence number zero both ways.
+    ///
+    /// What is waiting in the socket is kept: the far end starts to send the
+    /// moment it has the answer, which can be before this end has read its
+    /// own agent's news.
     pub fn start(&mut self, remote: SocketAddr, mode: ErrorCorrection, max_datagram: usize) {
-        // Whatever the last session left in the socket is not this one's.
-        let mut sink = [0u8; 2048];
-        while self.socket.recv_from(&mut sink).is_ok() {}
         self.remote = Some(remote);
+        self.heard = false;
         self.sender = Sender::new(mode, max_datagram);
         self.receiver = Receiver::new();
     }
 
+    /// End the session. Whatever is left in the socket is the session's,
+    /// and goes with it.
     pub fn stop(&mut self) {
-        self.remote = None;
+        if self.remote.take().is_some() {
+            let mut sink = [0u8; 4096];
+            while self.socket.recv_from(&mut sink).is_ok() {}
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -533,9 +547,14 @@ impl Socket {
             match self.socket.recv_from(&mut buffer) {
                 Ok((n, from)) => {
                     if from != remote {
+                        if self.heard {
+                            self.strangers += 1;
+                            continue;
+                        }
                         self.remote = Some(from);
                         self.latched += 1;
                     }
+                    self.heard = true;
                     out.extend(self.receiver.push(&buffer[..n], now));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -740,5 +759,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(got, [vec![0x04], vec![0x06]]);
+
+        // A third socket is not the far end, once the far end has spoken.
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger.send_to(&Sender::new(ErrorCorrection::None, 1400).packet(&[0x02]), to_b).unwrap();
+        a.send(&[0x08]);
+        let mut more = Vec::new();
+        for _ in 0..200 {
+            more.extend(b.receive());
+            if !more.is_empty() && b.strangers == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(more, [vec![0x08]]);
+        assert_eq!(b.remote(), Some(to_a));
+    }
+
+    #[test]
+    fn what_arrives_before_the_session_starts_is_kept() {
+        let mut a = Socket::open(0).unwrap();
+        let mut b = Socket::open(0).unwrap();
+        let to_b: SocketAddr = ([127, 0, 0, 1], b.local_port()).into();
+        let to_a: SocketAddr = ([127, 0, 0, 1], a.local_port()).into();
+        a.start(to_b, ErrorCorrection::None, 1400);
+        a.send(&[0x04]);
+        std::thread::sleep(Duration::from_millis(50));
+        b.start(to_a, ErrorCorrection::None, 1400);
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got.extend(b.receive());
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got, [vec![0x04]]);
     }
 }

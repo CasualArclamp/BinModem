@@ -1950,11 +1950,13 @@ impl Worker {
         let description = String::from_utf8_lossy(&request.body).into_owned();
         if let Ok(offer) = sdp::Sdp::parse(&description)
             && sdp::wants_t38(&offer)
+            && offer.audio().is_none_or(|a| a.port == 0)
         {
-            // A fax machine calling in. Worth a clear refusal rather than a
-            // call that comes up and carries nothing: T.38 is the next thing
-            // to build here and is not built yet.
-            self.respond(&request, from, 488, "Not Acceptable Here (no T.38 yet)");
+            // A fax gateway calling in with T.38 and no audio. Worth a clear
+            // refusal rather than a call that comes up and carries nothing:
+            // a call here starts as audio, which is where the fax tones are
+            // heard, and changes to T.38 by re-INVITE.
+            self.respond(&request, from, 488, "Not Acceptable Here (T.38 only after audio)");
             return;
         }
         self.respond(&request, from, 100, "Trying");
@@ -2047,7 +2049,7 @@ impl Worker {
             if let Some(why) = self.no_fax_because() {
                 // D.2.2.5 and the fallback it describes: the call stays on
                 // G.711, where the fax modulations here still work.
-                self.respond(&request, from, 488, "Not Acceptable Here");
+                self.respond(&request, from, 488, "Not Acceptable Here (T.38 declined)");
                 self.note(format!("sip: the far end asked for T.38; declined ({why}), staying on G.711"));
                 return;
             }
@@ -2070,7 +2072,7 @@ impl Worker {
                     self.event(Event::Fax(Box::new(negotiated)));
                 }
                 Err(e) => {
-                    self.respond(&request, from, 488, "Not Acceptable Here");
+                    self.respond(&request, from, 488, "Not Acceptable Here (T.38 declined)");
                     self.note(format!("sip: the far end asked for T.38; declined, staying on G.711: {e}"));
                 }
             }
