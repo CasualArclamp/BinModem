@@ -15,6 +15,7 @@ pub mod v22bis;
 pub mod v27ter;
 pub mod v29;
 pub mod v32;
+pub mod v33;
 pub mod v34;
 pub mod v8;
 pub mod v8bis;

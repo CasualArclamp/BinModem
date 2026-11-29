@@ -54,9 +54,9 @@ pub const FORWARD_CARRIER: f64 = 1800.0;
 /// Forward rates this implementation carries.
 ///
 /// HST's list is 4800 to 16 800 in steps of 2400. The V.17 engine underneath
-/// covers 7200 to 14 400, which includes the 9600 of a Courier 9600 HST; 4800
-/// (uncoded) and 16 800 (a 256-point set that only V.32terbo published) are
-/// not here yet.
+/// covers 7200 to 14 400, which includes the 9600 of a Courier 9600 HST, and
+/// 16 800 on HST's own 256 points from the Courier's DSP mask ROM
+/// ([`v17::Rate::R16800`]). 4800 (uncoded) is not here yet.
 pub use v17::Rate;
 
 /// The rate code the Courier's own software uses for a forward rate: the
@@ -68,7 +68,7 @@ pub fn rate_code(rate: Rate) -> u8 {
 
 /// The forward rate for a Courier rate code, where this implementation has it.
 pub fn rate_from_code(code: u8) -> Option<Rate> {
-    Rate::of(u32::from(code) * 2400)
+    Rate::hst(u32::from(code) * 2400)
 }
 
 /// Corner of the guard filter that keeps the forward channel out of the back
@@ -233,6 +233,7 @@ mod tests {
         assert_eq!(rate_from_code(3), Some(Rate::R7200));
         assert_eq!(rate_from_code(5), Some(Rate::R12000));
         assert_eq!(rate_from_code(2), None);
-        assert_eq!(rate_from_code(7), None);
+        assert_eq!(rate_from_code(7), Some(Rate::R16800));
+        assert_eq!(rate_code(Rate::R16800), 7);
     }
 }

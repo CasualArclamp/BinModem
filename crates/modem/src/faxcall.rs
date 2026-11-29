@@ -1043,6 +1043,8 @@ impl FaxCall {
             Some(Carrier::V17(v17::Rate::R12000)) => "64TCM",
             Some(Carrier::V17(v17::Rate::R9600)) => "32TCM",
             Some(Carrier::V17(v17::Rate::R7200)) => "16TCM",
+            // HST's rate, which no fax carrier runs at.
+            Some(Carrier::V17(v17::Rate::R16800)) => "256TCM",
         }
     }
 

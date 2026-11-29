@@ -30,6 +30,6 @@ pub(crate) fn host() -> cpal::Host {
     }
     cpal::default_host()
 }
-pub use duplex::{Duplex, input_devices};
+pub use duplex::{Channel, Duplex, input_devices};
 pub use wav::Wav;
 pub use wide::Wide;

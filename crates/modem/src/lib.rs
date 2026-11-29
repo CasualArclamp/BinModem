@@ -31,6 +31,7 @@ use datapump::hst;
 use datapump::v21;
 use datapump::v22bis;
 use datapump::v32;
+use datapump::v33;
 use datapump::v34;
 use datapump::v90;
 pub use datapump::v92::memo::Recognized;
@@ -60,6 +61,9 @@ use ec::{Params, Role as EcRole, Stack};
 /// on, at either end; both have to have it for PCM to go up.
 /// The S-parameter that offers U.S. Robotics x2 (`at::registers`).
 const X2_REGISTER: u8 = 70;
+
+/// The S-register that enables the V.34 auxiliary channel in this end's MP.
+const V34_AUXILIARY_REGISTER: u8 = 75;
 
 fn v92_pcm_upstream_wanted() -> bool {
     match std::env::var("BINMODEM_V92_PCM_UP") {
@@ -222,6 +226,9 @@ enum Pump {
     /// V.90's digital modem, answering: codewords downstream at exactly the
     /// levels the far end's encoder turns back into them, and V.34 upstream.
     V90Server(Box<v90::server::Line>),
+    /// V.33: 14 400 or 12 000 on a four-wire leased circuit, each end
+    /// sending all the time, with no echo canceller and no answer tone.
+    V33(Box<v33::Modem>),
 }
 
 impl Pump {
@@ -258,6 +265,7 @@ impl Pump {
             Self::V34(m) => m.step(line),
             Self::V90(m) => m.step(line),
             Self::V90Server(m) => m.step(line),
+            Self::V33(m) => m.step(line),
         }
     }
 
@@ -319,6 +327,12 @@ impl Pump {
                 v90::startup::Status::Retraining => Progress::Retraining,
                 v90::startup::Status::ClearedDown | v90::startup::Status::Failed(_) => Progress::Failed,
             },
+            Self::V33(m) => match m.status() {
+                v33::Status::Negotiating => Progress::Negotiating,
+                v33::Status::Connected(rate) => Progress::both_ways(rate),
+                v33::Status::Retraining => Progress::Retraining,
+                v33::Status::Failed => Progress::Failed,
+            },
         }
     }
 
@@ -334,7 +348,8 @@ impl Pump {
             Self::V90(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
             Self::V90Server(m) => m.modem().round_trip().map(|s| (s * 1000.0).round() as u32),
             Self::V22bis(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
-            Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) => None,
+            // A leased circuit has no round trip that anything measures.
+            Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) | Self::V33(_) => None,
         }
     }
 
@@ -354,6 +369,7 @@ impl Pump {
             Self::V34(m) => m.carrier(),
             Self::V90(m) => m.carrier(),
             Self::V90Server(m) => m.modem().carrier(),
+            Self::V33(m) => m.carrier(),
         }
     }
 
@@ -367,6 +383,7 @@ impl Pump {
             Self::V34(m) => m.take_bits(),
             Self::V90(m) => m.take_bits(),
             Self::V90Server(m) => m.modem_mut().take_bits(),
+            Self::V33(m) => m.take_bits(),
         }
     }
 
@@ -380,6 +397,7 @@ impl Pump {
             Self::V34(m) => m.send_bits(bits),
             Self::V90(m) => m.send_bits(bits),
             Self::V90Server(m) => m.modem_mut().send_bits(bits),
+            Self::V33(m) => m.send_bits(bits),
         }
     }
 
@@ -394,7 +412,7 @@ impl Pump {
             Self::V34(m) => m.accepts_bits(),
             Self::V90(m) => m.accepts_bits(),
             Self::V90Server(m) => m.modem().accepts_bits(),
-            Self::V22bis(_) | Self::V32(_) | Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) => true,
+            Self::V22bis(_) | Self::V32(_) | Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) | Self::V33(_) => true,
         }
     }
 
@@ -433,6 +451,7 @@ impl Pump {
             Self::V34(m) => m.pending_bits(),
             Self::V90(m) => m.pending_bits(),
             Self::V90Server(m) => m.modem().pending_bits(),
+            Self::V33(m) => m.pending_bits(),
         }
     }
 
@@ -453,6 +472,7 @@ impl Pump {
             // Upstream is V.34's, and that is what this end reads.
             Self::V90Server(m) => m.modem().constellation_point(),
             Self::Bell212(m) => m.constellation_point(),
+            Self::V33(m) => Some(m.constellation_point()),
             Self::Bell103(_) | Self::Bell202(_) => None,
         }
     }
@@ -498,6 +518,7 @@ impl Pump {
             Self::V22bis(m) => Some(m.residual_error()),
             Self::Bell212(m) => m.residual_error(),
             Self::V32(m) => Some(m.residual_error()),
+            Self::V33(m) => Some(m.residual_error()),
             // V.34 keeps its error as a power in decibels; as a distance it
             // is the root of that.
             Self::V34(m) => m.snr_db().map(|db| 10f64.powf(-db / 20.0)),
@@ -518,6 +539,7 @@ impl Pump {
     fn reception(&self) -> Option<f64> {
         match self {
             Self::V32(m) => Some(m.residual_error() / m.point_spacing()),
+            Self::V33(m) => Some(m.residual_error() / m.point_spacing()),
             Self::V22bis(_)
             | Self::Bell103(_)
             | Self::Bell212(_)
@@ -553,13 +575,14 @@ impl Pump {
             Self::V90(m) if m.is_v90() => m.points(),
             Self::V90(m) => m.v34().constellation_size().unwrap_or(2),
             Self::V90Server(m) => m.modem().constellation_size().unwrap_or(2),
+            Self::V33(m) => m.constellation_size(),
         }
     }
 
     /// Short name for the signal shape, as a faceplate would print it.
     fn shape(&self) -> &'static str {
         match self {
-            Self::V22bis(_) | Self::V32(_) => match self.states() {
+            Self::V22bis(_) | Self::V32(_) | Self::V33(_) => match self.states() {
                 // A trellis code carries one bit fewer than its alphabet
                 // suggests; the extra one is the encoder's, so the name says
                 // coded rather than a larger alphabet.
@@ -627,6 +650,7 @@ impl Pump {
             Self::V90Server(m) if m.modem().is_v92() => "V.92",
             Self::V90Server(m) if m.modem().is_v90() || m.modem().v34().training().is_none() => "V.90",
             Self::V90Server(_) => "V.34",
+            Self::V33(_) => "V.33",
         }
     }
 
@@ -642,6 +666,7 @@ impl Pump {
             Self::V34(m) => m.phase(),
             Self::V90(m) => m.phase(),
             Self::V90Server(m) => m.phase(),
+            Self::V33(m) => m.phase(),
         }
     }
 
@@ -1746,6 +1771,7 @@ impl Modem {
             Some(Pump::V90Server(m)) if m.modem().is_v92() => m.modem().constellation_peak().map_or(1.0, |peak| peak as f32),
             // Otherwise the server plots what comes up, which is V.34's.
             Some(Pump::V90Server(m)) => m.modem().constellation_peak().map_or(1.0, |peak| peak.max(1.0) as f32),
+            Some(Pump::V33(m)) if m.constellation_size() > 4 => m.constellation_peak() as f32,
             _ => 1.0,
         }
     }
@@ -1776,6 +1802,7 @@ impl Modem {
                 Some(s) if s.holding() == hst::Holding::Forward => "8DPSK",
                 // The forward channel is V.32bis's trellis code.
                 Some(s) => match s.points() {
+                    256 => "256TCM",
                     128 => "128TCM",
                     64 => "64TCM",
                     32 => "32TCM",
@@ -1825,6 +1852,7 @@ impl Modem {
                 "B103" => "Bell 103",
                 "B212" => "Bell 212A",
                 "B202" => "Bell 202",
+                "V33" => "V.33",
                 "V21" => "V.21",
                 _ => "V.22bis",
             },
@@ -2211,6 +2239,8 @@ impl Modem {
                 _ => "establishing",
             },
             Phase::Transparent => "none",
+            Phase::Alternative if ec.is_connected() => "connected",
+            Phase::Alternative => "establishing",
         }
     }
 
@@ -2222,6 +2252,12 @@ impl Modem {
     /// in 65536 through while it does.
     pub fn error_control_detail(&self) -> &'static str {
         match self.ec.as_ref() {
+            Some(ec) if ec.is_connected() && ec.alternative_class().is_some() => match ec.alternative_class() {
+                Some(2) => "MNP 2",
+                Some(3) => "MNP 3",
+                Some(4) => "MNP 4",
+                _ => "MNP 5",
+            },
             Some(ec) if ec.is_connected() => match ec.fcs() {
                 ec::hdlc::Fcs::Bits32 => "V.42, FCS-32",
                 ec::hdlc::Fcs::Bits16 => "V.42, FCS-16",
@@ -2394,6 +2430,40 @@ impl Modem {
     /// Whether S70 offers x2.
     pub fn x2(&self) -> bool {
         self.at.regs.get(X2_REGISTER) == Ok(1)
+    }
+
+    /// Enable the V.34 auxiliary channel in this end's MP from the next call
+    /// on, or not: S75. The channel is used when the far end's MP enables it
+    /// too (V.34 8.3).
+    pub fn set_v34_auxiliary(&mut self, on: bool) {
+        let _ = self.at.regs.set(V34_AUXILIARY_REGISTER, u32::from(on));
+    }
+
+    /// Whether S75 enables the V.34 auxiliary channel.
+    pub fn v34_auxiliary_enabled(&self) -> bool {
+        self.at.regs.get(V34_AUXILIARY_REGISTER) == Ok(1)
+    }
+
+    /// Whether this V.34 call's data mode carries the auxiliary channel.
+    pub fn v34_auxiliary(&self) -> bool {
+        matches!(self.pump.as_ref(), Some(Pump::V34(m)) if m.has_auxiliary())
+    }
+
+    /// Bytes for the V.34 auxiliary channel: a side channel of 20 bytes a
+    /// second beside the data, apart from error control and the DTE. Dropped
+    /// when the call is not V.34 or not yet in phases 3 and 4.
+    pub fn send_v34_auxiliary(&mut self, bytes: &[u8]) {
+        if let Some(Pump::V34(m)) = self.pump.as_mut() {
+            m.send_auxiliary_bytes(bytes);
+        }
+    }
+
+    /// The far end's V.34 auxiliary channel bytes, taken.
+    pub fn take_v34_auxiliary(&mut self) -> Vec<u8> {
+        match self.pump.as_mut() {
+            Some(Pump::V34(m)) => m.take_auxiliary_bytes(),
+            _ => Vec::new(),
+        }
     }
 
     fn server_info0d(&self) -> datapump::v34::info::Info0d {
@@ -3099,6 +3169,18 @@ impl Modem {
                         // ends' proposals, so these are ceilings twice over.
                         stack.offer_dictionary(c.max_dict, c.max_string);
                     }
+                    // V.42's alternative procedure, MNP, where the terminal
+                    // asked for it (V.250 Table 20, `\N`, `&Q`). Last, since
+                    // MNP only starts the call at once in place of V.42.
+                    let when = match self.at.error_control.alternative(answering) {
+                        at::Alternative::Never => ec::stack::AltUse::Never,
+                        at::Alternative::Fallback => ec::stack::AltUse::Fallback,
+                        at::Alternative::Only => ec::stack::AltUse::Only,
+                    };
+                    if when != ec::stack::AltUse::Never && self.want_error_control {
+                        let offer = ec::alt::Offer { class: self.at.mnp_class, mnp5: self.at.mnp5, ..ec::alt::Offer::default() };
+                        stack = stack.with_alternative(when, offer);
+                    }
                     if std::env::var_os("V92_EC_TRACE").is_some() {
                         eprintln!("V92EC created at {:.2}s", self.call_samples as f64 / self.fs);
                     }
@@ -3165,10 +3247,11 @@ impl Modem {
         self.state = State::Data;
         self.escape.reset();
 
-        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A,
-        // which this modem does not do, so the report is between two.
+        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A:
+        // MNP.
         if self.at.config.report_error_control {
-            let kind = if self.error_controlled() { "LAPM" } else { "NONE" };
+            let mnp = self.ec.as_ref().is_some_and(|e| e.alternative_class().is_some());
+            let kind = if mnp { "ALT" } else if self.error_controlled() { "LAPM" } else { "NONE" };
             self.at.emit(ResultCode::Extended(format!("+ER: {kind}")));
         }
         // Table 29/V.250. Both are negotiated as a pair here -- both
@@ -3176,8 +3259,11 @@ impl Modem {
         // arise. It used to say V42B whenever anything was compressing,
         // V.44 included.
         if self.at.config.report_compression {
+            // MNP 5 has no value in Table 29, which leaves "other
+            // compression" out of scope; this one names it as modems did.
             let kind = match self.compression_name() {
                 Some("V.44") => "V44",
+                Some("MNP 5") => "MNP5",
                 Some(_) => "V42B",
                 None => "NONE",
             };
@@ -3546,6 +3632,13 @@ impl Modem {
                 }
             }
         }
+        // V.42 A.7.2: an LD, or N400 used up, ends an MNP link, and "the
+        // entity shall terminate all protocol procedures and terminate the
+        // physical connection".
+        if self.ec.as_ref().is_some_and(Stack::released) {
+            self.end_call(Ended::CarrierLost);
+            return;
+        }
         self.announce_connect();
 
         let Some(pump) = self.pump.as_mut() else { return };
@@ -3857,7 +3950,10 @@ impl Modem {
             // exchange". Asking costs one octet in a sequence already being
             // sent, and what comes back is a second opinion on the question
             // the detection phase is about to ask over a much worse channel.
-            if self.want_error_control {
+            //
+            // Not from an end that takes MNP only: it would say LAPM and then
+            // not do it, and the far end skips the MNP it would have tried.
+            if self.want_error_control && !self.mnp_only() {
                 negotiation = negotiation.offering_lapm();
             }
             // V.ARC, for a far end that is another of these: a block in the
@@ -3935,7 +4031,8 @@ impl Modem {
             // answers with V.25's tone, as a V.21 modem does, rather than
             // ANSam, and nothing after V.8 has been taught to skip it.
             // Nor for the Bell modems: V.8 is for V-series ones.
-            "B103" | "V21" | "B212" | "B202" => None,
+            // Nor for V.33, which has no switched-network start-up at all.
+            "B103" | "V21" | "B212" | "B202" | "V33" => None,
             _ => Some(Modulation::V22bis),
         }) else {
             return Modulations::NONE;
@@ -4041,6 +4138,12 @@ impl Modem {
         out
     }
 
+    /// Whether this end takes MNP and not LAPM on the call it is placing or
+    /// answering (V.250 Table 20: `<orig_rqst>` 4, `<ans_fbk>` 6).
+    fn mnp_only(&self) -> bool {
+        self.at.error_control.alternative(self.role == Role::Answering) == at::Alternative::Only
+    }
+
     /// What this end tells a V.8 bis far end it can do: the data mode, the
     /// modulations `+MS` allows, and V.42 if error control is wanted.
     fn bis_capabilities(&self) -> v8::bis::Message {
@@ -4051,8 +4154,8 @@ impl Modem {
         let at_least = |names: &[&str]| names.contains(&carrier);
         let data = Data {
             transparent: true,
-            v42: self.want_error_control,
-            v42bis: self.want_error_control && self.at.compression.wanted(),
+            v42: self.want_error_control && !self.mnp_only(),
+            v42bis: self.want_error_control && !self.mnp_only() && self.at.compression.wanted(),
             v34: at_least(&["V34", "V90", "V92"]),
             v32bis: at_least(&["V32B", "V34", "V90", "V92"]),
             v32: at_least(&["V32", "V32B", "V34", "V90", "V92"]),
@@ -4415,7 +4518,11 @@ impl Modem {
                     Role::Calling => v34::phase2::Role::Call,
                     Role::Answering => v34::phase2::Role::Answer,
                 };
-                Pump::V34(Box::new(v34::startup::Modem::new(role, self.fs)))
+                let mut modem = v34::startup::Modem::new(role, self.fs);
+                if self.v34_auxiliary_enabled() {
+                    modem.set_asks(v34::training::Asks { auxiliary: Some(true), ..modem.asks() });
+                }
+                Pump::V34(Box::new(modem))
             }
             "V32" | "V32B" => {
                 let hs_role = match role {
@@ -4486,6 +4593,13 @@ impl Modem {
                     Role::Answering => bell103::Role::Answer,
                 };
                 Pump::Bell202(Box::new(bell202::Modem::new(hs_role, self.fs)))
+            }
+            // Both ends of a leased circuit are the same: each starts its
+            // synchronizing signal at once (clause 8/V.33), whichever of D
+            // and A put it on the line. A ceiling under 14 400 is 12 000.
+            "V33" => {
+                let most = if self.rate_range().1 >= 14_400 { v33::Rate::R14400 } else { v33::Rate::R12000 };
+                Pump::V33(Box::new(v33::Modem::new(most, self.fs)))
             }
             _ => {
                 let hs_role = match role {
@@ -4661,9 +4775,9 @@ impl Modem {
         // The original Courier HST of 1986: one forward rate and the slower
         // back channel, which is what it had before 14 400 and 450 came.
         let cfg = if self.at.modulation.carrier == "HST96" {
-            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, ..hst::Config::default() }
+            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, mnp5: self.at.mnp5, ..hst::Config::default() }
         } else {
-            hst::Config { rates, ..hst::Config::default() }
+            hst::Config { rates, mnp5: self.at.mnp5, ..hst::Config::default() }
         };
         self.hst = Some(hst::call::Call::new(self.fs, side, cfg));
     }
@@ -4805,7 +4919,7 @@ impl Modem {
 }
 
 /// The forward rates an HST call may offer, slowest first.
-static HST_RATES: [hst::Rate; 4] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400];
+static HST_RATES: [hst::Rate; 5] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400, hst::Rate::R16800];
 /// How long an HST call may take from going off hook to MNP being up.
 const HST_WAIT_MS: u32 = 60_000;
 /// Octets an HST call holds unacknowledged before it stops taking more from

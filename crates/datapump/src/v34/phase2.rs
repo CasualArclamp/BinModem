@@ -954,7 +954,11 @@ impl Modem {
             low_carrier_3200: true,
             high_carrier_3200: true,
             transmit_3429: true,
-            can_reduce_power: false,
+            // Every transmitter here takes the reduction the far end asks
+            // for (`qam::Transmitter::new`), from phase 3 on (11.2: "all
+            // signals except L1 shall be transmitted at the nominal transmit
+            // power level" in phase 2).
+            can_reduce_power: true,
             asymmetry: 5,
             cme: false,
             constellation_1664: true,
@@ -1507,9 +1511,24 @@ impl Modem {
                     if std::env::var_os("PHASE2_TRACE").is_some() {
                         eprintln!("P2TRACE info1d probed={probed:?} frequency={frequency_offset:?}");
                     }
+                    // One power reduction for whichever symbol rate the answer
+                    // modem picks: the least any usable one comes to, so that
+                    // none of them loses a data rate to it.
+                    let (min_power_reduction, tolerated) = reading.as_ref().map_or((0, 0), |reading| {
+                        SymbolRate::ALL
+                            .iter()
+                            .map(|&r| (r, probed[r.index() as usize]))
+                            .filter(|(_, p)| p.max_rate > 0)
+                            .map(|(r, p)| {
+                                let (reduction, more) = reading.power_reduction(r, p, &far, wide);
+                                (reduction, reduction + more)
+                            })
+                            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+                            .unwrap_or((0, 0))
+                    });
                     let mut info1c = Info1c {
-                        min_power_reduction: 0,
-                        additional_power_reduction: 0,
+                        min_power_reduction,
+                        additional_power_reduction: tolerated - min_power_reduction,
                         md_length: 0,
                         probed,
                         frequency_offset,
@@ -1846,9 +1865,11 @@ impl Modem {
             .or_else(|| best(&towards_answer_rates))
             .and_then(|(r, _)| towards_answer.iter().find(|x| x.0 == r).map(|x| (x.0, x.2)))
             .unwrap_or((answer_to_call, Probed::default()));
+        let (min_power_reduction, additional_power_reduction) =
+            self.reading.as_ref().map_or((0, 0), |x| x.power_reduction(call_to_answer, probed, &far, wide));
         Info1a {
-            min_power_reduction: 0,
-            additional_power_reduction: 0,
+            min_power_reduction,
+            additional_power_reduction,
             md_length: 0,
             probed,
             answer_to_call,

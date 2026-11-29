@@ -8,6 +8,10 @@ pub enum Command {
     /// Basic syntax: a single letter, optionally prefixed with `&`, with an
     /// optional decimal number (V.250 5.3.1).
     Basic { amp: bool, letter: char, number: Option<u32> },
+    /// A basic command with the `\` or `%` prefix that modems before V.250
+    /// used for error control and compression (`\N`, `%C`). V.250 5.3.1
+    /// reserves only `&` for this; these are the manufacturers'.
+    Prefixed { prefix: char, letter: char, number: Option<u32> },
     /// `D<dial string>`; the rest of the line belongs to it (V.250 6.3.1).
     Dial(String),
     /// `S<n>?` — read an S-parameter (V.250 5.3.2).
@@ -179,6 +183,18 @@ pub fn parse_body(body: &str) -> Result<Vec<Command>, ParseError> {
             continue;
         }
 
+        if c == '\\' || c == '%' {
+            cur.bump();
+            cur.skip_spaces();
+            let letter = cur.bump().ok_or(ParseError::UnexpectedChar(c))?;
+            if !letter.is_ascii_alphabetic() {
+                return Err(ParseError::UnexpectedChar(letter));
+            }
+            let number = cur.number()?;
+            out.push(Command::Prefixed { prefix: c, letter: letter.to_ascii_uppercase(), number });
+            continue;
+        }
+
         if !c.is_ascii_alphabetic() {
             return Err(ParseError::UnexpectedChar(c));
         }
@@ -302,6 +318,20 @@ mod tests {
         // V.250 5.2.1.
         assert_eq!(parse_body(" E 0  Q 1 ").unwrap(),
                    vec![basic('E', Some(0)), basic('Q', Some(1))]);
+    }
+
+    #[test]
+    fn parses_backslash_and_percent_commands() {
+        assert_eq!(
+            parse_body("\\n3%c1&Q5").unwrap(),
+            vec![
+                Command::Prefixed { prefix: '\\', letter: 'N', number: Some(3) },
+                Command::Prefixed { prefix: '%', letter: 'C', number: Some(1) },
+                Command::Basic { amp: true, letter: 'Q', number: Some(5) },
+            ]
+        );
+        assert!(parse_body("\\").is_err());
+        assert!(parse_body("%3").is_err());
     }
 
     #[test]

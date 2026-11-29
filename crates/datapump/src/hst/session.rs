@@ -57,6 +57,10 @@ pub struct Config {
     /// Let the receiving end move the forward rate down and up with the
     /// line, as the Courier's online fallback does.
     pub fallback: bool,
+    /// Offer MNP class 5 compression in the link request (parameter 9, as
+    /// the Courier's firmware builds it); it runs if the far end offers it
+    /// too.
+    pub mnp5: bool,
 }
 
 impl Default for Config {
@@ -67,6 +71,7 @@ impl Default for Config {
             turnaround_backlog: 256,
             min_hold_ms: 3000,
             fallback: true,
+            mnp5: true,
         }
     }
 }
@@ -108,6 +113,7 @@ const ASSUME_MS: u32 = 2500;
 /// error rate of 1e-5.
 fn working_snr(rate: Rate) -> f64 {
     match rate {
+        Rate::R16800 => 30.0,
         Rate::R14400 => 27.0,
         Rate::R12000 => 24.0,
         Rate::R9600 => 21.0,
@@ -191,6 +197,7 @@ impl Session {
             window: 8,
             max_data: 64,
             optimize: 3,
+            compression: if cfg.mnp5 { mnp::COMPRESSION_MNP5 } else { 0 },
             hst: Some(HstParam {
                 flags: HstParam::HST | if cfg.back == BackRate::B300 { HstParam::BACK_300 } else { 0 },
                 rates: rate_mask(cfg.rates),
@@ -199,7 +206,7 @@ impl Session {
         let role = if side == Side::Caller { Role::Originator } else { Role::Responder };
         let mut link = Link::new(role, ours);
         // Long enough to cover a forward training and a handover.
-        link.set_timing(Timing { retransmit_ms: 3000, retries: 15 });
+        link.set_timing(Timing { retransmit_ms: 3000, retries: 15, ..Timing::default() });
         link.connect();
         let mut s = Self {
             fs,
@@ -322,6 +329,11 @@ impl Session {
         self.link.is_connected()
     }
 
+    /// Whether MNP class 5 compression runs on the link.
+    pub fn compressing(&self) -> bool {
+        self.link.compressing()
+    }
+
     /// Octets queued to send and not yet acknowledged.
     pub fn backlog(&self) -> usize {
         self.link.backlog()
@@ -361,6 +373,8 @@ impl Session {
     /// Start transmitting on `which`, and listening on the other.
     fn take(&mut self, which: Holding) {
         self.holding = which;
+        // USR's short data frames go on the back channel (see `ec::mnp`).
+        self.link.set_short_frames(which == Holding::Back);
         self.enc = Encoder::new(Fcs::Bits16);
         self.dec = Decoder::new(Fcs::Bits16);
         match which {
@@ -614,7 +628,7 @@ impl Session {
         }
         let snr = self.frx.snr_db();
         let allowed = |r: Rate| self.agreed_rates & (1 << rate_code(r)) != 0;
-        let ladder = [Rate::R7200, Rate::R9600, Rate::R12000, Rate::R14400];
+        let ladder = [Rate::R7200, Rate::R9600, Rate::R12000, Rate::R14400, Rate::R16800];
         let here = ladder.iter().position(|&r| r == self.rate).unwrap_or(0);
         let lowest = ladder.iter().copied().find(|&r| allowed(r)).unwrap_or(Rate::R7200);
         if self.rate == lowest && snr < working_snr(lowest) - 6.0 {

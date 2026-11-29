@@ -483,6 +483,51 @@ fn two_modems_asked_for_v34_connect_at_33600_and_carry_data() {
 /// The Retrain button: a full retrain (11.5) from data mode, back through
 /// phase 2 and up again on the same call, with the terminals still talking
 /// afterwards. The whole stack, as the window drives it.
+/// S75 at both ends enables V.34's 200 bit/s auxiliary channel in both MPs,
+/// and the modem layer reads and writes it as a side channel of bytes, apart
+/// from what the terminals send. With S75 at one end only, there is none.
+#[test]
+fn s75_at_both_ends_gives_a_v34_call_a_side_channel() {
+    for (caller_on, host_on) in [(true, true), (true, false)] {
+        let mut p = Pair::new();
+        Pair::type_at(&mut p.host, "AT+MS=V34");
+        Pair::type_at(&mut p.caller, "AT+MS=V34");
+        Pair::type_at(&mut p.host, if host_on { "ATS75=1" } else { "ATS75=0" });
+        Pair::type_at(&mut p.caller, if caller_on { "ATS75=1" } else { "ATS75=0" });
+        p.run(0.05);
+        assert_eq!((p.caller.v34_auxiliary_enabled(), p.host.v34_auxiliary_enabled()), (caller_on, host_on));
+        Pair::type_at(&mut p.host, "ATA");
+        Pair::type_at(&mut p.caller, "ATD5551234");
+        for _ in 0..200 {
+            p.run(0.1);
+            if p.caller.state() == State::Data && p.host.state() == State::Data {
+                break;
+            }
+        }
+        assert_eq!(p.caller.state(), State::Data, "{}", p.caller_saw());
+        let both = caller_on && host_on;
+        assert_eq!((p.caller.v34_auxiliary(), p.host.v34_auxiliary()), (both, both));
+        p.at_caller.clear();
+        p.at_host.clear();
+        p.caller.send_v34_auxiliary(b"side from the caller");
+        p.host.send_v34_auxiliary(b"side from the host");
+        for b in b"cactus\r" {
+            p.caller.feed_dte(*b);
+        }
+        p.run(2.0);
+        let (at_host, at_caller) = (p.host.take_v34_auxiliary(), p.caller.take_v34_auxiliary());
+        if both {
+            assert_eq!(at_host, b"side from the caller");
+            assert_eq!(at_caller, b"side from the host");
+        } else {
+            assert!(at_host.is_empty() && at_caller.is_empty(), "{at_host:?} {at_caller:?}");
+        }
+        // The terminals see the data and nothing of the side channel.
+        assert!(p.host_saw().contains("cactus"), "the host saw {:?}", p.host_saw());
+        assert!(!p.host_saw().contains("side"), "the host saw {:?}", p.host_saw());
+    }
+}
+
 #[test]
 fn a_v34_call_retrains_the_whole_way_and_comes_back() {
     let mut p = Pair::new();

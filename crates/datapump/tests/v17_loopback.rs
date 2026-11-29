@@ -34,6 +34,8 @@ fn working_snr(rate: Rate) -> f64 {
         Rate::R12000 => 24.0,
         Rate::R9600 => 21.0,
         Rate::R7200 => 18.0,
+        // HST's, not V.17's: one more bit, 3 dB more.
+        Rate::R16800 => 30.0,
     }
 }
 
