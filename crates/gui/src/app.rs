@@ -230,6 +230,13 @@ impl Modulation {
             14 => &[9600],
             // V.33 clause 3: 14 400, and 12 000 to fall back to.
             15 => &[12_000, 14_400],
+            // V.23 clause 2: mode 1 up to 600 and mode 2 up to 1200. The
+            // backward channel's 75 goes with either.
+            16 | 17 => &[600, 1200],
+            // V.26 clause 3: 2400 and nothing else.
+            18 | 19 => &[2400],
+            // V.26 bis 1 b) and V.26 ter 2.5.1: 2400, and 1200 to fall back to.
+            20 | 21 => &[1200, 2400],
             // V.34 5.1: "2400 bit/s to 33 600 bit/s in multiples of 2400".
             _ => &[
                 2400, 4800, 7200, 9600, 12_000, 14_400, 16_800, 19_200, 21_600, 24_000, 26_400,
@@ -1151,7 +1158,7 @@ impl ScopeApp {
     ///
     /// Positions are what the rate lists, the ceilings and the default go by,
     /// so a new one goes on the end rather than where it might read best.
-    const CARRIERS: [(&'static str, &'static str); 16] = [
+    const CARRIERS: [(&'static str, &'static str); 22] = [
         ("B103", "Bell 103 - 300 bit/s"),
         ("V22B", "V.22bis - 1200 or 2400"),
         ("V32", "V.32 - 4800 or 9600"),
@@ -1197,6 +1204,30 @@ impl ScopeApp {
         (
             "V33",
             "V.33 - 14400 or 12000 on a four-wire leased line: one pair of wires each way, no dialling, no answer tone and no echo canceller. For two sound cards wired out to in, or another V.33 modem on a leased circuit",
+        ),
+        (
+            "V23C",
+            "V.23 - 1200 bit/s one way and 75 back, as Prestel and Minitel: the end that calls receives 1200. No error control",
+        ),
+        (
+            "V23S",
+            "V.23 half duplex - 1200 bit/s FSK both ways, one end at a time. No error control",
+        ),
+        (
+            "V26",
+            "V.26 - 2400 bit/s four-phase DPSK both ways, alternative A. For four wires or a cable: it does not cancel echo",
+        ),
+        (
+            "V26ALTB",
+            "V.26 alternative B - the same, with each phase change an eighth of a turn more",
+        ),
+        (
+            "V26B",
+            "V.26 bis - 2400 or 1200 bit/s DPSK, half duplex: the two ends take turns. No error control",
+        ),
+        (
+            "V26T",
+            "V.26 ter - 2400 or 1200 bit/s DPSK both ways at once on two wires, each end cancelling its own echo",
         ),
     ];
 
@@ -5413,15 +5444,21 @@ impl ScopeApp {
     /// A modulation and nothing else. The rate is the modem's to find: every
     /// one of these settles on the fastest the line will carry, and a ceiling
     /// set on purpose is in the Advanced window with the rest of AT+MS.
-    const MODES: [(usize, &'static str); 16] = [
+    const MODES: [(usize, &'static str); 22] = [
         (7, "V.92"),
         (5, "V.90"),
         (4, "V.34"),
         (3, "V.32bis"),
         (2, "V.32"),
         (1, "V.22bis"),
+        (21, "V.26 ter"),
+        (20, "V.26 bis"),
+        (18, "V.26"),
+        (19, "V.26 alt B"),
         (11, "Bell 212A"),
         (12, "Bell 202"),
+        (16, "V.23"),
+        (17, "V.23 half duplex"),
         (6, "V.21"),
         (0, "Bell 103"),
         // Not a Recommendation's, and only for another of its kind.
@@ -6731,6 +6768,14 @@ fn family(modulation: &str) -> (Color32, Option<u32>, &'static str) {
         "V.22bis" => (QAM, Some(600), "QAM at 600 baud on two carriers, 1200 Hz calling and 2400 Hz answering."),
         "Bell 212A" => (QAM, Some(600), "Four-phase DPSK at 600 baud, 1200 Hz calling and 2400 Hz answering: V.22's modulation."),
         "Bell 202" => (FSK, Some(1200), "Frequency-shift keying, 1200 Hz mark and 2200 Hz space, one direction at a time."),
+        "V.23" => (
+            FSK,
+            None,
+            "Frequency-shift keying: 1300 Hz mark and 2100 Hz space at 1200 baud, and 390 and 450 Hz at 75 baud back.",
+        ),
+        "V.26" | "V.26 bis" | "V.26 ter" => {
+            (QAM, Some(1200), "Four-phase DPSK at 1200 baud on 1800 Hz: the phase change carries two bits, or one at 1200 bit/s.")
+        }
         "V.32" | "V.32bis" => (
             QAM,
             Some(2400),
@@ -7431,7 +7476,7 @@ mod modulation_tests {
         assert_eq!(Modulation::rates(11), &[300, 1200]);
         assert_eq!(ScopeApp::CARRIERS[12].0, "B202");
         assert_eq!(Modulation::rates(12), &[1200]);
-        assert_eq!(ScopeApp::CARRIERS.len(), 16);
+        assert_eq!(ScopeApp::CARRIERS.len(), 22);
         assert_eq!(ScopeApp::CARRIERS[14].0, "HST96");
         assert_eq!(Modulation::rates(14), &[9600]);
         assert_eq!(ScopeApp::CARRIERS[15].0, "V33");
@@ -7461,6 +7506,8 @@ mod modulation_tests {
             automode,
             min_rate,
             max_rate,
+            min_rx_rate: 0,
+            max_rx_rate: 0,
         };
         let held = Modulation::default();
         let v22b = ms("V22B", true, 0, 0);

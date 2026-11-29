@@ -294,6 +294,21 @@ impl Modem {
         }
     }
 
+    /// The same answering end with sequence A already behind it: what
+    /// automode offers after its own answer tone. Sequence B starts at once.
+    pub fn past_answer_tone(mut self) -> Self {
+        if self.state == State::AnswerTone {
+            self.begin_rates();
+        }
+        self
+    }
+
+    /// Whether an answering end offered by automode has heard the caller's
+    /// rate pattern.
+    pub fn heard_caller(&self) -> bool {
+        !matches!(self.state, State::AnswerTone | State::SendRates | State::AwaitRate)
+    }
+
     /// What this end offers or asks for in sequence B.
     fn my_rates(&self) -> Rates {
         if self.ceiling >= 2400 { Rates::Both } else { Rates::Only1200 }
@@ -452,7 +467,9 @@ impl Modem {
             }
             State::Quiet => {
                 if self.zeros >= RUN {
-                    self.send_sync(&[false; 2 * RUN], Fill::Bits(false));
+                    // Four runs' worth, so that the calling end hears one
+                    // whole run even if it is slow to find the burst.
+                    self.send_sync(&[false; 4 * RUN], Fill::Bits(false));
                     self.zeros = 0;
                     self.heard_run = false;
                     self.enter(State::DuplexZeros);

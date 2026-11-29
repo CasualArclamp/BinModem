@@ -64,6 +64,7 @@ struct Pair {
     caller: End,
     host: End,
     trace: Vec<String>,
+    far: f64,
 }
 
 impl Pair {
@@ -73,6 +74,7 @@ impl Pair {
             caller: End::new(Role::Originate, caller_ceiling, 11, rms),
             host: End::new(Role::Answer, host_ceiling, 2222, rms),
             trace: Vec::new(),
+            far: FAR,
         }
     }
 
@@ -80,8 +82,8 @@ impl Pair {
         let mut last = (String::new(), String::new());
         for i in 0..(seconds * FS) as usize {
             let (a, b) = (self.caller.out, self.host.out);
-            let at_caller = b * FAR + a * ECHO + self.caller.noise.next();
-            let at_host = a * FAR + b * ECHO + self.host.noise.next();
+            let at_caller = b * self.far + a * ECHO + self.caller.noise.next();
+            let at_host = a * self.far + b * ECHO + self.host.noise.next();
             self.caller.out = self.caller.modem.step(at_caller);
             self.host.out = self.host.modem.step(at_host);
             self.caller.collect();
@@ -95,7 +97,12 @@ impl Pair {
     }
 
     fn connect(caller_ceiling: u32, host_ceiling: u32, snr_db: Option<f64>, rate: u32) -> Self {
+        Self::connect_on(FAR, caller_ceiling, host_ceiling, snr_db, rate)
+    }
+
+    fn connect_on(far: f64, caller_ceiling: u32, host_ceiling: u32, snr_db: Option<f64>, rate: u32) -> Self {
         let mut p = Self::new(caller_ceiling, host_ceiling, snr_db);
+        p.far = far;
         p.run(12.0);
         let trace = p.trace.join("\n");
         assert_eq!(p.caller.modem.status(), Status::Connected(rate), "caller\n{trace}");
@@ -112,7 +119,11 @@ fn payload(len: usize) -> Vec<u8> {
 }
 
 fn both_ways(caller_ceiling: u32, host_ceiling: u32, snr_db: Option<f64>, rate: u32) {
-    let mut p = Pair::connect(caller_ceiling, host_ceiling, snr_db, rate);
+    both_ways_on(FAR, caller_ceiling, host_ceiling, snr_db, rate);
+}
+
+fn both_ways_on(far: f64, caller_ceiling: u32, host_ceiling: u32, snr_db: Option<f64>, rate: u32) {
+    let mut p = Pair::connect_on(far, caller_ceiling, host_ceiling, snr_db, rate);
     // Whatever came before data is not data.
     p.caller.got.clear();
     p.host.got.clear();
@@ -145,4 +156,11 @@ fn a_caller_held_to_1200_gets_1200() {
 #[test]
 fn an_answerer_held_to_1200_gets_1200() {
     both_ways(2400, 1200, Some(20.0), 1200);
+}
+
+#[test]
+fn a_line_with_no_loss() {
+    // The far end louder than the echo, as on a cable between two sound
+    // cards: the order of the two is the other way round from a real line.
+    both_ways_on(1.0, 2400, 2400, None, 2400);
 }

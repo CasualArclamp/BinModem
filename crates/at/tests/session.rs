@@ -382,10 +382,10 @@ fn modulation_selection_accepts_what_it_advertises() {
 #[test]
 fn a_modulation_that_is_not_offered_is_refused() {
     // Accepting one and then using something else is how a terminal ends up
-    // believing a connection is something it is not. V23 and V26 are simply
-    // not implemented at all.
+    // believing a connection is something it is not. V23 is no name of V.250
+    // Table 13's -- it has V23C and V23S -- and V27TC is not implemented.
     let mut it = quiet_dce();
-    for refused in ["V23", "V26"] {
+    for refused in ["V23", "V27TC"] {
         let (out, actions) = send(&mut it, &format!("AT+MS={refused}{CR}"));
         assert!(out.contains("ERROR"), "+MS={refused} answered {out:?}");
         assert!(actions.is_empty());
@@ -396,10 +396,27 @@ fn a_modulation_that_is_not_offered_is_refused() {
     // V.90 with V.92's phase 2, which is built, and PCM upstream, which Data
     // mode does not reach yet: it is offered because the exchange it names is
     // real.
-    for offered in ["B103", "B212", "B202", "V21", "V22B", "V32", "V34", "V90", "V92"] {
+    for offered in ["B103", "B212", "B202", "V21", "V22B", "V23C", "V23S", "V26", "V26ALTB", "V26B", "V26T", "V32", "V34", "V90", "V92"] {
         let (out, _) = send(&mut it, &format!("AT+MS={offered}{CR}"));
         assert!(out.contains("OK"), "+MS={offered} answered {out:?}");
     }
+}
+
+#[test]
+fn the_receive_rates_select_a_direction_of_v23() {
+    // V.250 6.4.1: <min_rx_rate> and <max_rx_rate> "can be used to select
+    // either direction for asymmetric modulations like ITU-T Rec. V.23 with
+    // constant carrier".
+    let mut it = quiet_dce();
+    let (_, actions) = send(&mut it, &format!("AT+MS=V23C,0,0,1200,0,75{CR}"));
+    let Some(Action::SelectModulation(m)) = actions.first() else {
+        panic!("no action from +MS: {actions:?}");
+    };
+    assert_eq!((m.max_rate, m.max_rx_rate), (1200, 75));
+    let (out, _) = send(&mut it, &format!("AT+MS?{CR}"));
+    assert!(out.contains("+MS: V23C,0,0,1200,0,75"), "read back {out:?}");
+    let (out, _) = send(&mut it, &format!("AT+MS=V23C,0,0,0,1200,75{CR}"));
+    assert!(out.contains("ERROR"), "a receive range upside down: {out:?}");
 }
 
 #[test]

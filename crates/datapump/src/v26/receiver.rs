@@ -57,6 +57,18 @@ const SETTLE: u64 = 40;
 /// more.
 const JUDGED: u64 = 16;
 const HISS_MISS: f64 = 0.42;
+/// How often to look again at a line that was put aside as no burst, for as
+/// long as it stays loud against the quiet line before it. What was put
+/// aside need not be hiss: a tone is put aside too, and on a call that
+/// automode is answering, one offer's tone gives way to the next offer's
+/// signal at the same level, with no quiet between them to start a burst on.
+const RETRY_SECONDS: f64 = 0.1;
+/// A burst that fails its judgement with its level this far above where it
+/// began -- 6 dB -- started under it, and is judged again at once.
+const RISEN: f64 = 2.0;
+/// The decisions' mean miss, at unit radius, past which a settled burst is
+/// lost: worse than the judgement a burst has to pass to begin with.
+const LOST_MISS: f64 = 0.5;
 /// Symbols held back, and dropped if the burst ends under them.
 const HOLD_BACK: usize = 8;
 /// Symbols before the equaliser may adapt.
@@ -122,6 +134,13 @@ pub struct Receiver {
     learning: bool,
     /// Phase changes the coding never makes, since the receiver was made.
     invalid: u64,
+    /// Whether something loud was put aside as no burst, and is still on
+    /// the line: see [`RETRY_SECONDS`].
+    retrying: bool,
+    since_retry: f64,
+    retry_after: f64,
+    /// The level a burst was believed at.
+    started_at: f64,
 }
 
 impl Receiver {
@@ -159,6 +178,10 @@ impl Receiver {
             muted: false,
             learning: false,
             invalid: 0,
+            retrying: false,
+            since_retry: 0.0,
+            retry_after: RETRY_SECONDS * fs,
+            started_at: 0.0,
         }
     }
 
@@ -212,6 +235,13 @@ impl Receiver {
         let (cos, sin) = self.nco.step();
         let filtered = self.matched.process((sample * cos, -sample * sin));
         self.detect(filtered);
+        if self.muted {
+            // The timing loop is held too: fed nothing for seconds, its
+            // measure of the symbols' power runs down to nothing, and it
+            // thrashes on whatever comes back.
+            self.previous = filtered;
+            return;
+        }
 
         let previous = std::mem::replace(&mut self.previous, filtered);
         let before = self.countdown;
@@ -247,12 +277,45 @@ impl Receiver {
         } else {
             let rate = if level < self.quiet { self.quiet_fall } else { self.quiet_rise };
             self.quiet += rate * (level - self.quiet);
-            if level > (ABOVE_QUIET * self.quiet).max(CARRIER_FLOOR) {
+            let mut start = level > (ABOVE_QUIET * self.quiet).max(CARRIER_FLOOR);
+            if self.retrying {
+                self.since_retry += 1.0;
+                if level < 0.5 * self.quiet || level < CARRIER_FLOOR {
+                    // The line has gone quieter than what was put aside:
+                    // that is over, and the next burst rises out of quiet.
+                    self.retrying = false;
+                } else if self.since_retry >= self.retry_after {
+                    start = true;
+                }
+            }
+            if start {
                 self.present = true;
                 self.since_present = 0;
+                self.since_retry = 0.0;
                 self.loudest = level;
+                self.started_at = level;
             }
         }
+    }
+
+    /// What is on the line is not a burst: it is the quiet line now, and
+    /// is looked at again every [`RETRY_SECONDS`] while it lasts.
+    fn put_aside(&mut self) {
+        self.quiet = self.envelope.value();
+        self.retrying = true;
+        self.since_retry = 0.0;
+        self.lose();
+        self.reacquire();
+    }
+
+    /// Put the loops back to rest, after something that was not a burst
+    /// has had them: the equaliser to its centre tap, the carrier loop to
+    /// no offset, and the timing loop to the nominal rate.
+    fn reacquire(&mut self) {
+        self.equalizer.reset();
+        self.frequency = 0.0;
+        self.gardner = Gardner::new(self.sps, 0.1);
+        self.error.set(1.0);
     }
 
     /// The burst has gone: drop what was held back, and start the next one
@@ -320,11 +383,26 @@ impl Receiver {
             // burst: its points land anywhere, and the decisions miss them
             // by half the distance to the next point or more. It becomes
             // the quiet line instead.
-            if self.settling_miss / JUDGED as f64 > HISS_MISS {
-                self.quiet = self.envelope.value();
-                self.lose();
+            if self.settling_miss / JUDGED as f64 > HISS_MISS && self.envelope.value() > RISEN * self.started_at {
+                // Not hiss but a burst that arrived while the receiver was
+                // looking at something else -- its own echo, say, which on
+                // V.26 ter comes back as the far end starts. It is looked
+                // at again, from now.
+                self.since_present = 0;
+                self.started_at = self.envelope.value();
+                self.held.clear();
+                self.quarter = None;
+                self.reacquire();
                 return;
             }
+            if self.settling_miss / JUDGED as f64 > HISS_MISS {
+                self.put_aside();
+                return;
+            }
+            // A burst: whatever was put aside before it is over. Its
+            // decisions so far are where the running miss starts.
+            self.retrying = false;
+            self.error.set(self.settling_miss / JUDGED as f64);
         }
         if self.since_present == 1 {
             self.settling_miss = 0.0;
@@ -344,6 +422,15 @@ impl Receiver {
         if self.since_present <= SETTLE {
             return;
         }
+        if self.error.value() > LOST_MISS {
+            // The decisions have stopped holding: the burst is no longer
+            // what the loops locked to. On a line that stays loud -- one
+            // automode offer giving way to the next, with no quiet between
+            // -- nothing else would ever end it. Looked at again soon,
+            // with the loops from rest.
+            self.put_aside();
+            return;
+        }
         self.held.push_back(bits);
         while self.held.len() > HOLD_BACK {
             let out = self.held.pop_front().unwrap_or_default();
@@ -356,9 +443,10 @@ impl Receiver {
         std::mem::take(&mut self.bits)
     }
 
-    /// Whether a burst is on the line now.
+    /// Whether a burst is on the line now: one whose first symbols the
+    /// decisions held to, so that hiss, or a tone, is not called one.
     pub fn carrier(&self) -> bool {
-        self.present
+        self.settled()
     }
 
     /// Whether the burst has been on long enough for its bits to count.

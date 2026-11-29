@@ -67,6 +67,19 @@ const BELL202: &[(f64, &str, Color32)] = &[
     (2200.0, "2200 space", SHARED),
 ];
 
+/// V.23's forward channel in the middle of the band, and its backward
+/// channel at the bottom (clauses 2 and 4).
+const V23: &[(f64, &str, Color32)] = &[
+    (390.0, "390 back mark", SHARED),
+    (450.0, "450 back space", SHARED),
+    (1300.0, "1300 mark", SHARED),
+    (1700.0, "1700 space, mode 1", SHARED),
+    (2100.0, "2100 space", SHARED),
+];
+
+/// The V.26 family's one carrier.
+const V26: &[(f64, &str, Color32)] = &[(1800.0, "1800 carrier", SHARED)];
+
 const V22BIS: &[(f64, &str, Color32)] = &[
     (1200.0, "1200 calling", CALLING),
     (2400.0, "2400 answering", ANSWERING),
@@ -94,6 +107,8 @@ pub fn markers(modulation: &str) -> &'static [(f64, &'static str, Color32)] {
         "V.22bis" => V22BIS,
         "Bell 212A" => BELL212,
         "Bell 202" => BELL202,
+        "V.23" => V23,
+        "V.26" | "V.26 bis" | "V.26 ter" => V26,
         "V.32" | "V.32bis" => V32,
         _ => &[],
     }

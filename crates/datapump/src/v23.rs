@@ -412,6 +412,28 @@ impl Modem {
         self.plan
     }
 
+    /// The same answering end with V.25's sequence already behind it: what
+    /// automode offers after its own answer tone. It raises its carrier at
+    /// once (asymmetric), or is connected at once (half duplex).
+    pub fn past_answer_tone(mut self) -> Self {
+        if self.state == State::Answering {
+            let next = if self.half_duplex() { State::Connected } else { State::Marking };
+            self.enter(next);
+        }
+        self
+    }
+
+    /// Whether an answering end offered by automode has heard the caller: its
+    /// carrier, at mark. A half-duplex caller says nothing until it has
+    /// something to say, so there is nothing to hear.
+    pub fn heard_caller(&self) -> bool {
+        match self.state {
+            State::Answering => false,
+            State::Marking => self.rx.carrier(),
+            _ => true,
+        }
+    }
+
     fn half_duplex(&self) -> bool {
         matches!(self.plan, Plan::HalfDuplex { .. })
     }
