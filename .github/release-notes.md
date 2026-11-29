@@ -11,31 +11,18 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 5.9.0
+## What's new in 5.10.0
 
-### V.32 and V.34: the far echo on a SIP trunk (PR 106, PR 110)
+### V.32: the caller waits for AC before AA (PR 114)
 
-- On a SIP trunk the only echo is the far hybrid, about 1 s back. The window showed "reflection not found", and the canceller took out 0 dB.
-- The echo search now starts one round trip after TRN starts. On a long line, TRN is longer, so that the far taps have time to learn.
-- The canceller keeps a round trip of what went out, and it follows the drift of the far clock.
-- V.32 also follows a far echo that goes away in double talk.
-- **Tested** live to NIST's ACTS: the V.32 canceller took out 26.7 dB, and V.32 4800 with V.42 held. V.32bis 9600 to ACTS still does not hold.
+- A plain V.32 caller started AA over the answer tone of NIST's time service. NIST does not reverse to that AA, and it hung up after 30 s.
+- Each calling V.32 modem now waits for AC before it sends AA. If the tone stops and nothing follows, it sends AA after 2 s of quiet.
+- **Tested** live to NIST: V.32 trained at 9600 with V.42bis, and V.32bis trained at 14 400.
 
-### V.32bis: rate renegotiation (PR 108, PR 112)
+### Echo canceller on a SIP trunk (PR 114, PR 115)
 
-- Before, a bad line caused a full retrain, which takes about 12 s on a 1 s round trip.
-- BinModem now does the rate renegotiation of V.32bis clause 8, both ways and in both roles. A step down takes less than 1 s.
-- 1 s of bad reception between two V.32bis modems now starts a step down. If the far end does not answer, the modem does a full retrain.
-- **Not tested** live. New tests run two BinModem ends over a simulated SIP line.
-
-### Call card
-
-- Each QAM bar has a tick at its margin point. The bar is red below the tick, amber up to 3 dB above it, and green above that (PR 105).
-- On V.34, the margin point allows 6.02 dB for the trellis code (PR 107).
-
-### Terminal: send menu and character format (PR 109, PR 111)
-
-- Ctrl+right-click on the terminal opens a send menu: Break, Hard break, the control characters, and Telnet commands.
-- A break goes as a V.42 BRK on an error-corrected call, and as `IAC BRK` on Telnet.
-- A button after the font slider opens a panel with Data bits, Stop bits, Parity and Flow control.
-- **Not tested** on a real call.
+- The search for a network echo now goes 100 ms past the measured round trip. Before, a round trip a few ms short could put the echo outside the search.
+- On a live call to NIST, the far echo moved in steps of whole 10 ms packets during data. The canceller then put back the echo at the wrong place, and the call retrained.
+- A second search now finds an echo that moves, in 0.5 s to 0.7 s. V.32 and V.34 both use it.
+- In data, the call card shows "took out X dB in training · now Y dB".
+- **Tested** on two live recordings from NIST and on new simulated tests. The new search is not yet tried on a live call.
