@@ -256,6 +256,45 @@ fn a_far_echo_that_goes_in_double_talk_is_not_put_back() {
     assert_eq!(String::from_utf8_lossy(&pair.at_caller), "still here");
 }
 
+/// The SIP trunk of a live V.32bis call to NIST on 2026-11-28: the far echo
+/// a second back and 21 dB under the far end, and then in data it moved
+/// later by 10 ms and by 20 ms more. The far end talks all through, so what
+/// is left hardly changes when the echo moves. The canceller must find the
+/// echo where it has gone to, and the call holds its rate with no retrain.
+#[test]
+fn a_far_echo_that_steps_in_double_talk_is_found_again() {
+    const ROUND_TRIP: usize = 2 * 8_000;
+    let mut pair = Pair::over(Echo::copy(ROUND_TRIP, 0.09), ROUND_TRIP / 2);
+    for path in [&mut pair.own_caller, &mut pair.own_host] {
+        path.sent.resize(path.sent.len() + 1_000, 0.0);
+    }
+    for _ in 0..40 {
+        if pair.up() {
+            break;
+        }
+        pair.run(1.0);
+    }
+    assert!(pair.up(), "the caller stopped at {} and the host at {}", pair.caller.line_phase(), pair.host.line_phase());
+    let rates = (pair.caller.rate(), pair.host.rate());
+    let retrains = (pair.caller.retrains(), pair.host.retrains());
+    pair.run(2.0);
+    for step in [160, 320] {
+        for path in [&mut pair.own_caller, &mut pair.own_host] {
+            path.echo.delay += step;
+        }
+        pair.run(6.0);
+    }
+    assert!(pair.up(), "the caller is in {} and the host in {}", pair.caller.line_phase(), pair.host.line_phase());
+    assert_eq!((pair.caller.retrains(), pair.host.retrains()), retrains, "the call retrained");
+    assert_eq!((pair.caller.rate(), pair.host.rate()), rates, "the rates fell");
+    pair.at_caller.clear();
+    for b in b"still here" {
+        pair.host.feed_dte(*b);
+    }
+    pair.run(4.0);
+    assert_eq!(String::from_utf8_lossy(&pair.at_caller), "still here");
+}
+
 /// One cable, as `modem-loop` and two windows use it: both ends send into
 /// it and both hear the sum, a crossing later. The VB-Audio cable here is
 /// 180 ms long, and with the canceller a call on it connects at 33 600.
