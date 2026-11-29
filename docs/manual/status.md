@@ -185,6 +185,108 @@ A codec or a VoIP path can cut the top of the band. Then the analogue modem
 asks for spectral shaping, as a real modem does. The server then sends almost
 nothing where the cut is.
 
+## V.92 modem-on-hold
+
+Two BinModems can put a V.92 call on hold and bring it back (V.92 8.9 and
+9.10). The commands are those of V.250 6.8:
+
+- `AT+PMHT=<n>` sets the answer to a hold request from the far end. 0
+  refuses. 1 to 13 grant the hold time of Table 33/V.92, from 10 s to no
+  limit. The default is 0.
+- `AT+PMH=1` disables hold. A request from the far end then gets a refusal.
+- `AT+PMHR` asks the far end for a hold. The modem gives `+PMHR: <n>` with the
+  granted code, or `+PMHR: 0` for a refusal.
+- `ATO` brings the call back. The modem retrains, and the V.42 link continues
+  with no second `CONNECT` at the far end.
+- `AT+PMHF` gives `OK` on hold and `ERROR` at other times.
+
+During the hold, the modem that asked sends nothing. The held modem sends
+ANSam. When the hold time ends, both modems hang up with `NO CARRIER`.
+
+After a refusal, the call comes back by fast reconnect (MHfrr) and a retrain.
+Text that a terminal types during the hold arrives after the return.
+
+Tests with two modems on a virtual cable show all of this. The data is
+correct byte for byte before and after the hold, in both directions.
+
+These items are not verified against a real V.92 modem:
+
+- The bit order of the MH sequences. It comes from clause 8 of V.92, and no
+  recording has an MH sequence in it.
+- The return from hold. BinModem returns with a retrain. V.92 9.10.2.1 tells
+  the held modem to wait for QC or CM (Phase 1). Thus a real modem that
+  returns with Phase 1 gets no answer.
+
+These items are not done:
+
+- Hold on a V.92 call that runs in V.90 mode or V.34.
+- A cleardown on `ATH` during a hold. The held modem waits for its hold time.
+- A hook flash. A sound card has no hook.
+
+## V.23 and the V.26 family
+
+These modulations are new in this release. Two BinModem ends connect in each
+mode and each direction. The bytes arrive without an error, also with line
+noise. No test was made against a real V.23 or V.26 modem, or against a
+Minitel.
+
+V.23 operates in two ways:
+
+- `V23C` (constant carrier): one end sends the 1200 bit/s forward channel and
+  the other end sends the 75 bit/s backward channel. By default the end that
+  calls receives 1200 and sends 75, as a Prestel or Minitel terminal does. The
+  receive rates of `AT+MS` turn the direction round, as V.250 6.4.1 tells.
+  A ceiling below 1200 gives mode 1, which is 600 bit/s.
+- `V23S` (switched carrier): the forward channel in both directions, one end
+  at a time. The two ends take turns, as Bell 202 ends do.
+
+The V.26 family uses four-phase DPSK at 1200 baud on 1800 Hz:
+
+- `V26` and `V26ALTB`: V.26 at 2400 bit/s, alternative A or B, in both
+  directions at the same time. V.26 is a modem for four wires. It has no echo
+  canceller, so it needs a line without echo.
+- `V26B`: V.26 bis at 2400 or 1200 bit/s, half duplex. The two ends take
+  turns.
+- `V26T`: V.26 ter at 2400 or 1200 bit/s, in both directions on two wires.
+  Each end cancels its own echo with the canceller of V.32 and V.34. The
+  operating sequence of 6.3 selects the rate and trains the cancellers.
+
+The receiver of the V.26 family has no training sequence. Its equaliser
+starts blind and then follows its decisions. It accepts a carrier 7 Hz off,
+as the three Recommendations require.
+
+Automode knows the new modulations:
+
+- A calling modem that hears 1300 Hz after the answer tone becomes a V.23
+  terminal.
+- An answering modem offers V.23 and then V.26 ter after its other offers.
+- A calling modem does not recognise a V.26 ter answer. Set `AT+MS=V26T` to
+  call one.
+
+The margins in a simulation of two wires, with the far end 20 dB down and
+the echo 12 dB down:
+
+| Mode | 16 kHz | 8 kHz |
+|---|---|---|
+| V.23, both ways | correct at 12 dB SNR | correct at 20 dB SNR; one or two characters in 300 lost at 15 dB |
+| V.26 bis | correct at 12 dB SNR | correct at 12 dB SNR |
+| V.26 ter | correct at 12 dB SNR | correct at 15 dB SNR |
+
+These items are not done:
+
+- The 75 bit/s backward channel of V.23 in the half-duplex mode, and the
+  backward channels of V.26 and V.26 bis.
+- The half-duplex mode of V.26 ter (clause 7) and its test loops (clause 8).
+- Error control on the half-duplex modes. A half-duplex call has no V.42, as
+  a Bell 202 call has none.
+- The V.26 ter canceller adapts only while the far end is silent. 6.3 asks
+  for adaptation in data mode too.
+- Caller ID. V.23 mode 2 is the modulation of many caller ID systems, but
+  BinModem has no caller ID function to attach the receiver to.
+
+V.250 Table 13 has the names `V23C`, `V23S` and `V26B`. It has no names for
+V.26 and V.26 ter. `V26`, `V26ALTB` and `V26T` are our own names.
+
 ## How the constellations were read
 
 Every constellation was read from the figures by position, not from extracted
@@ -202,11 +304,11 @@ and one table.
 
 | | |
 |---|---|
-| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.33 (12000/14400, four-wire leased circuit), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) |
+| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.23 (1200/75 and 600/75 in both directions, and 1200 or 600 half duplex), V.26 (2400, alternatives A and B), V.26 bis (2400/1200 half duplex), V.26 ter (2400/1200 duplex with an echo canceller), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.33 (12000/14400, four-wire leased circuit), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) |
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
 | **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128. MNP classes 2 to 4, the alternative procedure of V.42 Annex A (10/96 edition), on V.22, V.22bis, V.32, V.32bis and V.34. See [MNP](#mnp) |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band. MNP class 5 on MNP and HST links |
-| **Commands** | V.250 AT: `+MS`, `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, S76: V.34 automatic link actions, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
+| **Commands** | V.250 AT: `+MS` (with the receive rates), `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, `+PMH`, `+PMHT`, `+PMHR`, `+PMHF`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, S76: V.34 automatic link actions, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
 | **Terminal** | ANSI/CP437 with mouse reports. Telnet (RFC 854) lets you use the terminal alone |
 | **Settings** | kept between runs, so the modem starts again in the state in which you left it |
 | **Files** | ZMODEM send and receive |

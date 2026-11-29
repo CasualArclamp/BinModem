@@ -38,7 +38,7 @@ use std::collections::VecDeque;
 use dsp::Complex;
 
 use super::constellation::Point;
-use super::data::{Acquired, Acquirer, Channel, Decoder, Encoder, Params};
+use super::data::{Acquired, Acquirer, Channel, Decoder, Encoder, Params, Refinder};
 use super::frame::Framing;
 use super::info::{Info0, Info1a, Info1c, SymbolRate};
 use super::link::{self, Deframer, LinkReport, Message};
@@ -1094,6 +1094,11 @@ pub struct Modem {
     /// Looking for where the far end's data frames are, and the receiver's
     /// slips as last seen, since one is a reason to look.
     acquirer: Option<Acquirer>,
+    /// Beside the acquirer after a slip: looks for the frames near where
+    /// they were, and is usually sure of them long before the acquirer.
+    refinder: Option<Refinder>,
+    /// Times the refinder found the frames before the acquirer did.
+    refound: u32,
     slips_seen: u32,
     /// 2D symbols the decoder has cost what a lost place does, in a row.
     strayed: usize,
@@ -1184,6 +1189,8 @@ impl Modem {
             data_snr_at: 0,
             precoding: [(0, 0); 3],
             acquirer: None,
+            refinder: None,
+            refound: 0,
             slips_seen: 0,
             strayed: 0,
             unlike: 0.0,
@@ -1287,6 +1294,12 @@ impl Modem {
         self.found_again
     }
 
+    /// Of [`Self::found_again`], the times the place was found near where
+    /// the frames had been, before a whole superframe was read.
+    pub fn refound(&self) -> u32 {
+        self.refound
+    }
+
     /// Start a rate renegotiation from data mode (11.6.1.1), offering to
     /// receive no faster than `receive`, a multiple of 2400. False, and
     /// nothing done, outside data mode.
@@ -1332,6 +1345,7 @@ impl Modem {
         self.initiated = initiating;
         self.status = Status::Retraining;
         self.acquirer = None;
+        self.refinder = None;
         self.b1_left = 0;
         self.listening = Listening::new(self.far_mode);
         self.far_s_bar = false;
@@ -1372,13 +1386,22 @@ impl Modem {
     /// The far end's S: clamp 104 and decide against four points.
     fn clamp(&mut self) {
         self.decoder = None;
+        self.refinder = None;
         self.channel = None;
         self.rx.set_size(Size::Four);
     }
 
     /// Look for where the far end's data frames are, from its data.
+    ///
+    /// Where they were is known when a decoder was reading them, or a
+    /// refinder looking for them: then a refinder looks near there too.
     fn search(&mut self) {
         let Some(params) = self.receive_params() else { return };
+        let expected = match (self.decoder.as_ref(), self.refinder.as_ref()) {
+            (Some(decoder), _) => Some(decoder.position()),
+            (None, Some(refinder)) => Some(refinder.expected_now()),
+            (None, None) => None,
+        };
         if self.decoder.is_none() && self.acquirer.is_none() {
             // From listening for E: the far end's data has been decided as
             // sixteen points since the error first rose, and every loop
@@ -1386,6 +1409,9 @@ impl Modem {
             self.rx.rewind(self.off_run as u64 + 32);
         }
         let params = self.receive_with(params);
+        // With the same parameters as the acquirer, and fed the same points:
+        // after the channel, where the far end precodes.
+        self.refinder = expected.map(|at| Refinder::new(params, at));
         let acquirer = Acquirer::new(params);
         self.decoder = None;
         self.acquirer = Some(acquirer);
@@ -1472,11 +1498,17 @@ impl Modem {
 
     /// Points the far end's signal is being decided against: four or sixteen
     /// in training, and data mode's L once B1 has begun.
+    ///
+    /// Also data mode's L while the frames are looked for again after a
+    /// slip: the symbols are still data mode's. The receiver's own size is
+    /// what phase 4 left, sixteen, and a scope drawn to it showed the data
+    /// zoomed in, as "16QAM", for as long as each search took.
     pub fn constellation_size(&self) -> usize {
-        match (self.decoder.as_ref(), self.rx.size()) {
-            (Some(decoder), _) => decoder.params().framing.l,
-            (None, Size::Four) => 4,
-            (None, Size::Sixteen) => 16,
+        match (self.decoder.as_ref(), self.acquirer.as_ref(), self.rx.size()) {
+            (Some(decoder), _, _) => decoder.params().framing.l,
+            (None, Some(acquirer), _) => acquirer.points(),
+            (None, None, Size::Four) => 4,
+            (None, None, Size::Sixteen) => 16,
         }
     }
 
@@ -1485,10 +1517,11 @@ impl Modem {
     /// 3/sqrt(10) for sixteen, and about one and a half for data mode's
     /// shaped hundreds.
     pub fn constellation_peak(&self) -> f64 {
-        match (self.decoder.as_ref(), self.rx.size()) {
-            (Some(decoder), _) => decoder.peak(),
-            (None, Size::Four) => std::f64::consts::FRAC_1_SQRT_2,
-            (None, Size::Sixteen) => 3.0 / 10f64.sqrt(),
+        match (self.decoder.as_ref(), self.acquirer.as_ref(), self.rx.size()) {
+            (Some(decoder), _, _) => decoder.peak(),
+            (None, Some(acquirer), _) => acquirer.peak(),
+            (None, None, Size::Four) => std::f64::consts::FRAC_1_SQRT_2,
+            (None, None, Size::Sixteen) => 3.0 / 10f64.sqrt(),
         }
     }
 
@@ -1688,11 +1721,35 @@ impl Modem {
                     Some(channel) if self.decoder.is_some() || self.acquirer.is_some() => channel.feed(symbol.point),
                     _ => symbol.point,
                 };
+                if let Some(refinder) = self.refinder.as_mut() {
+                    match refinder.feed(point) {
+                        Acquired::Searching => {}
+                        Acquired::Found(decoder) => {
+                            self.refinder = None;
+                            self.acquirer = None;
+                            self.found_again += 1;
+                            self.refound += 1;
+                            self.decoder = Some(*decoder);
+                            self.take_decoded();
+                            return;
+                        }
+                        // Nothing near there for a superframe. Look near
+                        // there again: the slip that moved the frames may
+                        // still be to come, as when the decoder strayed
+                        // before the receiver found the slip that made it.
+                        Acquired::Nothing => {
+                            let at = refinder.expected_now();
+                            let params = *refinder.params();
+                            self.refinder = Some(Refinder::new(params, at));
+                        }
+                    }
+                }
                 if let Some(acquirer) = self.acquirer.as_mut() {
                     match acquirer.feed(point) {
                         Acquired::Searching => {}
                         Acquired::Found(decoder) => {
                             self.acquirer = None;
+                            self.refinder = None;
                             self.found_again += 1;
                             // An E that never came was sent all the same: its
                             // data is here. Where its B1 was is not known, and
@@ -1705,6 +1762,7 @@ impl Modem {
                         Acquired::Nothing if self.decoder.is_none() && self.stage != Stage::Data => {
                             // Not data mode after all: listen for E again.
                             self.acquirer = None;
+                            self.refinder = None;
                             // Sixteen points in phase 4, as this end's J asked;
                             // four in a renegotiation.
                             let size = if self.stage == Stage::Renegotiation { Size::Four } else { self.source.ask };
@@ -3227,7 +3285,17 @@ mod tests {
                 Role::Call => l.caller.found_again(),
                 Role::Answer => l.answerer.found_again(),
             };
+            let refound = |l: &Link| match towards {
+                Role::Call => l.caller.refound(),
+                Role::Answer => l.answerer.refound(),
+            };
+            let before = link.n as f64 / FS;
             assert!(link.run_until(2.0, |l| found(l) == 1), "{towards:?} dropped {dropped}: the frames were not found again");
+            // Found near where they were, and well inside the superframe of
+            // 224 ms a search from nothing reads.
+            assert_eq!(refound(&link), 1, "{towards:?} dropped {dropped}: found by a search from nothing");
+            let took = link.n as f64 / FS - before;
+            assert!(took < 0.2, "{towards:?} dropped {dropped}: {took:.3} s from the slip to the frames");
             assert!(link.both_connected(), "{towards:?} dropped {dropped}: {} and {}", link.caller.phase(), link.answerer.phase());
             let (from_call, from_answer) = (pattern(4000, 37), pattern(4000, 13));
             link.at_call.clear();

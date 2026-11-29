@@ -624,6 +624,9 @@ pub struct Session {
     drive: AtomicU32,
     /// Whether to keep what goes past, for looking at afterwards.
     recording: AtomicBool,
+    /// Show the line after the echo canceller in the waterfall, the spectrum
+    /// and the line scope.
+    after_echo_canceller: AtomicBool,
     /// Set when the window asks for the call to be put down, however it is on
     /// the line -- a data call, a fax, a handshake. The line thread hangs up
     /// and clears it.
@@ -769,6 +772,7 @@ impl Default for Session {
             answer_call: AtomicBool::new(false),
             fax_arriving: Mutex::default(),
             recording: AtomicBool::new(false),
+            after_echo_canceller: AtomicBool::new(false),
             asked_for_a_line: AtomicBool::new(false),
             hang_up: AtomicBool::new(false),
             pcm_upstream: std::sync::atomic::AtomicU8::new(0),
@@ -1059,6 +1063,16 @@ impl Session {
         self.recording.store(on, Ordering::Relaxed);
     }
 
+    /// Whether the waterfall, the spectrum and the line scope show the line
+    /// after the echo canceller.
+    pub fn after_echo_canceller(&self) -> bool {
+        self.after_echo_canceller.load(Ordering::Relaxed)
+    }
+
+    pub fn set_after_echo_canceller(&self, on: bool) {
+        self.after_echo_canceller.store(on, Ordering::Relaxed);
+    }
+
     /// Set it. A real modem has a transmit level and it is not decoration:
     /// too low and the far end cannot hear it over the noise the network adds,
     /// too high and everything between here and there clips or turns its
@@ -1320,6 +1334,8 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
     let mut menu_looked = Instant::now();
     let mut spectrum = Spectrum::new(FFT_SIZE, FS);
     let mut waveform = Ring::new(SCOPE_LEN);
+    // The line as it came, for its level, whatever the scope shows.
+    let mut line_ring = Ring::new(SCOPE_LEN);
     let mut bins = vec![0.0f64; SPECTRUM_BINS];
     let mut symbols: std::collections::VecDeque<f32> =
         std::collections::VecDeque::with_capacity(SYMBOL_HISTORY);
@@ -2315,6 +2331,8 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
         // The PCM scope is every sample against the next, and a dense grid
         // of levels wants the full depth whatever the count of them.
         let depth = if modem.shape() == "PCM" { PCM_DEPTH } else { scope_depth(modem.states()) };
+        let after_echo_canceller = session.after_echo_canceller();
+        let mut cancelled_shown = false;
         for (n, &s) in from_line.iter().enumerate() {
             let heard = f64::from(s);
             // A V.90 server's samples are codewords, and the far encoder
@@ -2351,8 +2369,18 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                     points.push_back(p);
                 }
             }
-            spectrum.push(heard);
-            waveform.push(s);
+            // The line as it came, or as the receiver hears it with this
+            // end's echo taken out, which is the signal the demodulator gets.
+            let shown = match (after_echo_canceller, modem.echo_cancelled()) {
+                (true, Some(cleaned)) => {
+                    cancelled_shown = true;
+                    cleaned
+                }
+                _ => heard,
+            };
+            spectrum.push(shown);
+            waveform.push(shown as f32);
+            line_ring.push(s);
         }
         // A V.ARC call's symbols do not come a sample at a time: they are
         // taken as they have gathered, a grid at a time.
@@ -2623,8 +2651,8 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                 }
             }
             let level = {
-                let n = waveform.data.len().max(1);
-                (waveform.data.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>()
+                let n = line_ring.data.len().max(1);
+                (line_ring.data.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>()
                     / n as f64)
                     .sqrt()
             };
@@ -2684,6 +2712,9 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                     f.fax_trouble = call.trouble().map(str::to_owned);
                 }
                 f.echo_at = modem.reflection().map(|r| (r.delay, r.strength));
+                f.after_echo_canceller = cancelled_shown;
+                let echo = modem.echo_state().unwrap_or_default();
+                (f.echo_moves, f.echo_moved, f.echo_network_gain) = (echo.jumps, echo.moved, echo.network_gain);
                 f.code = modem.varc_code().map(|(n, k)| (n as u16, k as u16));
                 f.squeeze = modem.varc_compression();
                 // The band a carrier at a time, thinned to what a small
