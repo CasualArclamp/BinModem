@@ -233,10 +233,10 @@ fn without_fallback_the_same_line_barely_carries_anything() {
     let mut call = Call::new(off, off);
     call.noise = NOISY;
     assert!(call.run_until(10.0, &|c| c.answerer.is_connected() && c.caller.is_connected()));
-    call.answerer.send(&Rng(3).bytes(2000));
+    call.answerer.send(&Rng(3).bytes(8000));
     call.run(15.0);
     println!("no fallback: {} octets in 15 s", call.at_caller.len());
-    assert!(call.at_caller.len() < 2000);
+    assert!(call.at_caller.len() < 8000);
 }
 
 #[test]

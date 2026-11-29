@@ -192,7 +192,7 @@ impl Transmitter {
     /// binary ones rather than the queue: segment 4, and the turn-off.
     fn coded(&mut self, ones: bool) -> (f64, f64) {
         let coded = self.rate.coded();
-        let mut group = [false; 6];
+        let mut group = [false; 7];
         for slot in group.iter_mut().take(coded.bits) {
             let bit = if ones { true } else { self.pending.pop_front().unwrap_or(true) };
             *slot = self.scrambler.scramble(bit);

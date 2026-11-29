@@ -894,7 +894,7 @@ impl Decoder {
     ///
     /// The group is Q1 first, and only the rate's own number of them mean
     /// anything.
-    pub fn decode(&mut self, at: (f64, f64)) -> Option<[bool; 6]> {
+    pub fn decode(&mut self, at: (f64, f64)) -> Option<[bool; 7]> {
         let uncoded = self.coded.uncoded();
         let within = 1usize << uncoded;
         // What each of the eight subsets costs, and which of its points is the
@@ -967,7 +967,7 @@ impl Decoder {
         let q1q2 = undo_differential(self.previous, y);
         self.previous = y;
 
-        let mut group = [false; 6];
+        let mut group = [false; 7];
         group[0] = q1q2 & 2 != 0;
         group[1] = q1q2 & 1 != 0;
         for (i, slot) in group[2..self.coded.bits].iter_mut().enumerate() {

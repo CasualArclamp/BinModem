@@ -3132,7 +3132,7 @@ impl Modem {
                         at::Alternative::Only => ec::stack::AltUse::Only,
                     };
                     if when != ec::stack::AltUse::Never && self.want_error_control {
-                        let offer = ec::alt::Offer { mnp5: self.at.mnp5, ..ec::alt::Offer::default() };
+                        let offer = ec::alt::Offer { class: self.at.mnp_class, mnp5: self.at.mnp5, ..ec::alt::Offer::default() };
                         stack = stack.with_alternative(when, offer);
                     }
                     if std::env::var_os("V92_EC_TRACE").is_some() {
@@ -3904,7 +3904,10 @@ impl Modem {
             // exchange". Asking costs one octet in a sequence already being
             // sent, and what comes back is a second opinion on the question
             // the detection phase is about to ask over a much worse channel.
-            if self.want_error_control {
+            //
+            // Not from an end that takes MNP only: it would say LAPM and then
+            // not do it, and the far end skips the MNP it would have tried.
+            if self.want_error_control && !self.mnp_only() {
                 negotiation = negotiation.offering_lapm();
             }
             // V.ARC, for a far end that is another of these: a block in the
@@ -4088,6 +4091,12 @@ impl Modem {
         out
     }
 
+    /// Whether this end takes MNP and not LAPM on the call it is placing or
+    /// answering (V.250 Table 20: `<orig_rqst>` 4, `<ans_fbk>` 6).
+    fn mnp_only(&self) -> bool {
+        self.at.error_control.alternative(self.role == Role::Answering) == at::Alternative::Only
+    }
+
     /// What this end tells a V.8 bis far end it can do: the data mode, the
     /// modulations `+MS` allows, and V.42 if error control is wanted.
     fn bis_capabilities(&self) -> v8::bis::Message {
@@ -4098,8 +4107,8 @@ impl Modem {
         let at_least = |names: &[&str]| names.contains(&carrier);
         let data = Data {
             transparent: true,
-            v42: self.want_error_control,
-            v42bis: self.want_error_control && self.at.compression.wanted(),
+            v42: self.want_error_control && !self.mnp_only(),
+            v42bis: self.want_error_control && !self.mnp_only() && self.at.compression.wanted(),
             v34: at_least(&["V34", "V90", "V92"]),
             v32bis: at_least(&["V32B", "V34", "V90", "V92"]),
             v32: at_least(&["V32", "V32B", "V34", "V90", "V92"]),

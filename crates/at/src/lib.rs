@@ -427,6 +427,8 @@ pub struct Interpreter {
     /// `%C`'s MNP class 5: offered whenever MNP runs, unless `%C0` or `%C2`
     /// turned it off.
     pub mnp5: bool,
+    /// `+MNP`'s highest MNP class, 2 to 4.
+    pub mnp_class: u8,
     state: LineState,
     body: Vec<u8>,
     last_body: Vec<u8>,
@@ -484,6 +486,7 @@ impl Interpreter {
             service_class: ServiceClass::default(),
             v8bis: false,
             mnp5: true,
+            mnp_class: 4,
             state: LineState::Idle,
             body: Vec::new(),
             last_body: Vec::new(),
@@ -524,6 +527,7 @@ impl Interpreter {
         self.compression = Compression::default();
         self.v44 = V44::default();
         self.mnp5 = true;
+        self.mnp_class = 4;
     }
 
     /// Queue an unsolicited or deferred result code, such as `RING` or the
@@ -1137,6 +1141,30 @@ impl Interpreter {
 
     /// `+VARCZ=<n>`: this modem's own. Compression of a V.ARC call's
     /// stream, which has no V.42 under it for `+DS` to be about.
+    /// `+MNP=<class>`: the highest MNP class offered, 2 to 4. Not V.250's,
+    /// which has no word for it: 2 is start-stop framing, 3 bit-oriented
+    /// framing, 4 that with the optimized data phase (V.42 A.6.4.1.5 and
+    /// A.6.4.1.8). Class 5 is `%C`.
+    fn mnp_select(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
+        match op {
+            ExtOp::Read | ExtOp::Execute => {
+                self.fmt.info(&format!("+MNP: {}", self.mnp_class), &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ExtOp::Test => {
+                self.fmt.info("+MNP: (2-4)", &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ExtOp::Set(value) => {
+                self.mnp_class = match value.trim() {
+                    "" => 4,
+                    v => v.parse::<u8>().ok().filter(|n| (2..=4).contains(n)).ok_or(ResultCode::Error)?,
+                };
+                Ok(None)
+            }
+        }
+    }
+
     fn varc_z_select(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
         match op {
             ExtOp::Read | ExtOp::Execute => {
@@ -1265,6 +1293,7 @@ impl Interpreter {
             "VARC" => return self.varc_select(op),
             "VARCBIS" => return self.varc_bis_select(op),
             "VARCZ" => return self.varc_z_select(op),
+            "MNP" => return self.mnp_select(op),
             "A8E" => return self.v8_controls(op),
             // V.250 6.5.5 and 6.6.3. The same parameter twice over: one bit,
             // defaulting to off, saying whether the DCE should report what it
