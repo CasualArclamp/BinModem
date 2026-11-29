@@ -7526,7 +7526,7 @@ mod modulation_tests {
         // The window's own command arriving is not news to it.
         assert_eq!(follow(Some(&v22b), &typed, 4, held), None);
         // A name the box has no entry for moves nothing.
-        assert_eq!(follow(Some(&v22b), &ms("V23C", true, 0, 0), 1, held), None);
+        assert_eq!(follow(Some(&v22b), &ms("V27TC", true, 0, 0), 1, held), None);
     }
 
     #[test]
