@@ -55,6 +55,35 @@ Phase 2 reads the probe of the far end for 300 ms, not the full 500 that V.34
 permits. A real modem needed the difference to hear our reply. Without the
 difference that modem stalled three times in sequence.
 
+In data mode, the receiver decodes all three trellis codes (16, 32 and 64
+states). It also decodes non-linear encoding and expanded shaping. Each MP
+asks the far transmitter for these items:
+
+- The 64-state trellis code. It gives approximately 1 dB more coding gain
+  than the 16-state code.
+- Non-linear encoding, at 28 800 and higher.
+- Expanded shaping, when the far end has the 1664-point constellation. If
+  the far end does not have it, expanded shaping only where it fits.
+
+To force a different request, set these environment variables before the
+call:
+
+- `BINMODEM_V34_TRELLIS`: `16`, `32` or `64`.
+- `BINMODEM_V34_NONLINEAR`: `0` or `1`.
+- `BINMODEM_V34_EXPANDED`: `0` or `1`.
+
+INFO0 tells the far end that our transmitter can reduce its power. The probe
+result sets the reduction that INFO1c and INFO1a ask for. If the far signal
+is louder than our own transmit level, we ask for a reduction of the
+difference. The request is never more than the signal-to-noise margin above
+the projected data rate. Our transmitter applies the reduction that the far
+end asks for, from phase 3.
+
+Two of these modems connect with each trellis code, with non-linear encoding
+on and off, and with expanded shaping. The data is correct in both
+directions. A real modem has not yet received a request for the 64-state code,
+non-linear encoding, expanded shaping or a power reduction from us.
+
 V.34 has an echo canceller for one pair of wires. Two of these modems on one
 shared virtual cable, with an echo 182 ms away, connect at 33 600. Phase 2
 can still fail on that cable. See
