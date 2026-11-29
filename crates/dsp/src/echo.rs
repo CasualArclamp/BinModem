@@ -1192,6 +1192,68 @@ impl EchoCanceller {
         self.fit_history();
     }
 
+    /// Follow the drift through a recording of what went out and what came
+    /// back, from sample `from` to its end, with the taps held. The
+    /// reference before `from` is what the taps read first. After this, the
+    /// canceller is where it would be if it had followed the recording as
+    /// it came, and the next sample it is given is the one after the
+    /// recording.
+    ///
+    /// For taps fitted to the whole of a training segment over an echo that
+    /// moved through it. A loop that starts only at the end of the segment
+    /// starts with no rate, and the end that trained may be silent next: an
+    /// answer modem in V.34's phase 3 sends nothing for a second after its
+    /// TRN. The delay then stands still while the echo moves on. The
+    /// segment itself, with nothing on the line but this end's own echo, is
+    /// where the loop learns the rate best.
+    ///
+    /// Nothing is done unless the canceller follows drift and its taps are
+    /// held.
+    pub fn follow_through(&mut self, transmitted: &[f64], received: &[f64], from: usize) {
+        if self.drift.is_none() || self.adapting || transmitted.len() != received.len() {
+            return;
+        }
+        let from = from.min(transmitted.len());
+        let start = self.clone();
+        self.replay(transmitted, received, from);
+        // Again, from the rate the first pass found, and from where that
+        // rate puts the echo at the start: the taps are fitted to where it
+        // was in the middle.
+        let rate = self.drift.as_ref().map_or(0.0, |d| d.rate);
+        let length = (transmitted.len() - from) as f64;
+        *self = start;
+        if let Some(drift) = self.drift.as_mut() {
+            drift.rate = rate;
+            drift.fraction = -rate * length / 2.0;
+            drift.wrap();
+        }
+        self.replay(transmitted, received, from);
+        // The rate is from this end's own echo alone on the line, which is
+        // better than the wider gears can learn with the far end over it.
+        if let Some(drift) = self.drift.as_mut() {
+            drift.fast = 0;
+            drift.slow = 0;
+        }
+    }
+
+    /// One pass of [`Self::follow_through`].
+    fn replay(&mut self, transmitted: &[f64], received: &[f64], from: usize) {
+        self.fit_history();
+        for (k, slot) in self.history.iter_mut().enumerate() {
+            *slot = from.checked_sub(k + 1).map_or(0.0, |i| transmitted[i]);
+        }
+        self.near.recount(&self.history);
+        if let Some(far) = self.far.as_mut() {
+            far.recount(&self.history);
+        }
+        if let Some(drift) = self.drift.as_mut() {
+            drift.stale = true;
+        }
+        for (&sent, &heard) in transmitted[from..].iter().zip(&received[from..]) {
+            self.process(sent, heard);
+        }
+    }
+
     /// How fast the echo is drifting, in parts per million: positive when it
     /// is coming back later and later, which is the input's clock running
     /// fast against the output's. Zero when not following.

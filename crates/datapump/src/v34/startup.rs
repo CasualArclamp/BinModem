@@ -39,6 +39,23 @@ const DRIFT_LOOK: f64 = 0.5;
 /// that is back up to 25 dB below the far end.
 const DRIFT_WORSE: f64 = 0.003;
 
+/// How fast an echo has to move through this end's TRN, in parts per
+/// million, for the canceller that follows drift to take over when the TRN
+/// ends, with no comparison of the two first.
+///
+/// The comparison takes a second at least, and from the end of this end's
+/// TRN to its next signal it compares nothing: an answer modem is silent for
+/// a second of phase 3. On a sound card's cable at 20 ppm the echo is a
+/// third of a sample out each second, and as loud as the far end. Over the
+/// 2 s to the middle of phase 4 the taps that stay left it 5 dB under the
+/// far end; the answer modem's receiver, which follows its decisions in
+/// phase 4, lost the call modem's TRN and never read its MP.
+///
+/// Read from the TRN, with nothing on the line but this end's own echo, the
+/// rate came within a part per million of the echo's from 18 to 22 ppm. An
+/// echo that does not move reads well under this.
+const DRIFT_AT_ONCE_PPM: f64 = 2.0;
+
 /// The least distance back that a reflection is looked for, in seconds.
 ///
 /// The round trip of phase 2 bounds a reflection off a network. A sound
@@ -265,12 +282,14 @@ impl Modem {
             self.trained_loss = self.echo.echo_return_loss();
             let removed = 10.0 * (self.heard_in_training / self.left_in_training.max(1e-30)).log10();
             let recorded = self.recorded.take();
+            // Where the fit starts in the recording.
+            let mut fitted_from = 0;
             if self.heard_in_training <= 1e-12 || removed <= NOTHING_CANCELLED_DB {
                 // No echo on this line. What the taps learned is noise.
                 self.echo.reset();
                 self.reflection = None;
                 self.fitted = None;
-            } else if let Some((sent, heard)) = recorded {
+            } else if let Some((sent, heard)) = recorded.as_ref() {
                 // The whole TRN, solved outright. What came back before
                 // the TRN is not fitted: the far end was not silent then.
                 //
@@ -280,7 +299,8 @@ impl Modem {
                 // itself. S, S-bar and PP are 432 symbols, which a long
                 // round trip uses up; the J then runs into the TRN.
                 let late = self.still_j().min((sent.len() - self.recorded_before) / 2);
-                self.fitted = self.echo.fit(&sent, &heard, self.recorded_before + late);
+                fitted_from = self.recorded_before + late;
+                self.fitted = self.echo.fit(sent, heard, fitted_from);
                 if let Some((learned, fitted)) = self.fitted {
                     self.trained_loss = self.trained_loss.max(learned.max(fitted));
                 }
@@ -312,8 +332,19 @@ impl Modem {
             } else if self.fitted.is_some() {
                 let mut follower = self.echo.clone();
                 follower.follow_drift(true);
-                self.follower = Some(follower);
-                (self.left, self.left_for, self.worse_looks) = ((0.0, 0.0), 0, 0);
+                // The copy follows the TRN that the taps were fitted to, so
+                // that it starts with the rate the echo moves at, and then
+                // takes this sample, which the recording does not have.
+                if let Some((sent, heard)) = recorded.as_ref() {
+                    follower.follow_through(sent, heard, fitted_from);
+                    follower.process(self.sent, line);
+                }
+                if follower.drift_ppm().abs() >= DRIFT_AT_ONCE_PPM {
+                    self.take_follower(follower);
+                } else {
+                    self.follower = Some(follower);
+                    (self.left, self.left_for, self.worse_looks) = ((0.0, 0.0), 0, 0);
+                }
             }
         }
         self.was_training = training;
@@ -414,11 +445,16 @@ impl Modem {
         if self.worse_looks >= 2
             && let Some(follower) = self.follower.take()
         {
-            self.echo = follower;
-            self.following = true;
-            if std::env::var_os("V34_ECHO_TRACE").is_some() {
-                eprintln!("v34 echo[{:?}]: the echo moves; following it", self.phase2.role());
-            }
+            self.take_follower(follower);
+        }
+    }
+
+    /// Change to the canceller that follows drift.
+    fn take_follower(&mut self, follower: EchoCanceller) {
+        self.echo = follower;
+        self.following = true;
+        if std::env::var_os("V34_ECHO_TRACE").is_some() {
+            eprintln!("v34 echo[{:?}]: the echo moves at {:.1} ppm; following it", self.phase2.role(), self.echo.drift_ppm());
         }
     }
 
