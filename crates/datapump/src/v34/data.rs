@@ -659,6 +659,12 @@ impl Decoder {
         &self.params
     }
 
+    /// Where the next 2D symbol fed falls, counted in 2D symbols from the
+    /// start of B1: what a [`Refinder`] starts from after a slip.
+    pub fn position(&self) -> u64 {
+        2 * self.received + u64::from(self.half.is_some())
+    }
+
     /// What a unit-power symbol is multiplied by to be in grid units.
     pub fn grid_scale(&self) -> f64 {
         self.scale
@@ -975,7 +981,7 @@ impl Acquirer {
             let table: Vec<f64> = branches(&self.subsets, &near).iter().map(|b| b.0).collect();
             for trial in self.trials.iter_mut().filter(|t| t.pairing == pairing) {
                 let free = n % half_frame == trial.phase;
-                trial.cost += step(&mut trial.metrics, &table, code, free, None);
+                trial.cost += step(&mut trial.metrics, &table, code, if free { Y0::Free } else { Y0::Plain }, None);
             }
             self.read[pairing] += 1;
         }
@@ -1030,7 +1036,8 @@ impl Acquirer {
             let near = [nearest_by_label(self.points[at]), nearest_by_label(self.points[at + 1])];
             let table: Vec<f64> = branches(&self.subsets, &near).iter().map(|b| b.0).collect();
             let mut stage = vec![(0u8, false); code.states()];
-            step(&mut metrics, &table, code, n % half_frame == trial.phase, Some(&mut stage));
+            let y0 = if n % half_frame == trial.phase { Y0::Free } else { Y0::Plain };
+            step(&mut metrics, &table, code, y0, Some(&mut stage));
             back.push(stage);
         }
         let mut state = metrics.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(s, _)| s);
@@ -1051,11 +1058,159 @@ impl Acquirer {
     }
 }
 
-/// One trellis step over every state for a trial: `free` lets Y0 go either way,
-/// as it may where a half frame starts. The cheapest path's cost is taken out
+/// 2D symbols either way of where the frames were that a [`Refinder`] tries:
+/// 35 ms at 3429 symbols a second, past a jitter buffer's slip of a packet
+/// or two, 10 or 20 ms, and what the receiver's own resync adds.
+const REFIND_REACH: i64 = 120;
+
+/// Half data frames a [`Refinder`] reads before it may decide. Each half
+/// frame that starts with an inversion costs a place one 4D symbol off by
+/// two inversions; three half frames give that margin twice over.
+const REFIND_LEAST: usize = 3;
+
+/// Finds where data mode's frames are after a slip, from where they were.
+///
+/// [`Acquirer`] knows nothing and has to read a superframe: the pattern of
+/// inversions is all that says where in it the symbols are, and it goes
+/// round once in 2J half frames, 224 ms at 3429 symbols a second. After a
+/// slip much more is known. The decoder knew its place up to the slip, and
+/// a jitter buffer's slip loses or repeats a packet or two of audio, a few
+/// dozen symbols. So this tries each place near where the frames would have
+/// been with no slip, each with the inversions that place calls for, and
+/// decides once one costs clearly less than the rest. On live-1795938098
+/// each slip cost a full search of 0.2 to 0.3 s of data.
+#[derive(Debug, Clone)]
+pub struct Refinder {
+    params: Params,
+    subsets: Vec<Vec<(u8, u8)>>,
+    energy: f64,
+    scale: f64,
+    /// Where the first symbol fed would have been with no slip, in 2D
+    /// symbols modulo a superframe.
+    expected: u64,
+    symbols: Vec<Complex>,
+    points: Vec<Complex>,
+    /// One for each place tried.
+    trials: Vec<Retrial>,
+    read: [usize; 2],
+}
+
+/// One place a [`Refinder`] tries: which pairing of the 2D symbols fed it
+/// takes, the 4D symbol (as B1 counts them) its first whole pair begins,
+/// and its path.
+#[derive(Debug, Clone)]
+struct Retrial {
+    pairing: usize,
+    first: u64,
+    metrics: Vec<f64>,
+    cost: f64,
+}
+
+impl Refinder {
+    /// After a slip: `expected` is where the next symbol fed would have been
+    /// with none, in 2D symbols from the start of B1, as
+    /// [`Decoder::position`] says.
+    pub fn new(params: Params, expected: u64) -> Self {
+        let shell = Shell::new(params.framing.m);
+        let (energy, bent) = energies(&params, &shell);
+        let superframe = superframe_2d(&params);
+        let expected = expected % superframe;
+        let states = params.code.states();
+        let trials = (-REFIND_REACH..=REFIND_REACH)
+            .map(|k| {
+                // The first symbol fed is 2D symbol `at` as B1 counts them.
+                let at = (expected as i64 + k).rem_euclid(superframe as i64) as u64;
+                let pairing = (at % 2) as usize;
+                Retrial { pairing, first: ((at + at % 2) / 2) % (superframe / 2), metrics: vec![0.0; states], cost: 0.0 }
+            })
+            .collect();
+        Self {
+            subsets: subsets(params.code),
+            energy,
+            scale: bent.sqrt(),
+            expected,
+            symbols: Vec::new(),
+            points: Vec::new(),
+            trials,
+            read: [0, 0],
+            params,
+        }
+    }
+
+    /// Where the next symbol fed would be with no slip since this began.
+    pub fn expected_now(&self) -> u64 {
+        (self.expected + self.symbols.len() as u64) % superframe_2d(&self.params)
+    }
+
+    /// One received 2D symbol at unit mean power. [`Acquired::Nothing`] once
+    /// a superframe has gone by with no place clear of the others.
+    pub fn feed(&mut self, symbol: Complex) -> Acquired {
+        self.symbols.push(symbol);
+        self.points.push(to_grid(&self.params, self.energy, self.scale, symbol));
+        let code = self.params.code;
+        let framing = self.params.framing;
+        for pairing in 0..2 {
+            let n = self.read[pairing];
+            let at = pairing + 2 * n;
+            if at + 1 >= self.points.len() {
+                continue;
+            }
+            let near = [nearest_by_label(self.points[at]), nearest_by_label(self.points[at + 1])];
+            let table: Vec<f64> = branches(&self.subsets, &near).iter().map(|b| b.0).collect();
+            for trial in self.trials.iter_mut().filter(|t| t.pairing == pairing) {
+                let y0 = if inversion_at(&framing, trial.first + n as u64) { Y0::Inverted } else { Y0::Plain };
+                trial.cost += step(&mut trial.metrics, &table, code, y0, None);
+            }
+            self.read[pairing] += 1;
+        }
+        let n = self.read[0].min(self.read[1]);
+        let half_frame = 2 * framing.p;
+        if self.read[0] != self.read[1] || n < REFIND_LEAST * half_frame || !n.is_multiple_of(half_frame) {
+            return Acquired::Searching;
+        }
+        if let Some(decoder) = self.decide(n) {
+            return Acquired::Found(Box::new(decoder));
+        }
+        if n >= 4 * framing.p * framing.j {
+            return Acquired::Nothing;
+        }
+        Acquired::Searching
+    }
+
+    fn decide(&self, n: usize) -> Option<Decoder> {
+        let mut order: Vec<&Retrial> = self.trials.iter().collect();
+        order.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        let (best, runner) = (order[0], order[1]);
+        if best.cost / n as f64 > SEARCH_COST || runner.cost - best.cost < SEARCH_MARGIN {
+            return None;
+        }
+        let mut decoder = Decoder::resume(self.params, best.first);
+        for &symbol in &self.symbols[best.pairing..] {
+            decoder.feed(symbol);
+        }
+        Some(decoder)
+    }
+}
+
+/// A superframe in 2D symbols: 2J half frames of 2P 4D symbols.
+fn superframe_2d(params: &Params) -> u64 {
+    8 * (params.framing.p * params.framing.j) as u64
+}
+
+/// How a trellis step takes Y0: as the code makes it, inverted, or either
+/// way, as a search lets it where a half frame may start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Y0 {
+    Plain,
+    Inverted,
+    Free,
+}
+
+/// One trellis step over every state for a trial: `y0` says how Y0 is taken
+/// (see [`Y0`]). The cheapest path's cost is taken out
 /// of every metric and returned; `back`, if given, keeps where each state came
 /// from and whether Y0 went out inverted to get there.
-fn step(metrics: &mut Vec<f64>, table: &[f64], code: Code, free: bool, mut back: Option<&mut Vec<(u8, bool)>>) -> f64 {
+fn step(metrics: &mut Vec<f64>, table: &[f64], code: Code, y0: Y0, mut back: Option<&mut Vec<(u8, bool)>>) -> f64 {
     let mut next = vec![f64::MAX; code.states()];
     for (state, &from) in metrics.iter().enumerate() {
         if from == f64::MAX {
@@ -1065,7 +1220,11 @@ fn step(metrics: &mut Vec<f64>, table: &[f64], code: Code, free: bool, mut back:
         for y in (0..16u8).filter(|y| y & !code.inputs() == 0) {
             let plain = table[out * 16 + y as usize];
             let turned = table[(1 - out) * 16 + y as usize];
-            let (d, flipped) = if free && turned < plain { (turned, true) } else { (plain, false) };
+            let (d, flipped) = match y0 {
+                Y0::Free if turned < plain => (turned, true),
+                Y0::Inverted => (turned, true),
+                _ => (plain, false),
+            };
             if d == f64::MAX {
                 continue;
             }

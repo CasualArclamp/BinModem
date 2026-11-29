@@ -38,7 +38,7 @@ use std::collections::VecDeque;
 use dsp::Complex;
 
 use super::constellation::Point;
-use super::data::{Acquired, Acquirer, Decoder, Encoder, Params};
+use super::data::{Acquired, Acquirer, Decoder, Encoder, Params, Refinder};
 use super::frame::Framing;
 use super::info::{Info0, Info1a, Info1c};
 use super::mp::{Finder, Found, Mp, Trellis};
@@ -814,6 +814,11 @@ pub struct Modem {
     /// Looking for where the far end's data frames are, and the receiver's
     /// slips as last seen, since one is a reason to look.
     acquirer: Option<Acquirer>,
+    /// Beside the acquirer after a slip: looks for the frames near where
+    /// they were, and is usually sure of them long before the acquirer.
+    refinder: Option<Refinder>,
+    /// Times the refinder found the frames before the acquirer did.
+    refound: u32,
     slips_seen: u32,
     /// 2D symbols the decoder has cost what a lost place does, in a row.
     strayed: usize,
@@ -887,6 +892,8 @@ impl Modem {
             data_snr_at: 0,
             precoding: [(0, 0); 3],
             acquirer: None,
+            refinder: None,
+            refound: 0,
             slips_seen: 0,
             strayed: 0,
             unlike: 0.0,
@@ -973,6 +980,12 @@ impl Modem {
         self.found_again
     }
 
+    /// Of [`Self::found_again`], the times the place was found near where
+    /// the frames had been, before a whole superframe was read.
+    pub fn refound(&self) -> u32 {
+        self.refound
+    }
+
     /// Start a rate renegotiation from data mode (11.6.1.1), offering to
     /// receive no faster than `receive`, a multiple of 2400. False, and
     /// nothing done, outside data mode.
@@ -1015,6 +1028,7 @@ impl Modem {
         self.initiated = initiating;
         self.status = Status::Retraining;
         self.acquirer = None;
+        self.refinder = None;
         self.b1_left = 0;
         self.listening = Listening::new(self.far_mode);
         self.far_s_bar = false;
@@ -1050,12 +1064,22 @@ impl Modem {
     /// The far end's S: clamp 104 and decide against four points.
     fn clamp(&mut self) {
         self.decoder = None;
+        self.refinder = None;
         self.rx.set_size(Size::Four);
     }
 
     /// Look for where the far end's data frames are, from its data.
+    ///
+    /// Where they were is known when a decoder was reading them, or a
+    /// refinder looking for them: then a refinder looks near there too.
     fn search(&mut self) {
         let Some(params) = self.receive_params() else { return };
+        let expected = match (self.decoder.as_ref(), self.refinder.as_ref()) {
+            (Some(decoder), _) => Some(decoder.position()),
+            (None, Some(refinder)) => Some(refinder.expected_now()),
+            (None, None) => None,
+        };
+        self.refinder = expected.map(|at| Refinder::new(params, at));
         if self.decoder.is_none() && self.acquirer.is_none() {
             // From listening for E: the far end's data has been decided as
             // sixteen points since the error first rose, and every loop
@@ -1346,11 +1370,36 @@ impl Modem {
                         self.search();
                     }
                 }
+                if let Some(refinder) = self.refinder.as_mut() {
+                    match refinder.feed(symbol.point) {
+                        Acquired::Searching => {}
+                        Acquired::Found(decoder) => {
+                            self.refinder = None;
+                            self.acquirer = None;
+                            self.found_again += 1;
+                            self.refound += 1;
+                            self.decoder = Some(*decoder);
+                            self.take_decoded();
+                            return;
+                        }
+                        // Nothing near there for a superframe. Look near
+                        // there again: the slip that moved the frames may
+                        // still be to come, as when the decoder strayed
+                        // before the receiver found the slip that made it.
+                        Acquired::Nothing => {
+                            let at = refinder.expected_now();
+                            if let Some(params) = self.receive_params() {
+                                self.refinder = Some(Refinder::new(params, at));
+                            }
+                        }
+                    }
+                }
                 if let Some(acquirer) = self.acquirer.as_mut() {
                     match acquirer.feed(symbol.point) {
                         Acquired::Searching => {}
                         Acquired::Found(decoder) => {
                             self.acquirer = None;
+                            self.refinder = None;
                             self.found_again += 1;
                             // An E that never came was sent all the same: its
                             // data is here. Where its B1 was is not known, and
@@ -1363,6 +1412,7 @@ impl Modem {
                         Acquired::Nothing if self.decoder.is_none() && self.stage != Stage::Data => {
                             // Not data mode after all: listen for E again.
                             self.acquirer = None;
+                            self.refinder = None;
                             // Sixteen points in phase 4, as this end's J asked;
                             // four in a renegotiation.
                             let size = if self.stage == Stage::Renegotiation { Size::Four } else { self.source.ask };
