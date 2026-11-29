@@ -1993,6 +1993,27 @@ impl Modem {
         }
     }
 
+    /// The last sample from the line with this end's echo taken out, on a
+    /// V.32 or V.34 call: what the receiver heard. `None` with no canceller
+    /// running.
+    pub fn echo_cancelled(&self) -> Option<f64> {
+        match self.pump.as_ref() {
+            Some(Pump::V32(m)) => Some(m.echo_cancelled()),
+            Some(Pump::V34(m)) => Some(m.echo_cancelled()),
+            _ => None,
+        }
+    }
+
+    /// What the echo canceller has done with the echo since training, on a
+    /// V.32 or V.34 call.
+    pub fn echo_state(&self) -> Option<datapump::v34::startup::EchoState> {
+        match self.pump.as_ref() {
+            Some(Pump::V32(m)) => Some(m.echo_state()),
+            Some(Pump::V34(m)) => Some(m.echo_state()),
+            _ => None,
+        }
+    }
+
     /// Characters whose stop bit was not where it should have been.
     ///
     /// Only meaningful on a connection with no error control, which is the

@@ -352,7 +352,9 @@ pub fn wave(samples: &[f32]) -> Option<Wave> {
 /// started on a rising zero crossing so a steady tone stands still, and
 /// scaled to its own peak -- with the scale written on it, since a trace
 /// that fills the box at -40 dBFS and at -3 looks the same.
-pub fn oscilloscope(ui: &mut Ui, samples: &[f32], sample_rate: f64, size: Vec2) {
+/// `name` says which signal it is: the line, or the line after the echo
+/// canceller.
+pub fn oscilloscope(ui: &mut Ui, samples: &[f32], sample_rate: f64, size: Vec2, name: &str) {
     let (response, painter) = ui.allocate_painter(size, Sense::hover());
     let rect = response.rect;
     painter.rect_filled(rect, 0.0, BACKDROP);
@@ -398,7 +400,7 @@ pub fn oscilloscope(ui: &mut Ui, samples: &[f32], sample_rate: f64, size: Vec2) 
     painter.text(
         pos2(rect.left() + 5.0, rect.top() + 3.0),
         Align2::LEFT_TOP,
-        "line  20 ms  5 ms a division",
+        format!("{name}  20 ms  5 ms a division"),
         FontId::monospace(10.0),
         LABEL,
     );

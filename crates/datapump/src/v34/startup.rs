@@ -5,7 +5,7 @@ use super::phase2::{self, Role};
 use super::training::{self, Settings};
 use dsp::{EchoCanceller, EchoFinder};
 
-pub use dsp::Reflection;
+pub use dsp::{EchoState, Reflection};
 
 /// How far back the first run of the canceller's taps looks, in
 /// milliseconds: the reflection off a hybrid and a little behind it. The
@@ -126,6 +126,9 @@ pub struct Modem {
     left_for: usize,
     worse_looks: u32,
     trace: (f64, f64, f64, usize),
+    /// What the canceller left of the last sample: the line as the receiver
+    /// hears it.
+    cleaned: f64,
     /// What each phase 4's MP asks of the far end's transmitter.
     asks: training::Asks,
 }
@@ -169,6 +172,7 @@ impl Modem {
             left_for: 0,
             worse_looks: 0,
             trace: (0.0, 0.0, 0.0, 0),
+            cleaned: 0.0,
             asks: training::Asks::from_env(),
         }
     }
@@ -195,6 +199,18 @@ impl Modem {
     /// The reflection the canceller found past its first run of taps.
     pub fn reflection(&self) -> Option<Reflection> {
         self.reflection
+    }
+
+    /// What the canceller has done with the echo since training: see
+    /// [`dsp::EchoCanceller::echo_state`].
+    pub fn echo_state(&self) -> dsp::EchoState {
+        self.echo.echo_state()
+    }
+
+    /// The last sample from the line with this end's echo taken out: what
+    /// the receiver heard.
+    pub fn echo_cancelled(&self) -> f64 {
+        self.cleaned
     }
 
     /// Take this end's own echo out of a sample from the line.
@@ -605,9 +621,21 @@ impl Modem {
     /// Carry the start-up one sample further.
     pub fn step(&mut self, line: f64) -> f64 {
         let cleaned = self.cancel(line);
+        self.cleaned = cleaned;
         let out = self.step_cleaned(cleaned);
         self.sent = out;
         out
+    }
+
+    /// [`Self::step`] on a recording: `sent` is what this end put on the line
+    /// one sample before `line`, as the recording holds it, and the canceller
+    /// is fed that rather than what this start-up makes. For replays only.
+    #[doc(hidden)]
+    pub fn step_replayed(&mut self, line: f64, sent: f64) -> f64 {
+        self.sent = sent;
+        let cleaned = self.cancel(line);
+        self.cleaned = cleaned;
+        self.step_cleaned(cleaned)
     }
 
     /// The start-up itself, on a line with this end's echo taken out.

@@ -99,15 +99,28 @@ fn replay_the_far_echo() {
         ec.set_adapting(i >= from);
         ec.process(sent[i], heard[i]);
     }
-    ec.follow_drift(true);
-    ec.hold_drift_rate();
+    if std::env::var_os("FAR_ECHO_FROZEN").is_none() {
+        ec.follow_drift(true);
+        ec.hold_drift_rate();
+    }
     ec.set_adapting(false);
+    // The echo before and after the canceller: the correlation with what
+    // went out, at the reflection, each second.
+    let lags: Vec<usize> = (found.delay - 12..found.delay + 12).chain(found.delay + 148..found.delay + 172).collect();
+    let mut before = vec![0.0; lags.len()];
+    let mut after = vec![0.0; lags.len()];
+    let mut sent_power = 0.0;
 
     let (mut jumps, mut heard_power, mut left_power) = (0, 0.0, 0.0);
     for i in to..sent.len() {
         let left = ec.process(sent[i], heard[i]);
         heard_power += heard[i] * heard[i];
         left_power += left * left;
+        sent_power += sent[i] * sent[i];
+        for (k, &l) in lags.iter().enumerate() {
+            before[k] += heard[i] * sent[i - l];
+            after[k] += left * sent[i - l];
+        }
         if ec.jumps() != jumps {
             jumps = ec.jumps();
             println!("{:8.3} s  jump {jumps}", i as f64 / FS);
@@ -118,7 +131,17 @@ fn replay_the_far_echo() {
                 i as f64 / FS,
                 10.0 * (heard_power / left_power.max(1e-30)).log10()
             );
-            (heard_power, left_power) = (0.0, 0.0);
+            let echo = |c: &[f64], range: std::ops::Range<usize>, p: f64| {
+                let (k, v) = c[range.clone()].iter().enumerate().fold((0, 0.0f64), |b, (k, v)| if v.abs() > b.1.abs() { (k, *v) } else { b });
+                (lags[range.start + k] as i64 - found.delay as i64, 20.0 * (v.abs() / (p * sent_power).sqrt().max(1e-30)).log10())
+            };
+            println!(
+                "           echo under heard: before {:?} / {:?}, after {:?} / {:?}",
+                echo(&before, 0..24, heard_power), echo(&before, 24..48, heard_power),
+                echo(&after, 0..24, left_power), echo(&after, 24..48, left_power)
+            );
+            before.iter_mut().chain(after.iter_mut()).for_each(|v| *v = 0.0);
+            (heard_power, left_power, sent_power) = (0.0, 0.0, 0.0);
         }
     }
 }

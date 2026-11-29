@@ -381,6 +381,9 @@ pub struct ScopeApp {
     control: Arc<Control>,
     frame: Frame,
     waterfall: Waterfall,
+    /// Show the line after the echo canceller in the waterfall, the spectrum
+    /// and the line scope, rather than as it came.
+    after_echo_canceller: bool,
     log: Vec<LogEntry>,
     last_seq: u64,
     /// Sequence of the newest transcript line known to be finished. Anything
@@ -716,6 +719,7 @@ impl ScopeApp {
             control,
             frame: Frame::new(SCOPE_LEN, SPECTRUM_BINS, sample_rate),
             waterfall: Waterfall::new(WATERFALL_W, WATERFALL_H),
+            after_echo_canceller: false,
             log: Vec::new(),
             last_seq: 0,
             frozen_seq: 0,
@@ -4600,16 +4604,53 @@ impl ScopeApp {
                         ui.label(RichText::new(about).small().color(theme::dim()));
                     });
                 };
-                caption(
-                    ui,
-                    "waterfall",
-                    format!(
-                        "0 - {:.0} Hz · newest at the top · {:.0} s deep · {:.0} rows a second",
-                        self.frame.display_hz,
-                        WATERFALL_H as f32 * self.row_secs,
-                        1.0 / self.row_secs
-                    ),
-                );
+                // Which signal the three views show: the line as it came, or
+                // as the receiver hears it with this end's echo taken out.
+                let source = match (self.after_echo_canceller, self.frame.after_echo_canceller) {
+                    (false, _) => "the line as it came",
+                    (true, true) => "after the echo canceller",
+                    (true, false) => "the line: no echo canceller running",
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("waterfall").strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "0 - {:.0} Hz · newest at the top · {:.0} s deep · {:.0} rows a second · {source}",
+                            self.frame.display_hz,
+                            WATERFALL_H as f32 * self.row_secs,
+                            1.0 / self.row_secs
+                        ))
+                        .small()
+                        .color(theme::dim()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut after = self.after_echo_canceller;
+                        if ui
+                            .selectable_label(after, "after EC")
+                            .on_hover_text(
+                                "The waterfall, the spectrum and the line scope show what the \
+                                 receiver hears: the line with this end's echo taken out. On V.32 \
+                                 and V.34 calls; the line as it came otherwise",
+                            )
+                            .clicked()
+                        {
+                            after = true;
+                        }
+                        if ui
+                            .selectable_label(!after, "line")
+                            .on_hover_text("The waterfall, the spectrum and the line scope show the line as it came")
+                            .clicked()
+                        {
+                            after = false;
+                        }
+                        if after != self.after_echo_canceller {
+                            self.after_echo_canceller = after;
+                            if let Source::Live(session) = &self.source {
+                                session.set_after_echo_canceller(after);
+                            }
+                        }
+                    });
+                });
                 let available = (ui.available_height() - 50.0).max(140.0);
                 self.waterfall
                     .paint(ui, available * 0.58, self.frame.modulation, self.row_secs);
@@ -4689,6 +4730,7 @@ impl ScopeApp {
                 &self.frame.waveform,
                 self.frame.sample_rate,
                 egui::vec2(ui.available_width(), SIDE),
+                if self.frame.after_echo_canceller { "after EC" } else { "line" },
             );
         });
         // Two more for a mode that has something to put in them: how the
@@ -5975,27 +6017,40 @@ impl ScopeApp {
                 // constellation full of noise looks the same whether the noise
                 // is the line or this modem listening to itself.
                 if let Some(db) = f.echo_loss_db {
+                    let ms = |samples: f64| samples * 1000.0 / f.sample_rate;
                     let found = match f.echo_at {
-                        Some((delay, strength)) => format!(
-                            "reflection at {:.0} ms, {strength:.2} strong",
-                            delay as f64 * 1000.0 / f.sample_rate
+                        Some((delay, strength)) if f.echo_moved != 0 => format!(
+                            "reflection at {:.0} ms ({:.0} in training), {strength:.2} strong",
+                            ms(delay as f64 + f.echo_moved as f64),
+                            ms(delay as f64)
                         ),
+                        Some((delay, strength)) => {
+                            format!("reflection at {:.0} ms, {strength:.2} strong", ms(delay as f64))
+                        }
                         None => "reflection not found".into(),
                     };
                     // In data the far end is in what arrives and in what is
-                    // left, so the live figure reads near 0 dB on a line
-                    // whose echo is far below the far end. What training
-                    // reached is the figure that means something then.
+                    // left, so a figure in decibels reads near 0 dB there
+                    // whatever the canceller does. What training reached
+                    // means something, and so does what has happened to the
+                    // echo since: whether it moved, and whether it is still
+                    // where the taps read it.
                     let (shown, text) = match f.echo_trained_db {
-                        Some(trained) if f.bit_rate.is_some() => (
-                            trained,
-                            format!("took out {trained:.1} dB in training · now {db:.1} dB\n{found}"),
-                        ),
+                        Some(trained) if f.bit_rate.is_some() => {
+                            let since = match (f.echo_network_gain, f.echo_moves) {
+                                (Some(0.0), _) => "echo gone from its place, looking".to_owned(),
+                                (_, 0) => "echo held in place".to_owned(),
+                                (_, 1) => "echo moved once, followed".to_owned(),
+                                (_, n) => format!("echo moved {n} times, followed"),
+                            };
+                            (trained, format!("took out {trained:.1} dB in training · {since}\n{found}"))
+                        }
                         _ => (db, format!("taking out {db:.1} dB\n{found}")),
                     };
+                    let lost = f.bit_rate.is_some() && f.echo_network_gain == Some(0.0) && f.echo_at.is_some();
                     stage(
                         ui,
-                        if shown >= 6.0 && f.echo_at.is_some() { theme::good() } else { theme::warn() },
+                        if shown >= 6.0 && f.echo_at.is_some() && !lost { theme::good() } else { theme::warn() },
                         "Echo canceller",
                         text,
                     );
