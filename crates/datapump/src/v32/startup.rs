@@ -2793,6 +2793,9 @@ pub struct Modem {
     rx: Receiver,
     startup: Startup,
     echo: EchoCanceller,
+    /// What the canceller left of the last sample: the line as the receiver
+    /// hears it.
+    cleaned: f64,
     /// Looks for the network's reflection while the line is quiet enough to
     /// find it. Dropped once it has answered.
     finder: Option<EchoFinder>,
@@ -2912,6 +2915,7 @@ impl Modem {
             rx,
             startup: Startup::new(role, offer, fs),
             echo: EchoCanceller::new((ECHO_SPAN_MS * fs / 1000.0) as usize, ECHO_STEP),
+            cleaned: 0.0,
             finder: None,
             searched: 0,
             listen_from: 0,
@@ -2952,6 +2956,7 @@ impl Modem {
             self.begin_search();
         }
         let cleaned = self.echo.process(sent, line);
+        self.cleaned = cleaned;
 
         if let Some(finder) = self.finder.as_mut() {
             // What the near taps left, rather than what arrived. The
@@ -3132,6 +3137,12 @@ impl Modem {
     /// [`dsp::EchoCanceller::echo_state`].
     pub fn echo_state(&self) -> dsp::EchoState {
         self.echo.echo_state()
+    }
+
+    /// The last sample from the line with this end's echo taken out: what
+    /// the receiver heard.
+    pub fn echo_cancelled(&self) -> f64 {
+        self.cleaned
     }
 
     /// Which of 9600's two modulations the rate exchange settled on.

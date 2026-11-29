@@ -379,6 +379,9 @@ pub struct ScopeApp {
     control: Arc<Control>,
     frame: Frame,
     waterfall: Waterfall,
+    /// Show the line after the echo canceller in the waterfall, the spectrum
+    /// and the line scope, rather than as it came.
+    after_echo_canceller: bool,
     log: Vec<LogEntry>,
     last_seq: u64,
     /// Sequence of the newest transcript line known to be finished. Anything
@@ -714,6 +717,7 @@ impl ScopeApp {
             control,
             frame: Frame::new(SCOPE_LEN, SPECTRUM_BINS, sample_rate),
             waterfall: Waterfall::new(WATERFALL_W, WATERFALL_H),
+            after_echo_canceller: false,
             log: Vec::new(),
             last_seq: 0,
             frozen_seq: 0,
@@ -4592,16 +4596,53 @@ impl ScopeApp {
                         ui.label(RichText::new(about).small().color(theme::dim()));
                     });
                 };
-                caption(
-                    ui,
-                    "waterfall",
-                    format!(
-                        "0 - {:.0} Hz · newest at the top · {:.0} s deep · {:.0} rows a second",
-                        self.frame.display_hz,
-                        WATERFALL_H as f32 * self.row_secs,
-                        1.0 / self.row_secs
-                    ),
-                );
+                // Which signal the three views show: the line as it came, or
+                // as the receiver hears it with this end's echo taken out.
+                let source = match (self.after_echo_canceller, self.frame.after_echo_canceller) {
+                    (false, _) => "the line as it came",
+                    (true, true) => "after the echo canceller",
+                    (true, false) => "the line: no echo canceller running",
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("waterfall").strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "0 - {:.0} Hz · newest at the top · {:.0} s deep · {:.0} rows a second · {source}",
+                            self.frame.display_hz,
+                            WATERFALL_H as f32 * self.row_secs,
+                            1.0 / self.row_secs
+                        ))
+                        .small()
+                        .color(theme::dim()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut after = self.after_echo_canceller;
+                        if ui
+                            .selectable_label(after, "after EC")
+                            .on_hover_text(
+                                "The waterfall, the spectrum and the line scope show what the \
+                                 receiver hears: the line with this end's echo taken out. On V.32 \
+                                 and V.34 calls; the line as it came otherwise",
+                            )
+                            .clicked()
+                        {
+                            after = true;
+                        }
+                        if ui
+                            .selectable_label(!after, "line")
+                            .on_hover_text("The waterfall, the spectrum and the line scope show the line as it came")
+                            .clicked()
+                        {
+                            after = false;
+                        }
+                        if after != self.after_echo_canceller {
+                            self.after_echo_canceller = after;
+                            if let Source::Live(session) = &self.source {
+                                session.set_after_echo_canceller(after);
+                            }
+                        }
+                    });
+                });
                 let available = (ui.available_height() - 50.0).max(140.0);
                 self.waterfall
                     .paint(ui, available * 0.58, self.frame.modulation, self.row_secs);
@@ -4681,6 +4722,7 @@ impl ScopeApp {
                 &self.frame.waveform,
                 self.frame.sample_rate,
                 egui::vec2(ui.available_width(), SIDE),
+                if self.frame.after_echo_canceller { "after EC" } else { "line" },
             );
         });
         // Two more for a mode that has something to put in them: how the

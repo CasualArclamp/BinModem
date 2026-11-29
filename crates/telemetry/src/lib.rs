@@ -286,6 +286,9 @@ pub struct Frame {
     /// How much of a network echo the canceller puts back now: 1 while the
     /// echo is where its taps read it, 0 while it seems gone from there.
     pub echo_network_gain: Option<f64>,
+    /// Whether the waterfall, the spectrum and the line scope are showing
+    /// the line after the echo canceller, rather than as it came.
+    pub after_echo_canceller: bool,
 }
 
 impl Frame {
@@ -346,6 +349,7 @@ impl Frame {
             echo_moves: 0,
             echo_moved: 0,
             echo_network_gain: None,
+            after_echo_canceller: false,
             tx_bytes: 0,
         }
     }
