@@ -134,6 +134,16 @@ impl Coding {
         }
     }
 
+    /// Whether the coding ever makes a change of `quarters` quarter turns,
+    /// as the receiver measures it.
+    pub fn makes(self, quarters: u8) -> bool {
+        match self {
+            Self::A | Self::B => true,
+            Self::Bis1200 => quarters & 1 == 1,
+            Self::Ter1200 => quarters & 1 == 0,
+        }
+    }
+
     /// The bits that make the synchronizing signal of V.26 2.4 and V.26 bis
     /// 2.4.2: "the continuous transmission of dibit 11". At 1200 bit/s, a
     /// ONE.
@@ -180,8 +190,8 @@ pub struct Transmitter {
     phase: f64,
     /// The level, for a turn that fades out.
     gain: f64,
-    /// Symbols sent since the queue last ran dry.
-    sent: u64,
+    /// 180 degree reversals still to send ahead of the queue.
+    reversals: usize,
     last: (f64, f64),
 }
 
@@ -198,7 +208,7 @@ impl Transmitter {
             history: vec![(0.0, 0.0); 2 * SPAN + 1],
             phase: 0.0,
             gain: 1.0,
-            sent: 0,
+            reversals: 0,
             last: (0.0, 0.0),
         }
     }
@@ -238,8 +248,22 @@ impl Transmitter {
         self.pending.len()
     }
 
+    /// Drop the queue, and any reversals still to go.
     pub fn clear(&mut self) {
         self.pending.clear();
+        self.reversals = 0;
+    }
+
+    /// Send `count` 180 degree reversals ahead of the queue, whatever the
+    /// coding: segment 1 of V.26 ter's synchronizing signals (2.7.1).
+    pub fn push_reversals(&mut self, count: usize) {
+        self.reversals += count;
+    }
+
+    /// Whether everything asked for has gone out: the reversals and the
+    /// queue.
+    pub fn drained(&self) -> bool {
+        self.reversals == 0 && self.pending.is_empty()
     }
 
     /// Whether anything is still on the line: a symbol, or the tail of one.
@@ -267,6 +291,11 @@ impl Transmitter {
     }
 
     fn next_symbol(&mut self) -> (f64, f64) {
+        if self.reversals > 0 {
+            self.reversals -= 1;
+            self.eighths = (self.eighths + 4) & 7;
+            return self.point();
+        }
         if self.pending.is_empty() {
             match self.fill {
                 Fill::Silence => return (0.0, 0.0),
@@ -283,7 +312,6 @@ impl Transmitter {
         }
         let turn = self.coding.turn(&bits[..self.coding.bits()]);
         self.eighths = (self.eighths + turn) & 7;
-        self.sent += 1;
         self.point()
     }
 

@@ -118,6 +118,10 @@ pub struct Receiver {
     settling_miss: f64,
     /// Whether the line is this end's own just now, and not to be judged.
     muted: bool,
+    /// Whether what is on the line is to be learned as the quiet line.
+    learning: bool,
+    /// Phase changes the coding never makes, since the receiver was made.
+    invalid: u64,
 }
 
 impl Receiver {
@@ -153,6 +157,8 @@ impl Receiver {
             error: OnePole::starting_at(1.0, 0.050, symbol_rate),
             settling_miss: 0.0,
             muted: false,
+            learning: false,
+            invalid: 0,
         }
     }
 
@@ -185,6 +191,21 @@ impl Receiver {
         }
     }
 
+    /// Take what is on the line as the quiet line, while it lasts.
+    ///
+    /// V.26 ter's echo cancellation sequence is sent while the far end is
+    /// silent (6.3.1.3), so what the receiver hears through it is what the
+    /// canceller leaves of this end's own signal. That is the quiet line
+    /// for as long as this end sends, and a far signal has to stand clear
+    /// of it. Learning, the receiver follows it up and down quickly, and
+    /// believes no burst.
+    pub fn learn(&mut self, learning: bool) {
+        self.learning = learning;
+        if learning && self.present {
+            self.lose();
+        }
+    }
+
     /// Feed one line sample.
     pub fn feed(&mut self, sample: f64) {
         let sample = if self.muted { 0.0 } else { sample };
@@ -211,6 +232,10 @@ impl Receiver {
     fn detect(&mut self, filtered: (f64, f64)) {
         let level = self.envelope.process((filtered.0 * filtered.0 + filtered.1 * filtered.1).sqrt());
         if self.muted {
+            return;
+        }
+        if self.learning {
+            self.quiet += self.quiet_fall * (level - self.quiet);
             return;
         }
         self.loudest = level.max(self.loudest * self.loudest_decay);
@@ -307,6 +332,9 @@ impl Receiver {
 
         let Some(before) = self.quarter.replace(quarter) else { return };
         let change = (quarter + 4 - before) & 3;
+        if !self.coding.makes(change) {
+            self.invalid += 1;
+        }
         let mut raw = Vec::with_capacity(2);
         self.coding.bits_of(change, &mut raw);
         let bits: Vec<bool> = match self.descrambler.as_mut() {
@@ -348,6 +376,19 @@ impl Receiver {
         self.error.value()
     }
 
+    /// The level the receiver hears now, and the quiet line it judges a
+    /// burst against, in the matched filter's units.
+    pub fn levels(&self) -> (f64, f64) {
+        (self.envelope.value(), self.quiet)
+    }
+
+    /// How many phase changes have arrived that the coding never makes:
+    /// 90 degrees at 1200 bit/s on V.26 ter, which is what a tone 300 Hz
+    /// off the carrier looks like, or none at all on V.26 bis.
+    pub fn invalid_changes(&self) -> u64 {
+        self.invalid
+    }
+
     /// Samples per symbol, for anyone timing things in symbols.
     pub fn samples_per_symbol(&self) -> f64 {
         self.sps
@@ -379,9 +420,9 @@ mod tests {
             tx.set_scrambler(Some(ScramblerMode::Answer));
             rx.set_descrambler(Some(ScramblerMode::Answer));
         }
-        tx.push_bits(&vec![true; 200]);
+        tx.push_bits(&[true; 200]);
         tx.push_bits(&bits_of(&data));
-        tx.push_bits(&vec![true; 40]);
+        tx.push_bits(&[true; 40]);
         let mut seed = 99u32;
         let mut out = Vec::new();
         for _ in 0..(FS * 0.3) as usize {
