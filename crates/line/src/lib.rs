@@ -9,7 +9,6 @@ pub mod audio;
 #[cfg(not(all(target_os = "windows", target_arch = "x86")))]
 pub mod duplex;
 pub mod wav;
-#[cfg(not(all(target_os = "windows", target_arch = "x86")))]
 pub mod wide;
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
 pub mod winmm;
@@ -17,13 +16,14 @@ pub mod winmm;
 #[cfg(not(all(target_os = "windows", target_arch = "x86")))]
 pub use audio::{AudioSink, Monitor, listen, output_devices};
 #[cfg(not(all(target_os = "windows", target_arch = "x86")))]
-pub use duplex::{Duplex, input_devices};
+pub use duplex::{Channel, Duplex, input_devices};
 pub use wav::Wav;
-#[cfg(not(all(target_os = "windows", target_arch = "x86")))]
 pub use wide::Wide;
 
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
-pub use winmm::{AudioSink, CHANNELS, Duplex, Monitor, Wide, input_devices, listen, output_devices};
+pub use winmm::{
+    AudioSink, CHANNELS, Channel, Duplex, Monitor, Wide, input_devices, listen, output_devices,
+};
 
 /// The audio system devices are listed from and opened on.
 ///
