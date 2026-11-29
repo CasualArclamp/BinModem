@@ -79,10 +79,41 @@ difference. The request is never more than the signal-to-noise margin above
 the projected data rate. Our transmitter applies the reduction that the far
 end asks for, from phase 3.
 
+Each MP is a Type 1 MP with precoding coefficients. The receiver measures
+the noise that its equaliser leaves during phase 4 TRN. It then calculates
+the three coefficients that make this noise white. The far transmitter
+precodes with these coefficients. The trellis decoder then gets white noise
+of lower power, and no decision goes back into the signal. If the gain is
+less than 0.5 dB, the coefficients are zero. The receive rate in the MP
+includes the gain.
+
+On a test line that falls away above 2900 Hz, precoding removes 1.6 dB to
+2.6 dB of noise at the decoder. Each direction then connects one or two rate
+steps higher. To send Type 0 MPs with no coefficients, set
+`BINMODEM_V34_PRECODING=0`.
+
+The 200 bit/s auxiliary channel (V.34 8.3) works. Each data frame carries W
+auxiliary bits in the place of I1 of the first group, as AMP gives. The
+auxiliary bits are not scrambled. The channel is on only when the MPs of both
+ends enable it. To enable it in our MP, set `ATS75=1` (or
+`BINMODEM_V34_AUXILIARY=1`).
+
+The modem layer uses the channel as a side channel of bytes, separate from
+the data of the terminal. Each byte has a start bit (0), eight data bits and
+a stop bit (1). Thus the side channel carries 20 bytes each second. The
+calls are `send_v34_auxiliary` and `take_v34_auxiliary`. The terminal and
+error control do not use the side channel. The modem control of V.34
+Annex A is not done.
+
 Two of these modems connect with each trellis code, with non-linear encoding
-on and off, and with expanded shaping. The data is correct in both
-directions. A real modem has not yet received a request for the 64-state code,
-non-linear encoding, expanded shaping or a power reduction from us.
+on and off, with expanded shaping, with precoding on and off, and with the
+auxiliary channel on and off. The data is correct in both directions. A real
+modem has not yet received from us a request for these items:
+
+- The 64-state code, non-linear encoding or expanded shaping.
+- A power reduction.
+- Precoding coefficients.
+- The auxiliary channel.
 
 V.34 has an echo canceller for one pair of wires. Two of these modems on one
 shared virtual cable, with an echo 182 ms away, connect at 33 600. Phase 2
@@ -144,7 +175,7 @@ and one table.
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
 | **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128 |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band |
-| **Commands** | V.250 AT: `+MS`, `+ES`, `+DS`, `+DS44`, `+ER`, `+DR`, S-registers (S70: x2 on offer, our own), `+++` |
+| **Commands** | V.250 AT: `+MS`, `+ES`, `+DS`, `+DS44`, `+ER`, `+DR`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, our own), `+++` |
 | **Terminal** | ANSI/CP437 with mouse reports. Telnet (RFC 854) lets you use the terminal alone |
 | **Settings** | kept between runs, so the modem starts again in the state in which you left it |
 | **Files** | ZMODEM send and receive |
