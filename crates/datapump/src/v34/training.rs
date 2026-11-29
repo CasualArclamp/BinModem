@@ -38,10 +38,10 @@ use std::collections::VecDeque;
 use dsp::Complex;
 
 use super::constellation::Point;
-use super::data::{Acquired, Acquirer, Decoder, Encoder, Params};
+use super::data::{Acquired, Acquirer, Channel, Decoder, Encoder, Params};
 use super::frame::Framing;
 use super::info::{Info0, Info1a, Info1c, SymbolRate};
-use super::mp::{Finder, Found, Mp, Trellis};
+use super::mp::{Coefficient, Finder, Found, Mp, Trellis};
 use super::phase2::{self, Role};
 use super::probe;
 use super::qam::{Band, Transmitter};
@@ -139,6 +139,13 @@ pub struct Asks {
     pub trellis: Option<Trellis>,
     pub non_linear: Option<bool>,
     pub expanded: Option<bool>,
+    /// Whether this end's MP is a Type 1 with precoding coefficients for the
+    /// noise its equaliser leaves (9.6.2, Table 21). None is yes.
+    pub precoding: Option<bool>,
+    /// Whether this end's MP enables the 200 bit/s auxiliary channel (8.3,
+    /// Table 20 bit 50). None is no. "Auxiliary channel is used only if both
+    /// modems set this bit to 1."
+    pub auxiliary: Option<bool>,
 }
 
 /// The data rate, as a multiple of 2400, from which this end asks for
@@ -151,9 +158,10 @@ pub struct Asks {
 pub const NON_LINEAR_FROM: u8 = 12;
 
 impl Asks {
-    /// From `BINMODEM_V34_TRELLIS` (16, 32 or 64), `BINMODEM_V34_NONLINEAR`
-    /// and `BINMODEM_V34_EXPANDED` (0 or 1). Anything else, or nothing, is
-    /// None.
+    /// From `BINMODEM_V34_TRELLIS` (16, 32 or 64), and
+    /// `BINMODEM_V34_NONLINEAR`, `BINMODEM_V34_EXPANDED`,
+    /// `BINMODEM_V34_PRECODING` and `BINMODEM_V34_AUXILIARY` (0 or 1).
+    /// Anything else, or nothing, is None.
     pub fn from_env() -> Self {
         let flag = |name: &str| match std::env::var(name).ok().as_deref().map(str::trim) {
             Some("1") => Some(true),
@@ -166,7 +174,13 @@ impl Asks {
             Some("64") => Some(Trellis::States64),
             _ => None,
         };
-        Self { trellis, non_linear: flag("BINMODEM_V34_NONLINEAR"), expanded: flag("BINMODEM_V34_EXPANDED") }
+        Self {
+            trellis,
+            non_linear: flag("BINMODEM_V34_NONLINEAR"),
+            expanded: flag("BINMODEM_V34_EXPANDED"),
+            precoding: flag("BINMODEM_V34_PRECODING"),
+            auxiliary: flag("BINMODEM_V34_AUXILIARY"),
+        }
     }
 
     /// What to ask for when receiving at no more than `receive` times 2400
@@ -202,6 +216,93 @@ impl Asks {
         let expanded = self.expanded.unwrap_or_else(fits);
         (trellis, non_linear, expanded)
     }
+}
+
+/// Bytes over the auxiliary channel, framed as asynchronous characters are:
+/// a start bit of 0, the eight data bits first bit least significant, and a
+/// stop bit of 1, with the channel's idle ones between ([`AUXILIARY_IDLE`]).
+///
+/// V.34 carries the auxiliary channel as bare bits, 56 a superframe, and
+/// leaves what they mean to Annex A, whose "clear secondary channel
+/// superframes" are bare bits too (A.3.1.1). This framing is this modem's
+/// own, on top of them: it needs no alignment to the superframe, and so
+/// comes through a renegotiation or a slip, which can lose or repeat a few
+/// of the bits, with at most the character in flight lost. Ten bits a
+/// character make it 20 bytes a second.
+///
+/// [`AUXILIARY_IDLE`]: super::data::AUXILIARY_IDLE
+#[derive(Debug, Clone, Default)]
+pub struct AuxiliaryBytes {
+    /// Bits of the character being read, the start bit first, while there
+    /// is one.
+    reading: Vec<bool>,
+}
+
+impl AuxiliaryBytes {
+    /// The bits that carry `bytes`.
+    pub fn frame(bytes: &[u8]) -> Vec<bool> {
+        let mut bits = Vec::with_capacity(10 * bytes.len());
+        for &byte in bytes {
+            bits.push(false);
+            bits.extend((0..8).map(|i| byte >> i & 1 == 1));
+            bits.push(true);
+        }
+        bits
+    }
+
+    /// One bit read: a byte when it ends one. A character whose stop bit is
+    /// not a 1 is dropped, and the reading starts again from its first 0
+    /// after the start bit.
+    pub fn feed(&mut self, bit: bool) -> Option<u8> {
+        if self.reading.is_empty() {
+            if !bit {
+                self.reading.push(bit);
+            }
+            return None;
+        }
+        self.reading.push(bit);
+        if self.reading.len() < 10 {
+            return None;
+        }
+        let character = std::mem::take(&mut self.reading);
+        if character[9] {
+            return Some(character[1..9].iter().enumerate().fold(0u8, |byte, (i, &b)| byte | u8::from(b) << i));
+        }
+        // Out of step: look for a start bit again in what was read.
+        if let Some(at) = character[1..].iter().position(|&b| !b) {
+            for &b in &character[1 + at..] {
+                if let Some(byte) = self.feed(b) {
+                    return Some(byte);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The least prediction gain, in decibels, for which this end's MP gives the
+/// far end precoding coefficients other than zero. Under it the noise is as
+/// good as white, and precoding would only widen what the far end sends.
+pub const PRECODING_GAIN_DB: f64 = 0.5;
+
+/// The most that the sizes of the real and imaginary parts of the three
+/// coefficients may add up to. 9.6.2: "The coefficients shall be constrained
+/// such that the absolute value of the real and imaginary components of y(n)
+/// always satisfy abs[yr,i(n)] <= 255." A point of the superconstellation is
+/// at most 45 out (Figure 5), and the precoder moves it by at most 2w, w
+/// being 2 at most (9-29); so x(n) is at most 47 out, p(n) at most this times
+/// 47, and y(n) at most 47 more than that. Four keeps y(n) within 235.
+pub const MOST_COEFFICIENTS: f64 = 4.0;
+
+/// h(1), h(2) and h(3) as MP carries them (Table 21): 16-bit two's
+/// complement, 14 bits after the point, "in the half-open interval (-2, 2)",
+/// and scaled down together if need be to keep within
+/// [`MOST_COEFFICIENTS`].
+pub fn coefficients(h: [dsp::Complex; 3]) -> [Coefficient; 3] {
+    let sum: f64 = h.iter().map(|c| c.re.abs() + c.im.abs()).sum();
+    let scale = if sum > MOST_COEFFICIENTS { MOST_COEFFICIENTS / sum } else { 1.0 };
+    let fixed = |v: f64| (v * scale * 16384.0).round().clamp(-32767.0, 32767.0) as i16;
+    h.map(|c| (fixed(c.re), fixed(c.im)))
 }
 
 /// "70 ± 5 ms" of silence between INFO1a and the answer modem's S
@@ -923,6 +1024,18 @@ pub struct Modem {
     wants_retrain: bool,
     /// What this end's MP asks of the far end's transmitter.
     asks: Asks,
+    /// The precoding coefficients the far end's transmitter uses, as this
+    /// end's MPs last gave them: zero until a Type 1 MP goes, and kept
+    /// through a Type 0 one (9.6.2, 10.1.3.9).
+    receive_precoding: [Coefficient; 3],
+    /// The channel the far end's precoder was told of, put back in before
+    /// the decoder, while the far end precodes (see [`Channel`]).
+    channel: Option<Channel>,
+    /// The auxiliary channel's bits: to go, while there is no encoder to take
+    /// them, and come.
+    auxiliary_out: VecDeque<bool>,
+    auxiliary_in: Vec<bool>,
+    auxiliary_bytes: AuxiliaryBytes,
 }
 
 impl Modem {
@@ -986,6 +1099,11 @@ impl Modem {
             retrain_watch: RetrainWatch::new(far_role(settings.role), fs),
             wants_retrain: false,
             asks: Asks::from_env(),
+            receive_precoding: [(0, 0); 3],
+            channel: None,
+            auxiliary_out: VecDeque::new(),
+            auxiliary_in: Vec::new(),
+            auxiliary_bytes: AuxiliaryBytes::default(),
         };
         match settings.role {
             Role::Call => {
@@ -1098,7 +1216,7 @@ impl Modem {
         // "transmit signal S-bar for 16T, and send MP sequences requesting
         // zeroes" -- no TRN.
         let ours = self.make_mp();
-        self.ours = Some(ours);
+        self.set_ours(ours);
         self.source.mp = ours;
         self.source.after_s_bar = Segment::Mp;
         true
@@ -1138,7 +1256,12 @@ impl Modem {
         self.source.after_s_bar = Segment::Trn;
         self.source.acknowledged = 0;
         self.source.sending_acknowledged = false;
-        self.source.encoder = None;
+        if let Some(mut encoder) = self.source.encoder.take() {
+            // Auxiliary bits not yet sent go with the next data mode.
+            for bit in encoder.unsent_auxiliary().into_iter().rev() {
+                self.auxiliary_out.push_front(bit);
+            }
+        }
         self.source.change(Segment::S);
         // 11.6.2: E within 2500 ms and two round trips of this end's S-bar if
         // it began, three if it answered; CME makes it thirty seconds.
@@ -1151,6 +1274,7 @@ impl Modem {
     /// The far end's S: clamp 104 and decide against four points.
     fn clamp(&mut self) {
         self.decoder = None;
+        self.channel = None;
         self.rx.set_size(Size::Four);
     }
 
@@ -1163,8 +1287,8 @@ impl Modem {
             // taught by the decisions.
             self.rx.rewind(self.off_run as u64 + 32);
         }
+        let params = self.receive_with(params);
         let acquirer = Acquirer::new(params);
-        self.rx.set_bent_grid(acquirer.grid_scale(), acquirer.extent(), acquirer.warp());
         self.decoder = None;
         self.acquirer = Some(acquirer);
         self.strayed = 0;
@@ -1177,6 +1301,7 @@ impl Modem {
     /// everything after them received.
     fn take_decoded(&mut self) {
         let Some(decoder) = self.decoder.as_mut() else { return };
+        self.auxiliary_in.extend(decoder.take_auxiliary());
         for bit in decoder.take_bits() {
             if self.b1_left > 0 {
                 self.b1_left -= 1;
@@ -1440,8 +1565,14 @@ impl Modem {
                         self.search();
                     }
                 }
+                // Through the far end's channel first, if it precodes: what
+                // comes out is a point of the grid and white noise.
+                let point = match self.channel.as_mut() {
+                    Some(channel) if self.decoder.is_some() || self.acquirer.is_some() => channel.feed(symbol.point),
+                    _ => symbol.point,
+                };
                 if let Some(acquirer) = self.acquirer.as_mut() {
-                    match acquirer.feed(symbol.point) {
+                    match acquirer.feed(point) {
                         Acquired::Searching => {}
                         Acquired::Found(decoder) => {
                             self.acquirer = None;
@@ -1467,7 +1598,7 @@ impl Modem {
                     return;
                 }
                 if let Some(decoder) = self.decoder.as_mut() {
-                    decoder.feed(symbol.point);
+                    decoder.feed(point);
                     let strayed = decoder.path_cost() > STRAYED_COST;
                     self.take_decoded();
                     self.strayed = if strayed { self.strayed + 1 } else { 0 };
@@ -1575,12 +1706,7 @@ impl Modem {
                 // condition its receiver to receive B1" (11.4.1.1.5): the next
                 // symbol is B1's first.
                 if let Some(params) = self.receive_params() {
-                    let decoder = Decoder::new(params);
-                    // A far end asked for non-linear encoding bends its outer
-                    // points out (9.7), and one asked to precode sends no
-                    // points at all through a flat equaliser (9.6.2): the
-                    // slicer that keeps the loops going has to allow for both.
-                    self.rx.set_precoded_grid(decoder.grid_scale(), decoder.extent(), decoder.warp(), params.precoding);
+                    let decoder = Decoder::new(self.receive_with(params));
                     self.b1_left = params.framing.n;
                     self.decoder = Some(decoder);
                 }
@@ -1596,7 +1722,7 @@ impl Modem {
         let far = self.far_mp?;
         let (transmit, _) = self.rates()?;
         Some(Params {
-            framing: Framing::new(self.settings.transmit.rate, u32::from(transmit) * 2400, false, far.expanded_shaping)?,
+            framing: Framing::new(self.settings.transmit.rate, u32::from(transmit) * 2400, self.auxiliary(), far.expanded_shaping)?,
             code: code_of(far.trellis),
             nonlinear: far.non_linear,
             // "Prior to receiving the first MP sequence in Phase 4, the
@@ -1612,12 +1738,77 @@ impl Modem {
         let ours = self.ours?;
         let (_, receive) = self.rates()?;
         Some(Params {
-            framing: Framing::new(self.settings.receive.rate, u32::from(receive) * 2400, false, ours.expanded_shaping)?,
+            framing: Framing::new(self.settings.receive.rate, u32::from(receive) * 2400, self.auxiliary(), ours.expanded_shaping)?,
             code: code_of(ours.trellis),
             nonlinear: ours.non_linear,
-            precoding: ours.precoding.unwrap_or([(0, 0); 3]),
+            precoding: self.receive_precoding,
             mode: self.far_mode,
         })
+    }
+
+    /// Whether data mode carries the auxiliary channel: both MPs enable it
+    /// (Table 20, bit 50).
+    fn auxiliary(&self) -> bool {
+        self.ours.is_some_and(|m| m.auxiliary) && self.far_mp.is_some_and(|m| m.auxiliary)
+    }
+
+    /// The receiver made ready for data mode as the far end sends it with
+    /// `params`, and what the decoder is to be made for.
+    ///
+    /// A far end asked for non-linear encoding bends its outer points out
+    /// (9.7), and one asked to precode sends no points at all through a flat
+    /// equaliser (9.6.2): the slicer that keeps the loops going allows for
+    /// both. Precoded, the channel the precoder was told of goes back in
+    /// before the decoder, which then decodes points of the grid in white
+    /// noise, with the bend already out.
+    fn receive_with(&mut self, params: Params) -> Params {
+        let shown = Decoder::new(params);
+        self.rx.set_precoded_grid(shown.grid_scale(), shown.extent(), shown.warp(), params.precoding);
+        if params.precoding.iter().any(|&c| c != (0, 0)) {
+            let channel = Channel::new(params);
+            let plain = channel.decoder_params();
+            self.channel = Some(channel);
+            plain
+        } else {
+            self.channel = None;
+            params
+        }
+    }
+
+    /// Bits for the 200 bit/s auxiliary channel (8.3), sent in order once
+    /// data mode carries it. Bits given before then wait for it. Without
+    /// the channel -- either MP not enabling it -- they are dropped when data
+    /// mode begins.
+    pub fn send_auxiliary(&mut self, bits: &[bool]) {
+        match self.source.encoder.as_mut() {
+            Some(encoder) if encoder.params().framing.auxiliary => encoder.send_auxiliary(bits),
+            Some(_) => {}
+            None => self.auxiliary_out.extend(bits.iter().copied()),
+        }
+    }
+
+    /// The far end's auxiliary channel bits, taken.
+    pub fn take_auxiliary(&mut self) -> Vec<bool> {
+        std::mem::take(&mut self.auxiliary_in)
+    }
+
+    /// Bytes for the auxiliary channel, framed as [`AuxiliaryBytes`] frames
+    /// them.
+    pub fn send_auxiliary_bytes(&mut self, bytes: &[u8]) {
+        self.send_auxiliary(&AuxiliaryBytes::frame(bytes));
+    }
+
+    /// The far end's auxiliary channel bytes, taken. This and
+    /// [`Self::take_auxiliary`] take from the same bits, so one or the other
+    /// is to be used.
+    pub fn take_auxiliary_bytes(&mut self) -> Vec<u8> {
+        let bits = std::mem::take(&mut self.auxiliary_in);
+        bits.into_iter().filter_map(|b| self.auxiliary_bytes.feed(b)).collect()
+    }
+
+    /// Whether data mode is carrying the auxiliary channel.
+    pub fn has_auxiliary(&self) -> bool {
+        self.source.encoder.as_ref().is_some_and(|e| e.params().framing.auxiliary)
     }
 
     /// Data received, taken.
@@ -1662,7 +1853,11 @@ impl Modem {
         let wide_cap = |rate: u8| if s.wide { rate } else { rate.min(12) };
         // What this end's receiver could take, by the signal to noise it
         // trained to, with the same allowance phase 2's projections make.
-        let snr = 10f64.powf(self.mp_snr_db().min(60.0) / 10.0);
+        // The coefficients that would whiten what the equaliser leaves, and
+        // the gain the decoder gets from them, which is signal to noise this
+        // end's receiver has on top of what its decisions read.
+        let (precoding, gain) = self.precoding_to_ask();
+        let snr = 10f64.powf((self.mp_snr_db() + gain).min(60.0) / 10.0);
         let bits = (1.0 + snr / 10f64.powf(0.6)).log2();
         let receive = ((bits * s.receive.baud() / 2400.0).floor() as u8).clamp(1, probe::ceiling(s.receive.rate));
         let receive = self.receive_cap.map_or(receive, |cap| receive.min(cap.max(1)));
@@ -1676,14 +1871,40 @@ impl Modem {
         Mp {
             call_to_answer: wide_cap(call_to_answer),
             answer_to_call: wide_cap(answer_to_call),
-            auxiliary: false,
+            auxiliary: self.asks.auxiliary.unwrap_or(false),
             trellis,
             non_linear,
             expanded_shaping,
             acknowledge: false,
             rates: Mp::rates_up_to(14),
             asymmetric: true,
-            precoding: None,
+            precoding,
+        }
+    }
+
+    /// The MP this end sends from now on. A Type 1 sets the coefficients the
+    /// far end precodes with from the start of its next data mode; a Type 0
+    /// leaves them (10.1.3.9: "If a Type 0 sequence is received, the
+    /// precoding coefficients are unaffected").
+    fn set_ours(&mut self, ours: Mp) {
+        if let Some(h) = ours.precoding {
+            self.receive_precoding = h;
+        }
+        self.ours = Some(ours);
+    }
+
+    /// The precoding coefficients this end's next MP gives, and the
+    /// prediction gain they bring. None -- a Type 0 MP, which leaves the far
+    /// end's coefficients as they are -- when precoding is turned off. Zero
+    /// when the receiver's noise is white enough not to be worth it, or there
+    /// is not yet enough of it to say.
+    fn precoding_to_ask(&self) -> (Option<[Coefficient; 3]>, f64) {
+        if self.asks.precoding == Some(false) {
+            return (None, 0.0);
+        }
+        match self.rx.noise_prediction() {
+            Some((h, gain)) if gain >= PRECODING_GAIN_DB => (Some(coefficients(h)), gain),
+            _ => (Some([(0, 0); 3]), 0.0),
         }
     }
 
@@ -1746,10 +1967,13 @@ impl Modem {
                 // 11.4.1.1.2: TRN for 512T at least, then MP once trained, and
                 // not past two seconds of TRN whatever.
                 let sent = if self.source.segment == Segment::Trn { self.source.count } else { 0 };
-                let trained = self.rx.is_trained() && self.listening.trn_symbols >= HEARD_TRN;
+                // With precoding, long enough as well for the noise the
+                // equaliser leaves to be measured for its coefficients.
+                let measured = self.asks.precoding == Some(false) || self.rx.noise_kept() >= receiver::NOISE_LEAST;
+                let trained = self.rx.is_trained() && self.listening.trn_symbols >= HEARD_TRN && measured;
                 if sent >= LEAST_TRN && (trained || sent as f64 >= MOST_TRN * baud) {
                     let ours = self.make_mp();
-                    self.ours = Some(ours);
+                    self.set_ours(ours);
                     self.source.mp = ours;
                     self.source.change(Segment::Mp);
                     self.enter(Stage::CallMp);
@@ -1762,7 +1986,7 @@ impl Modem {
                 let heard = self.listening.j_prime && self.listening.trn_symbols + self.listening.grace >= LEAST_TRN;
                 if sent >= LEAST_TRN && (heard || sent as f64 >= (MOST_TRN + self.rtd()) * baud) {
                     let ours = self.make_mp();
-                    self.ours = Some(ours);
+                    self.set_ours(ours);
                     self.source.mp = ours;
                     self.source.change(Segment::Mp);
                     self.enter(Stage::AnswerMp);
@@ -1776,7 +2000,7 @@ impl Modem {
                 let enough = self.far_mp.is_some() || self.source.count as f64 >= RENEGOTIATION_TRN * baud;
                 if self.ours.is_none() && self.source.segment == Segment::Trn && enough {
                     let ours = self.make_mp();
-                    self.ours = Some(ours);
+                    self.set_ours(ours);
                     self.source.mp = ours;
                     self.source.change(Segment::Mp);
                 }
@@ -1817,6 +2041,10 @@ impl Modem {
         }
         if !self.clearing && !self.sent_e && self.source.acknowledged >= MP_PRIME_REPEATS && (self.far_acknowledged || self.far_e) {
             self.source.encoder = self.transmit_params().map(Encoder::new);
+            if let Some(encoder) = self.source.encoder.as_mut() {
+                let waiting: Vec<bool> = self.auxiliary_out.drain(..).collect();
+                encoder.send_auxiliary(&waiting);
+            }
             self.source.change(Segment::E);
             self.sent_e = true;
         }
@@ -1944,6 +2172,9 @@ mod tests {
         to_call: VecDeque<f64>,
         loss: f64,
         noise: f64,
+        /// What the line does to each way's signal before the noise is
+        /// added: nothing, or a low-pass filter.
+        shape: Option<(dsp::filter::Cascade, dsp::filter::Cascade)>,
         seed: u32,
         up: dsp::Resampler,
         down: dsp::Resampler,
@@ -1968,6 +2199,7 @@ mod tests {
                 to_call: std::iter::repeat_n(0.0, delay).collect(),
                 loss,
                 noise: 10f64.powf(-noise_db / 20.0) * 0.707 * loss,
+                shape: None,
                 seed: 0x1234_5678,
                 // The answer end's samples are taken `ppm` apart from the
                 // call end's by resampling both ways.
@@ -1982,6 +2214,14 @@ mod tests {
             }
         }
 
+        /// The same line falling away above `fc` each way: an eighth-order
+        /// Butterworth low-pass, the noise added after it. A flat equaliser
+        /// lifts the noise at the top of the band with the signal there.
+        fn low_pass(mut self, fc: f64) -> Self {
+            self.shape = Some((dsp::filter::butter_lowpass(8, fc, FS), dsp::filter::butter_lowpass(8, fc, FS)));
+            self
+        }
+
         fn rand(&mut self) -> f64 {
             self.seed ^= self.seed << 13;
             self.seed ^= self.seed >> 17;
@@ -1991,13 +2231,20 @@ mod tests {
 
         /// One sample of the call end's clock.
         fn step(&mut self) {
-            let heard_by_call = self.to_call.pop_front().unwrap() * self.loss + self.noise * self.rand();
+            let mut towards_call = self.to_call.pop_front().unwrap();
+            if let Some((to_call, _)) = self.shape.as_mut() {
+                towards_call = to_call.process(towards_call);
+            }
+            let heard_by_call = towards_call * self.loss + self.noise * self.rand();
             let from_call = self.caller.step(heard_by_call);
             self.to_answer.push_back(from_call);
             self.buffer.clear();
             self.up.process(self.to_answer.pop_front().unwrap(), &mut self.buffer);
             self.into_answer.extend(self.buffer.iter().copied());
-            while let Some(x) = self.into_answer.pop_front() {
+            while let Some(mut x) = self.into_answer.pop_front() {
+                if let Some((_, to_answer)) = self.shape.as_mut() {
+                    x = to_answer.process(x);
+                }
                 let noise = self.noise * self.rand();
                 let from_answer = self.answerer.step(x * self.loss + noise);
                 self.buffer.clear();
@@ -2174,7 +2421,7 @@ mod tests {
         cases.push((Trellis::States64, true, false));
         cases.push((Trellis::States32, false, true));
         for (trellis, non_linear, expanded) in cases {
-            let asks = Asks { trellis: Some(trellis), non_linear: Some(non_linear), expanded: Some(expanded) };
+            let asks = Asks { trellis: Some(trellis), non_linear: Some(non_linear), expanded: Some(expanded), ..Asks::default() };
             let (caller, answerer, at_call, at_answer) = call_with_asks(asks, &from_call, &from_answer);
             let case = format!("{trellis:?}, non-linear {non_linear}, expanded {expanded}");
             check_connected(&caller, &answerer);
@@ -2182,8 +2429,12 @@ mod tests {
                 let ours = m.our_mp().unwrap();
                 assert_eq!((ours.trellis, ours.non_linear, ours.expanded_shaping), (trellis, non_linear, expanded), "{case}");
                 // The decoder at work and the encoder at work, not only
-                // what the MPs say they should be.
-                let rx = *m.decoder.as_ref().expect("no decoder").params();
+                // what the MPs say they should be. A decoder after the far
+                // end's channel has the bend taken out before it, so its own
+                // parameters say none; what it was made from says.
+                let decoder = *m.decoder.as_ref().expect("no decoder").params();
+                assert_eq!((decoder.code, decoder.framing.expanded), (code_of(trellis), expanded), "{case}");
+                let rx = m.receive_params().unwrap();
                 let tx = *m.source.encoder.as_ref().expect("no encoder").params();
                 for p in [rx, tx] {
                     assert_eq!((p.code, p.nonlinear, p.framing.expanded), (code_of(trellis), non_linear, expanded), "{case}");
@@ -2192,6 +2443,160 @@ mod tests {
             assert!(contains(&at_answer, &from_call), "{case}: call to answer lost ({} bits)", at_answer.len());
             assert!(contains(&at_call, &from_answer), "{case}: answer to call lost ({} bits)", at_call.len());
         }
+    }
+
+    /// A line that falls away above 2900 Hz each way, with noise 36 dB
+    /// under the signal added after it: each end's equaliser lifts the noise
+    /// at the top of the band, and the noise it leaves is coloured. With
+    /// precoding, each end's MP is a Type 1 with the coefficients that whiten
+    /// it, the far transmitter precodes with them, and this end's decoder
+    /// sees less noise at the same rate. Left to choose, each end asks for a
+    /// rate no lower than without. Data crosses bit for bit every time.
+    #[test]
+    fn precoding_gives_each_end_its_prediction_gain_and_data_crosses() {
+        let (from_call, from_answer) = (pattern(6000, 37), pattern(6000, 13));
+        // (role, precoding, capped, noise at unit power, gain predicted, rate received)
+        let mut runs = Vec::new();
+        for capped in [true, false] {
+            for precoding in [false, true] {
+                let case = format!("precoding {precoding}, capped {capped}");
+                let asks = Asks { precoding: Some(precoding), ..Asks::default() };
+                let one_way = 0.030;
+                let mut link = Link::new(one_way, 36.0, 60.0).low_pass(2900.0);
+                for m in [&mut link.caller, &mut link.answerer] {
+                    m.set_asks(asks);
+                    if capped {
+                        m.receive_cap = Some(11);
+                    }
+                }
+                assert!(link.run_until(16.0, Link::both_connected), "{case}: stuck at {} and {}", link.caller.phase(), link.answerer.phase());
+                link.caller.send_bits(&from_call);
+                link.answerer.send_bits(&from_answer);
+                link.run_until(0.5 + 2.0 * one_way, |_| false);
+                assert!(contains(&link.at_answer, &from_call), "{case}: call to answer lost");
+                assert!(contains(&link.at_call, &from_answer), "{case}: answer to call lost");
+                for (m, far) in [(&link.caller, &link.answerer), (&link.answerer, &link.caller)] {
+                    let role = m.settings().role;
+                    let ours = m.our_mp().unwrap();
+                    let decoder = m.decoder.as_ref().unwrap_or_else(|| panic!("{case}: {role:?} has no decoder"));
+                    let far_encoder = far.source.encoder.as_ref().expect("no encoder");
+                    if precoding {
+                        // A Type 1, with coefficients other than zero, and the
+                        // far transmitter using them.
+                        let h = ours.precoding.expect("a Type 0 MP");
+                        assert!(h.iter().any(|&c| c != (0, 0)), "{case}: {role:?}: {h:?}");
+                        assert_eq!(far_encoder.params().precoding, h, "{case}: {role:?}");
+                        assert!(m.channel.is_some(), "{case}: {role:?}: no channel put back in");
+                    } else {
+                        assert_eq!(ours.precoding, None, "{case}: {role:?}");
+                        assert_eq!(far_encoder.params().precoding, [(0, 0); 3], "{case}: {role:?}");
+                    }
+                    // The decoder's noise at unit signal power: its cost a 4D
+                    // symbol is in grid units squared, over two 2D symbols.
+                    let unit = decoder.path_cost() / (2.0 * decoder.grid_scale().powi(2));
+                    let gain = m.rx.noise_prediction().map_or(0.0, |p| p.1);
+                    runs.push((role, precoding, capped, unit, gain, m.rates().unwrap().1));
+                }
+            }
+        }
+        println!("{runs:?}");
+        let find = |role: Role, precoding: bool, capped: bool| *runs.iter().find(|r| r.0 == role && r.1 == precoding && r.2 == capped).unwrap();
+        for role in [Role::Call, Role::Answer] {
+            let (plain, precoded) = (find(role, false, true), find(role, true, true));
+            assert_eq!((plain.5, precoded.5), (11, 11), "{role:?}");
+            let gain = plain.4;
+            let less = 10.0 * (plain.3 / precoded.3).log10();
+            assert!(gain > 1.0, "{role:?}: only {gain:.1} dB to gain");
+            assert!(less > 0.5 * gain, "{role:?}: the decoder's noise came down {less:.1} dB of the {gain:.1} predicted");
+            assert!(find(role, true, false).5 >= find(role, false, false).5, "{role:?}: a lower rate precoded");
+        }
+    }
+
+    /// The auxiliary channel when both ends' MPs enable it: bytes cross each
+    /// way beside the data, and the data is as it was. When only one end's
+    /// does, neither uses it, and the data crosses all the same.
+    #[test]
+    fn the_auxiliary_channel_carries_bytes_both_ways_when_both_ends_enable_it() {
+        let (from_call, from_answer) = (pattern(6000, 37), pattern(6000, 13));
+        let (side_from_call, side_from_answer) = (b"from the call end".to_vec(), b"and back from the answer end".to_vec());
+        for (call_on, answer_on) in [(true, true), (true, false), (false, false)] {
+            let case = format!("call {call_on}, answer {answer_on}");
+            let one_way = 0.030;
+            let mut link = Link::new(one_way, 45.0, 60.0);
+            link.caller.set_asks(Asks { auxiliary: Some(call_on), ..Asks::default() });
+            link.answerer.set_asks(Asks { auxiliary: Some(answer_on), ..Asks::default() });
+            // Given before data mode, so it waits for it.
+            link.caller.send_auxiliary_bytes(&side_from_call);
+            assert!(link.run_until(16.0, Link::both_connected), "{case}: stuck at {} and {}", link.caller.phase(), link.answerer.phase());
+            link.answerer.send_auxiliary_bytes(&side_from_answer);
+            link.caller.send_bits(&from_call);
+            link.answerer.send_bits(&from_answer);
+            // 28 characters at 20 a second, and the round trip.
+            link.run_until(1.8 + 2.0 * one_way, |_| false);
+            let both = call_on && answer_on;
+            for m in [&link.caller, &link.answerer] {
+                assert_eq!(m.our_mp().unwrap().auxiliary, if m.settings().role == Role::Call { call_on } else { answer_on }, "{case}");
+                assert_eq!(m.has_auxiliary(), both, "{case}");
+                assert_eq!(m.decoder.as_ref().unwrap().params().framing.auxiliary, both, "{case}");
+            }
+            let (at_answer, at_call) = (link.answerer.take_auxiliary_bytes(), link.caller.take_auxiliary_bytes());
+            if both {
+                assert_eq!(at_answer, side_from_call, "{case}");
+                assert_eq!(at_call, side_from_answer, "{case}");
+            } else {
+                assert!(at_answer.is_empty() && at_call.is_empty(), "{case}: {at_answer:?} {at_call:?}");
+            }
+            assert!(contains(&link.at_answer, &from_call), "{case}: call to answer lost");
+            assert!(contains(&link.at_call, &from_answer), "{case}: answer to call lost");
+        }
+    }
+
+    #[test]
+    fn auxiliary_bytes_are_framed_as_characters_and_found_again_out_of_step() {
+        let bytes = b"V.34 8.3\x00\xff".to_vec();
+        let bits = AuxiliaryBytes::frame(&bytes);
+        assert_eq!(bits.len(), 10 * bytes.len());
+        // "V" is 0x56: a start bit, 0110 1010 first bit first, and a stop bit.
+        let first: String = bits[..10].iter().map(|&b| if b { '1' } else { '0' }).collect();
+        assert_eq!(first, "0011010101");
+        let mut reader = AuxiliaryBytes::default();
+        let mut idle = vec![true; 7];
+        idle.extend(&bits);
+        idle.extend([true; 5]);
+        let read: Vec<u8> = idle.iter().filter_map(|&b| reader.feed(b)).collect();
+        assert_eq!(read, bytes);
+        // Picked up in the middle of a character: what follows the idle after
+        // it is read whole.
+        let mut reader = AuxiliaryBytes::default();
+        let mut stream = bits[4..10].to_vec();
+        stream.extend([true; 12]);
+        stream.extend(AuxiliaryBytes::frame(b"ok"));
+        let read: Vec<u8> = stream.iter().filter_map(|&b| reader.feed(b)).collect();
+        assert!(read.ends_with(b"ok"), "{read:?}");
+    }
+
+    #[test]
+    fn coefficients_fit_mp_and_keep_y_within_255() {
+        let c = |re: f64, im: f64| dsp::Complex::new(re, im);
+        assert_eq!(coefficients([c(0.5, -0.25), c(0.0, 0.125), c(-1.0, 0.0)]), [(8192, -4096), (0, 2048), (-16384, 0)]);
+        // Over the limit together: scaled down to it, in proportion.
+        let big = coefficients([c(1.9, 1.9), c(1.0, 0.0), c(0.0, -0.2)]);
+        let sum: f64 = big.iter().map(|&(re, im)| (f64::from(re).abs() + f64::from(im).abs()) / 16384.0).sum();
+        assert!((sum - MOST_COEFFICIENTS).abs() < 1e-3, "{big:?} adds to {sum}");
+        assert!(big.iter().all(|&(re, im)| re > -32768 && im > -32768));
+    }
+
+    #[test]
+    fn the_mp_is_a_type_1_unless_precoding_is_turned_off() {
+        let mut modem = Modem::new(settings(Role::Call, 0.1), FS);
+        modem.set_asks(Asks::default());
+        // No noise read yet: a Type 1 of zeros.
+        assert_eq!(modem.make_mp().precoding, Some([(0, 0); 3]));
+        modem.set_asks(Asks { precoding: Some(false), ..Asks::default() });
+        assert_eq!(modem.make_mp().precoding, None);
+        assert!(!modem.make_mp().auxiliary);
+        modem.set_asks(Asks { auxiliary: Some(true), ..Asks::default() });
+        assert!(modem.make_mp().auxiliary);
     }
 
     #[test]
@@ -2212,9 +2617,9 @@ mod tests {
         assert!(!asks.choose(SymbolRate::S2800, 11, false).2);
         assert!(asks.choose(SymbolRate::S2800, 10, false).2);
         // What is forced is asked for whatever the rate.
-        let forced = Asks { trellis: Some(Trellis::States16), non_linear: Some(false), expanded: Some(false) };
+        let forced = Asks { trellis: Some(Trellis::States16), non_linear: Some(false), expanded: Some(false), ..Asks::default() };
         assert_eq!(forced.choose(SymbolRate::S3429, 14, true), (Trellis::States16, false, false));
-        let forced = Asks { trellis: Some(Trellis::States32), non_linear: Some(true), expanded: Some(true) };
+        let forced = Asks { trellis: Some(Trellis::States32), non_linear: Some(true), expanded: Some(true), ..Asks::default() };
         assert_eq!(forced.choose(SymbolRate::S3000, 4, false), (Trellis::States32, true, true));
     }
 
@@ -2224,7 +2629,7 @@ mod tests {
         modem.set_asks(Asks::default());
         let mp = modem.make_mp();
         assert_eq!((mp.trellis, mp.expanded_shaping), (Trellis::States64, true));
-        let asks = Asks { trellis: Some(Trellis::States32), non_linear: Some(false), expanded: Some(false) };
+        let asks = Asks { trellis: Some(Trellis::States32), non_linear: Some(false), expanded: Some(false), ..Asks::default() };
         modem.set_asks(asks);
         let mp = modem.make_mp();
         assert_eq!((mp.trellis, mp.non_linear, mp.expanded_shaping), (Trellis::States32, false, false));
