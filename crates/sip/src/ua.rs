@@ -65,7 +65,7 @@ use std::time::{Duration, Instant};
 use crate::account::Account;
 use crate::auth::Challenge;
 use crate::message::{Headers, Message, Method, Request, Response};
-use crate::sdp::{self, Negotiated};
+use crate::sdp::{self, Negotiated, NegotiatedT38, T38Params};
 use crate::uri::{Address, Uri};
 use crate::{message, rand};
 
@@ -222,6 +222,15 @@ pub enum Event {
         code: u16,
         reason: String,
     },
+    /// The call has changed to T.38 fax (T.38 Annex D), by a re-INVITE from
+    /// either end, and this is the UDPTL session that the two ends agreed.
+    Fax(Box<NegotiatedT38>),
+    /// A change to T.38 that this end asked for did not happen: the far end
+    /// refused it, or never answered. The call stays as audio, and a fax
+    /// on it goes as audio (T.38 D.2.2.4).
+    FaxRefused {
+        reason: String,
+    },
 }
 
 /// What the layer above asks for.
@@ -231,6 +240,8 @@ enum Command {
     Answer,
     HangUp,
     Register(bool),
+    /// Ask the far end to change the call to T.38.
+    Fax,
 }
 
 #[derive(Debug)]
@@ -239,6 +250,11 @@ struct Shared {
     events: Mutex<VecDeque<Event>>,
     status: Mutex<Status>,
     quit: AtomicBool,
+    /// Whether the thing above has a fax call that T.38 can carry. A far
+    /// end's re-INVITE to T.38 is refused while this is false: a data call
+    /// has no use for it, and a call changed to T.38 under one has lost its
+    /// audio.
+    fax_ready: AtomicBool,
 }
 
 /// A running agent. Dropping it takes the registration down and stops the
@@ -259,6 +275,12 @@ impl Agent {
     /// known before the first offer goes out, which is why the media is opened
     /// first and handed here rather than the other way round.
     pub fn start(account: Account, rtp_port: u16) -> Result<Self, String> {
+        Self::start_with_fax(account, rtp_port, 0)
+    }
+
+    /// [`Agent::start`], with a UDPTL port for T.38 (T.38 9.1). Zero is no
+    /// port, and then a change to T.38 is never offered or accepted.
+    pub fn start_with_fax(account: Account, rtp_port: u16, udptl_port: u16) -> Result<Self, String> {
         let hop = resolve(account.next_hop())?;
         // Which transport comes off the account, so this signature does not
         // have to change and neither does anything that calls it.
@@ -275,9 +297,11 @@ impl Agent {
                 ..Status::default()
             }),
             quit: AtomicBool::new(false),
+            fax_ready: AtomicBool::new(false),
         });
 
-        let worker = Worker::new(account, Arc::clone(&shared), link, local, hop, rtp_port);
+        let mut worker = Worker::new(account, Arc::clone(&shared), link, local, hop, rtp_port);
+        worker.udptl_port = udptl_port;
         let thread = thread::spawn(move || worker.run());
         Ok(Self {
             shared,
@@ -310,6 +334,18 @@ impl Agent {
     /// Register now, or unregister.
     pub fn register(&self, on: bool) {
         self.command(Command::Register(on));
+    }
+
+    /// Ask the far end, by re-INVITE, to change the call that is up to
+    /// T.38. What comes of it is [`Event::Fax`] or [`Event::FaxRefused`].
+    pub fn want_fax(&self) {
+        self.command(Command::Fax);
+    }
+
+    /// Say whether a fax call is on the line, which decides whether a far
+    /// end's re-INVITE to T.38 is accepted.
+    pub fn set_fax_ready(&self, on: bool) {
+        self.shared.fax_ready.store(on, Ordering::Relaxed);
     }
 
     fn command(&self, command: Command) {
@@ -450,6 +486,18 @@ struct Dialog {
     established: bool,
     /// What the media ended up as.
     media: Option<Negotiated>,
+    /// Whether this end placed the call: it owns the Call-ID, which decides
+    /// how long it waits after a 491 (14.1).
+    placed: bool,
+    /// The `o=` line of the last description this end sent in the dialog.
+    /// Each one after it keeps it, with the version one higher (RFC 3264 8).
+    origin: Option<String>,
+    /// The sequence number of the last re-INVITE of ours that was answered
+    /// 2xx, so a retransmission of that 2xx is acknowledged again
+    /// (13.2.2.4), as `invite_cseq` does for the first one.
+    reinvite_cseq: Option<u32>,
+    /// The T.38 session, once the call has changed to one.
+    fax: Option<NegotiatedT38>,
 }
 
 /// The thread.
@@ -466,6 +514,8 @@ struct Worker {
     local: SocketAddr,
     hop: SocketAddr,
     rtp_port: u16,
+    /// The UDPTL port for T.38, or 0 for none.
+    udptl_port: u16,
     /// The address the outside world sees, learned from a Via that came back
     /// with `received` and `rport` on it (RFC 3581 4). Until a registrar has
     /// told us, our own address is the best guess there is.
@@ -482,6 +532,11 @@ struct Worker {
     want_registration: bool,
 
     invite: Option<Pending>,
+    /// A re-INVITE of ours to T.38, and the parameters it offered.
+    reinvite: Option<Pending>,
+    reinvite_offer: Option<T38Params>,
+    /// When to send it again after a 491 (14.1).
+    reinvite_retry: Option<Instant>,
     bye: Option<Pending>,
     /// The CANCEL transaction. 9.1 makes a CANCEL a request in its own right
     /// and 17.1.2.2 makes it retransmit like any other non-INVITE one; it used
@@ -560,6 +615,7 @@ impl Worker {
             local,
             hop,
             rtp_port,
+            udptl_port: 0,
             public,
             registration: None,
             register_at: want.then(Instant::now),
@@ -569,6 +625,9 @@ impl Worker {
             registered_until: None,
             want_registration: want,
             invite: None,
+            reinvite: None,
+            reinvite_offer: None,
+            reinvite_retry: None,
             bye: None,
             cancel: None,
             cancel_wanted: false,
@@ -730,6 +789,7 @@ impl Worker {
                         self.send_register(0);
                     }
                 }
+                Command::Fax => self.send_fax_reinvite(),
             }
         }
     }
@@ -811,6 +871,7 @@ impl Worker {
             self.account.ptime_ms,
             None,
         );
+        let origin = sdp::origin_of(&offer).map(str::to_owned);
         let mut request = self.request(
             Method::Invite,
             target.clone(),
@@ -836,6 +897,10 @@ impl Worker {
             hop,
             established: false,
             media: None,
+            placed: true,
+            origin,
+            reinvite_cseq: None,
+            fax: None,
         });
         self.event(Event::Dialling {
             to: dialled.to_owned(),
@@ -887,6 +952,7 @@ impl Worker {
                 return;
             }
         };
+        let body = self.stamp(body);
         let mut response = self.response_to(&request, 200, "OK");
         response
             .headers
@@ -1379,8 +1445,13 @@ impl Worker {
     /// transaction's job rather than the dialog's -- there may be no dialog.
     fn ack_failure(&mut self, response: &Response) {
         let Some(pending) = self.invite.as_ref() else { return };
-        let invite = pending.request.clone();
-        let to = pending.to;
+        let (invite, to) = (pending.request.clone(), pending.to);
+        self.ack_failure_of(&invite, to, response);
+    }
+
+    /// [`Worker::ack_failure`] for a given INVITE: the first one, or a
+    /// re-INVITE of ours.
+    fn ack_failure_of(&mut self, invite: &Request, to: SocketAddr, response: &Response) {
         let mut headers = Headers::new();
         headers.push("Via", invite.headers.get("Via").unwrap_or_default().to_owned());
         headers.push("Max-Forwards", "70");
@@ -1438,6 +1509,8 @@ impl Worker {
             Some(Transaction::Register)
         } else if matches(&self.invite) {
             Some(Transaction::Invite)
+        } else if matches(&self.reinvite) {
+            Some(Transaction::ReInvite)
         } else if matches(&self.cancel) {
             Some(Transaction::Cancel)
         } else if matches(&self.bye) {
@@ -1467,6 +1540,7 @@ impl Worker {
         match kind {
             Transaction::Register => self.registration_answered(response),
             Transaction::Invite => self.invite_answered(response),
+            Transaction::ReInvite => self.reinvite_answered(response),
             Transaction::Cancel => {
                 // 9.1: whatever the answer is, there is nothing further to do
                 // with the CANCEL itself. The 487 for the INVITE is what ends
@@ -1510,7 +1584,10 @@ impl Worker {
         let ours = self.call.as_ref().is_some_and(|call| {
             call.established
                 && Some(call.call_id.as_str()) == response.headers.call_id()
-                && response.headers.cseq().map(|(n, _)| n) == Some(call.invite_cseq)
+                && response
+                    .headers
+                    .cseq()
+                    .is_some_and(|(n, _)| n == call.invite_cseq || Some(n) == call.reinvite_cseq)
                 && tags_agree(call.remote.tag(), theirs.as_deref())
         });
         if ours {
@@ -1873,11 +1950,13 @@ impl Worker {
         let description = String::from_utf8_lossy(&request.body).into_owned();
         if let Ok(offer) = sdp::Sdp::parse(&description)
             && sdp::wants_t38(&offer)
+            && offer.audio().is_none_or(|a| a.port == 0)
         {
-            // A fax machine calling in. Worth a clear refusal rather than a
-            // call that comes up and carries nothing: T.38 is the next thing
-            // to build here and is not built yet.
-            self.respond(&request, from, 488, "Not Acceptable Here (no T.38 yet)");
+            // A fax gateway calling in with T.38 and no audio. Worth a clear
+            // refusal rather than a call that comes up and carries nothing:
+            // a call here starts as audio, which is where the fax tones are
+            // heard, and changes to T.38 by re-INVITE.
+            self.respond(&request, from, 488, "Not Acceptable Here (T.38 only after audio)");
             return;
         }
         self.respond(&request, from, 100, "Trying");
@@ -1914,6 +1993,10 @@ impl Worker {
             hop: from,
             established: false,
             media: None,
+            placed: false,
+            origin: None,
+            reinvite_cseq: None,
+            fax: None,
         });
         self.ringing = Some((request, from));
         self.set_call_state(state::RINGING_HERE);
@@ -1923,6 +2006,14 @@ impl Worker {
     /// A second INVITE inside a dialog: hold, a codec change, or a fax
     /// machine asking to switch to T.38.
     fn re_invite(&mut self, request: Request, from: SocketAddr) {
+        // 14.2: an INVITE that arrives while one of ours in the same dialog
+        // is still waiting for its answer gets 491, and both ends try again
+        // after the waits of 14.1. Two fax ends that hear each other's
+        // tones at the same moment both ask for T.38.
+        if self.reinvite.is_some() {
+            self.respond(&request, from, 491, "Request Pending");
+            return;
+        }
         // 12.2.2: a re-INVITE is a target refresh, and the target is where
         // everything else in this dialog goes. Ignoring it meant that a far
         // end which moves mid-call -- a proxy handing the call to another
@@ -1951,14 +2042,40 @@ impl Worker {
             }
         };
         if sdp::wants_t38(&offer) {
-            // The far end has detected a fax tone and wants to switch the
-            // call to T.38. When that is built, this is where it happens: the
-            // answer describes a UDPTL stream and the media side changes from
-            // RTP audio to T.38 packets mid-call. Until then, refusing is the
-            // correct answer and leaves the call on G.711, where our own fax
-            // modulations still work.
-            self.respond(&request, from, 488, "Not Acceptable Here (no T.38 yet)");
-            self.note("sip: the far end asked for T.38; declined, staying on G.711".to_owned());
+            // The far end has heard a fax tone and wants the call on T.38
+            // (T.38 D.2.2.4). The answer describes our UDPTL port, and the
+            // line changes from RTP audio to T.38 packets when it sees
+            // `Event::Fax`.
+            if let Some(why) = self.no_fax_because() {
+                // D.2.2.5 and the fallback it describes: the call stays on
+                // G.711, where the fax modulations here still work.
+                self.respond(&request, from, 488, "Not Acceptable Here (T.38 declined)");
+                self.note(format!("sip: the far end asked for T.38; declined ({why}), staying on G.711"));
+                return;
+            }
+            let ours = T38Params::ours(self.account.t38_ec);
+            match sdp::answer_t38(&offer, &self.contact_host(), self.udptl_port, &ours) {
+                Ok((body, negotiated)) => {
+                    let body = self.stamp(body);
+                    let mut response = self.response_to(&request, 200, "OK");
+                    response.headers.set("Contact", self.contact().to_string());
+                    response.headers.set("Content-Type", sdp::CONTENT_TYPE.to_owned());
+                    response.body = body.into_bytes();
+                    // `send_final` for the reasons the audio answer below
+                    // gives: a retransmitted re-INVITE gets these octets
+                    // again, not a second answer and a second `Fax`.
+                    self.send_final(&request, from, response, false);
+                    if let Some(call) = self.call.as_mut() {
+                        call.fax = Some(negotiated.clone());
+                    }
+                    self.note(format!("sip: the far end changed the call to fax: {}", negotiated.describe()));
+                    self.event(Event::Fax(Box::new(negotiated)));
+                }
+                Err(e) => {
+                    self.respond(&request, from, 488, "Not Acceptable Here (T.38 declined)");
+                    self.note(format!("sip: the far end asked for T.38; declined, staying on G.711: {e}"));
+                }
+            }
             return;
         }
         match sdp::answer_only(
@@ -1971,6 +2088,7 @@ impl Worker {
             self.account.ptime_ms,
         ) {
             Ok((body, negotiated)) => {
+                let body = self.stamp(body);
                 let mut response = self.response_to(&request, 200, "OK");
                 response.headers.set("Contact", self.contact().to_string());
                 response
@@ -1994,6 +2112,8 @@ impl Worker {
                 self.send_final(&request, from, response, false);
                 if let Some(call) = self.call.as_mut() {
                     call.media = Some(negotiated.clone());
+                    // Back to audio, if it was on T.38.
+                    call.fax = None;
                 }
                 self.note("sip: the call was renegotiated".to_owned());
                 self.event(Event::Answered(Box::new(negotiated)));
@@ -2002,6 +2122,140 @@ impl Worker {
                 self.respond(&request, from, 488, "Not Acceptable Here");
                 self.note(format!("sip: a re-INVITE offered nothing usable: {e}"));
             }
+        }
+    }
+
+    // ---- T.38 ----------------------------------------------------------
+
+    /// Why this end will not change the call to T.38 just now, or `None`.
+    fn no_fax_because(&self) -> Option<&'static str> {
+        if !self.account.t38 {
+            Some("T.38 is off for this account")
+        } else if self.udptl_port == 0 {
+            Some("there is no UDPTL port")
+        } else if !self.shared.fax_ready.load(Ordering::Relaxed) {
+            Some("the call is not a fax")
+        } else if !self.call.as_ref().is_some_and(|c| c.established) {
+            Some("there is no call up")
+        } else {
+            None
+        }
+    }
+
+    /// Give a description that this end sends in the dialog its `o=` line:
+    /// the first one as it was built, and each one after it the same with
+    /// the version one higher (RFC 3264 8).
+    fn stamp(&mut self, body: String) -> String {
+        let Some(call) = self.call.as_mut() else { return body };
+        match call.origin.as_deref() {
+            None => {
+                call.origin = sdp::origin_of(&body).map(str::to_owned);
+                body
+            }
+            Some(previous) => {
+                let next = sdp::next_origin(previous);
+                let body = sdp::with_origin(&body, &next);
+                call.origin = Some(next);
+                body
+            }
+        }
+    }
+
+    /// Ask the far end to change the call to T.38 (T.38 D.2.2.4): a
+    /// re-INVITE in the dialog with one `m=image` line in it.
+    fn send_fax_reinvite(&mut self) {
+        if self.reinvite.is_some() || self.reinvite_retry.is_some() {
+            return;
+        }
+        if self.call.as_ref().is_some_and(|c| c.fax.is_some()) {
+            return;
+        }
+        if let Some(why) = self.no_fax_because() {
+            self.event(Event::FaxRefused { reason: why.to_owned() });
+            return;
+        }
+        let ours = T38Params::ours(self.account.t38_ec);
+        let body = sdp::offer_t38(&self.contact_host(), self.udptl_port, &ours);
+        let body = self.stamp(body);
+        let Some(call) = self.call.as_mut() else { return };
+        call.cseq += 1;
+        let (cseq, call_id) = (call.cseq, call.call_id.clone());
+        let (local, remote, target, routes, hop) =
+            (call.local.clone(), call.remote.clone(), call.target.clone(), call.routes.clone(), call.hop);
+        let branch = rand::branch();
+        let mut request = self.request(Method::Invite, target, &call_id, &local, &remote, cseq, &branch);
+        for route in routes.iter().rev() {
+            request.headers.push_front("Route", route.clone());
+        }
+        request.headers.set("Content-Type", sdp::CONTENT_TYPE.to_owned());
+        request.body = body.into_bytes();
+        self.send(&Message::Request(request.clone()), hop);
+        // Timer B's 32 s, not `RING_LIMIT`: nobody is ringing a telephone.
+        self.reinvite = Some(Pending::new(request, hop, false));
+        self.reinvite_offer = Some(ours);
+        self.note("sip: fax tones heard; asking the far end for T.38 (re-INVITE)".to_owned());
+    }
+
+    /// The far end's answer to our re-INVITE to T.38.
+    fn reinvite_answered(&mut self, response: Response) {
+        if response.is_provisional() {
+            if let Some(pending) = self.reinvite.as_mut() {
+                pending.answered_provisionally = true;
+            }
+            return;
+        }
+        let mut acknowledged = false;
+        if let Some(challenge) = self.challenge_in(&response) {
+            if let Some(p) = self.reinvite.as_ref() {
+                let (request, to) = (p.request.clone(), p.to);
+                self.ack_failure_of(&request, to, &response);
+                acknowledged = true;
+            }
+            if self.retry_with_credentials(Kind::ReInvite, &challenge) {
+                return;
+            }
+        }
+        let Some(pending) = self.reinvite.take() else { return };
+        let offered = self.reinvite_offer.take().unwrap_or_else(|| T38Params::ours(self.account.t38_ec));
+        if response.is_success() {
+            // 13.2.2.4: the ACK for a 2xx, which is the dialog's business.
+            self.send_ack(&response);
+            if let Some(call) = self.call.as_mut() {
+                call.reinvite_cseq = response.headers.cseq().map(|(n, _)| n);
+            }
+            let text = String::from_utf8_lossy(&response.body).into_owned();
+            let agreed = sdp::Sdp::parse(&text).and_then(|answer| sdp::read_t38_answer(&answer, &offered));
+            match agreed {
+                Ok(negotiated) => {
+                    if let Some(call) = self.call.as_mut() {
+                        call.fax = Some(negotiated.clone());
+                    }
+                    self.note(format!("sip: the call is now fax: {}", negotiated.describe()));
+                    self.event(Event::Fax(Box::new(negotiated)));
+                }
+                Err(e) => self.event(Event::FaxRefused { reason: format!("the answer has no T.38 in it: {e}") }),
+            }
+            return;
+        }
+        if !acknowledged {
+            self.ack_failure_of(&pending.request, pending.to, &response);
+        }
+        match response.code {
+            491 => {
+                // 14.1: the end that owns the Call-ID waits 2.1 to 4 s, the
+                // other 0 to 2 s, both in steps of 10 ms.
+                let placed = self.call.as_ref().is_some_and(|c| c.placed);
+                let ms = if placed { 2100 + rand::number() % 191 * 10 } else { rand::number() % 201 * 10 };
+                self.reinvite_retry = Some(Instant::now() + Duration::from_millis(ms));
+                self.note(format!("sip: the re-INVITEs crossed (491); asking again in {ms} ms"));
+            }
+            // 12.2.1.2: 481 or 408 to a request in a dialog means the dialog
+            // has gone.
+            481 | 408 => {
+                self.event(Event::FaxRefused { reason: describe(response.code, &response.reason) });
+                self.send_bye("the far end has lost the dialog");
+            }
+            code => self.event(Event::FaxRefused { reason: describe(code, &response.reason) }),
         }
     }
 
@@ -2027,6 +2281,7 @@ impl Worker {
         let slot = match kind {
             Kind::Register => self.registration.as_ref(),
             Kind::Invite => self.invite.as_ref(),
+            Kind::ReInvite => self.reinvite.as_ref(),
         };
         let Some(pending) = slot else { return false };
         if !may_answer_again(pending.attempts, &pending.nonce, challenge) {
@@ -2091,6 +2346,16 @@ impl Worker {
                 pending.attempts = attempts;
                 pending.nonce = challenge.nonce.clone();
                 self.invite = Some(pending);
+            }
+            Kind::ReInvite => {
+                if let Some(call) = self.call.as_mut() {
+                    call.cseq = cseq;
+                }
+                self.send(&Message::Request(request.clone()), to);
+                let mut pending = Pending::new(request, to, false);
+                pending.attempts = attempts;
+                pending.nonce = challenge.nonce.clone();
+                self.reinvite = Some(pending);
             }
         }
         true
@@ -2191,6 +2456,28 @@ impl Worker {
             }
         }
 
+        // Our re-INVITE to T.38: an INVITE client transaction, so it is sent
+        // again at doubling intervals until anything comes back (17.1.1.2),
+        // and given up on at Timer B.
+        if let Some(pending) = self.reinvite.as_mut() {
+            if now >= pending.deadline {
+                self.reinvite = None;
+                self.reinvite_offer = None;
+                self.event(Event::FaxRefused {
+                    reason: "the far end never answered the re-INVITE to T.38".to_owned(),
+                });
+            } else if retransmits && !pending.answered_provisionally && now >= pending.next {
+                pending.interval *= 2;
+                pending.next = now + pending.interval;
+                let (bytes, to) = (Message::Request(pending.request.clone()).to_bytes(), pending.to);
+                let _ = self.link.send(&bytes, to);
+            }
+        }
+        if self.reinvite_retry.is_some_and(|at| now >= at) {
+            self.reinvite_retry = None;
+            self.send_fax_reinvite();
+        }
+
         // 17.1.2.2: the CANCEL is a non-INVITE client transaction of its own
         // and retransmits like one. Giving up on it changes nothing here --
         // what ends the call is the 487 for the INVITE, or that INVITE's own
@@ -2276,6 +2563,9 @@ impl Worker {
         self.cancel = None;
         self.cancel_wanted = false;
         self.answer = None;
+        self.reinvite = None;
+        self.reinvite_offer = None;
+        self.reinvite_retry = None;
         if had_one {
             self.set_call_state(state::IDLE);
             self.event(Event::Ended {
@@ -2505,6 +2795,7 @@ pub fn caller_of(address: &Address) -> String {
 enum Kind {
     Register,
     Invite,
+    ReInvite,
 }
 
 /// Which transaction a response was matched to.
@@ -2512,6 +2803,7 @@ enum Kind {
 enum Transaction {
     Register,
     Invite,
+    ReInvite,
     Cancel,
     Bye,
 }
@@ -3003,6 +3295,7 @@ mod tests {
             events: Mutex::new(VecDeque::new()),
             status: Mutex::new(Status::default()),
             quit: AtomicBool::new(false),
+            fax_ready: AtomicBool::new(false),
         });
         let link = Link::on_socket(socket, local);
         let worker = Worker::new(Account::default(), shared, link, local, hop, 40000);
@@ -3055,6 +3348,10 @@ mod tests {
             hop,
             established: true,
             media: None,
+            placed: true,
+            origin: None,
+            reinvite_cseq: None,
+            fax: None,
         }
     }
 
@@ -3867,5 +4164,160 @@ mod tests {
 
         drop(agent);
         let _ = far_end.join();
+    }
+
+    // ---- T.38 --------------------------------------------------------
+
+    /// A far end's offer of T.38, as a gateway sends it when it hears a fax.
+    fn t38_offer(port: u16) -> Vec<u8> {
+        format!(
+            "v=0\r\no=gw 7 8 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+             m=image {port} udptl t38\r\na=T38FaxVersion:0\r\na=T38MaxBitRate:14400\r\n\
+             a=T38FaxRateManagement:transferredTCF\r\na=T38FaxMaxDatagram:400\r\n\
+             a=T38FaxUdpEC:t38UDPRedundancy\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// The far end's re-INVITE in the call `a_call_that_is_up` makes.
+    fn their_reinvite(call_id: &str, body: Vec<u8>) -> Request {
+        let mut invite = request(Method::Invite, call_id, 7, "z9hG4bKfax");
+        invite.headers.push("From", "<sip:0312345678@trunk.invalid>;tag=theirs");
+        invite.headers.push("To", "<sip:0398765432@127.0.0.1>;tag=ours");
+        invite.headers.push("Content-Type", "application/sdp");
+        invite.body = body;
+        invite
+    }
+
+    fn fax_worker() -> (Worker, UdpSocket, SocketAddr) {
+        let (mut worker, far, hop) = worker_and_far_end();
+        worker.udptl_port = 40002;
+        worker.shared.fax_ready.store(true, Ordering::Relaxed);
+        (worker, far, hop)
+    }
+
+    #[test]
+    fn a_reinvite_to_t38_is_answered_with_our_udptl_port() {
+        let (mut worker, far, hop) = fax_worker();
+        worker.call = Some(a_call_that_is_up("call-fax", hop));
+        let _ = said(&worker);
+        worker.handle_request(their_reinvite("call-fax", t38_offer(5004)), hop);
+
+        let answer = heard(&far).and_then(|m| m.as_response().cloned()).expect("no answer");
+        assert_eq!(answer.code, 200);
+        let sdp = sdp::Sdp::parse(&String::from_utf8_lossy(&answer.body)).unwrap();
+        let image = sdp.image().expect("no m=image in the answer");
+        assert_eq!(image.port, 40002);
+        assert_eq!(image.attribute("T38FaxVersion"), Some("0"));
+        let fax = said(&worker).into_iter().find_map(|e| match e {
+            Event::Fax(n) => Some(n),
+            _ => None,
+        });
+        let fax = fax.expect("no Fax event");
+        assert_eq!(fax.port, 5004);
+        assert_eq!(fax.far_max_datagram, 400);
+        assert!(worker.call.as_ref().unwrap().fax.is_some());
+    }
+
+    #[test]
+    fn a_reinvite_to_t38_on_a_data_call_is_refused() {
+        let (mut worker, far, hop) = fax_worker();
+        worker.shared.fax_ready.store(false, Ordering::Relaxed);
+        worker.call = Some(a_call_that_is_up("call-data", hop));
+        worker.handle_request(their_reinvite("call-data", t38_offer(5004)), hop);
+        assert_eq!(code_of(heard(&far)), Some(488));
+        assert!(worker.call.as_ref().unwrap().fax.is_none());
+    }
+
+    /// Our re-INVITE as the far end gets it, and an answer to it.
+    fn our_reinvite(worker: &mut Worker, far: &UdpSocket) -> Request {
+        worker.send_fax_reinvite();
+        let invite = heard(far).and_then(|m| m.as_request().cloned()).expect("no re-INVITE went out");
+        assert_eq!(invite.method, Method::Invite);
+        invite
+    }
+
+    fn answer_to(invite: &Request, code: u16, body: Vec<u8>) -> Response {
+        let mut headers = Headers::new();
+        for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
+            for value in invite.headers.all(name) {
+                headers.push(name, value.to_owned());
+            }
+        }
+        if !body.is_empty() {
+            headers.push("Content-Type", "application/sdp");
+        }
+        Response { code, reason: "Whatever".to_owned(), headers, body }
+    }
+
+    #[test]
+    fn our_reinvite_to_t38_offers_an_image_line_and_takes_the_answer() {
+        let (mut worker, far, hop) = fax_worker();
+        worker.call = Some(a_call_that_is_up("call-ours", hop));
+        let _ = said(&worker);
+        let invite = our_reinvite(&mut worker, &far);
+        assert_eq!(invite.headers.cseq(), Some((3, Method::Invite)), "the next number in the dialog");
+        let offer = sdp::Sdp::parse(&String::from_utf8_lossy(&invite.body)).unwrap();
+        assert!(sdp::wants_t38(&offer));
+        assert_eq!(offer.image().unwrap().port, 40002);
+
+        worker.handle_response(answer_to(&invite, 200, t38_offer(6006)), hop);
+        let ack = heard(&far).and_then(|m| m.as_request().cloned()).expect("the 200 was not acknowledged");
+        assert_eq!(ack.method, Method::Ack);
+        assert_eq!(ack.headers.cseq(), Some((3, Method::Ack)));
+        let fax = said(&worker).into_iter().find_map(|e| match e {
+            Event::Fax(n) => Some(n),
+            _ => None,
+        });
+        assert_eq!(fax.expect("no Fax event").port, 6006);
+
+        // The 200 again, as a slow path sends it: acknowledged again, and
+        // nothing else.
+        worker.handle_response(answer_to(&invite, 200, t38_offer(6006)), hop);
+        assert_eq!(heard(&far).and_then(|m| m.as_request().map(|r| r.method.clone())), Some(Method::Ack));
+        assert!(said(&worker).is_empty());
+    }
+
+    #[test]
+    fn a_refused_reinvite_leaves_the_call_on_audio() {
+        let (mut worker, far, hop) = fax_worker();
+        worker.call = Some(a_call_that_is_up("call-no", hop));
+        let _ = said(&worker);
+        let invite = our_reinvite(&mut worker, &far);
+        worker.handle_response(answer_to(&invite, 488, Vec::new()), hop);
+        let ack = heard(&far).and_then(|m| m.as_request().cloned()).expect("the 488 was not acknowledged");
+        assert_eq!(ack.method, Method::Ack);
+        let events = said(&worker);
+        assert!(events.iter().any(|e| matches!(e, Event::FaxRefused { .. })), "{events:?}");
+        assert!(worker.call.as_ref().is_some_and(|c| c.established && c.fax.is_none()));
+    }
+
+    #[test]
+    fn crossed_reinvites_get_491_and_ours_goes_again_later() {
+        let (mut worker, far, hop) = fax_worker();
+        worker.call = Some(a_call_that_is_up("call-glare", hop));
+        let invite = our_reinvite(&mut worker, &far);
+        // Theirs arrives while ours is out: 14.2.
+        worker.handle_request(their_reinvite("call-glare", t38_offer(5004)), hop);
+        assert_eq!(code_of(heard(&far)), Some(491));
+        // And theirs crossed ours, so ours gets 491 too.
+        worker.handle_response(answer_to(&invite, 491, Vec::new()), hop);
+        assert_eq!(heard(&far).and_then(|m| m.as_request().map(|r| r.method.clone())), Some(Method::Ack));
+        let retry = worker.reinvite_retry.expect("no second try was planned");
+        // This end placed the call (`a_call_that_is_up`), so it waits 2.1
+        // to 4 s.
+        let wait = retry.saturating_duration_since(Instant::now());
+        assert!(wait > Duration::from_millis(1900) && wait <= Duration::from_secs(4), "{wait:?}");
+    }
+
+    #[test]
+    fn a_description_sent_again_in_a_dialog_has_the_next_version() {
+        let (mut worker, far, hop) = fax_worker();
+        let mut call = a_call_that_is_up("call-o", hop);
+        call.origin = Some("- 500 500 IN IP4 127.0.0.1".to_owned());
+        worker.call = Some(call);
+        let invite = our_reinvite(&mut worker, &far);
+        let offer = sdp::Sdp::parse(&String::from_utf8_lossy(&invite.body)).unwrap();
+        assert_eq!(offer.origin, "- 500 501 IN IP4 127.0.0.1");
     }
 }

@@ -18,6 +18,7 @@ pub mod page;
 pub mod pdf;
 pub mod picture;
 pub mod t30;
+pub mod t38;
 pub mod t4;
 
 /// The calling tone, on and off, in seconds (T.30 5.1.1).

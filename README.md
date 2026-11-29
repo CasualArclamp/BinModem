@@ -101,7 +101,7 @@ follow it. The session that it carried comes out as text.
 | [docs/usage.md](docs/usage.md) | The AT interface, the live-line setup, ZMODEM, the telnet terminal and every flag |
 | [docs/manual/status.md](docs/manual/status.md) | What works: real calls, V.32bis, V.34, V.90 and the full table of functions |
 | [docs/manual/x2.md](docs/manual/x2.md) | U.S. Robotics x2 as a server, and the test with the Courier firmware |
-| [docs/manual/fax.md](docs/manual/fax.md) | Fax: V.29, V.27 ter, V.17, Super G3, error correction mode and colour |
+| [docs/manual/fax.md](docs/manual/fax.md) | Fax: V.29, V.27 ter, V.17, Super G3, error correction mode, colour and T.38 |
 | [docs/manual/network.md](docs/manual/network.md) | PPP, web pages through the proxy, the dial-in server and our own TCP |
 | [docs/manual/window-and-sip.md](docs/manual/window-and-sip.md) | The window and its scopes, the SIP caller and the dialler |
 | [docs/manual/review.md](docs/manual/review.md) | How to read a recording of a call between other parties |
@@ -123,7 +123,8 @@ follow it. The session that it carried comes out as text.
 These items are not complete:
 
 - **x2** has not met a real x2 modem yet.
-- **T.38** is not there yet.
+- **T.38** works between two BinModem ends. It has not met a real T.38
+  gateway or ATA yet.
 - **V.33** has not met a real V.33 modem or a real leased circuit yet.
 - **V.32terbo** is not there: no published document gives its signal.
 

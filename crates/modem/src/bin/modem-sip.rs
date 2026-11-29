@@ -381,6 +381,9 @@ fn run(
         if modem.take_answer_request() {
             line.answer();
         }
+        // A fax call that hears fax tones asks for T.38, and once the call
+        // is on T.38 its packets go this way rather than as samples.
+        modem.serve_t38(line);
         let was_active = call_active;
         call_active = line.up() || sip::ua::state::is_a_call(&line.status().call);
         let busy = modem.state() != State::Command;

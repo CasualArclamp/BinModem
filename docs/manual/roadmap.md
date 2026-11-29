@@ -68,6 +68,15 @@ two-wire line, and no mode has run through a telephone network. See
 
 ## Next
 
+### T.38
+
+T.38 fax over UDPTL works between two BinModem ends. [Fax](fax.md#t38) gives
+the detail. These steps are next:
+
+- Send a fax to a real T.38 gateway or ATA, and receive one from it.
+- Accept a call that starts as T.38, with no audio.
+- Add T.38 over RTP, and the V.34 procedures of T.38 clause 10.
+
 ### V.33 on a real circuit
 
 V.33 works between two BinModems (see [What works](status.md#v33)). It has

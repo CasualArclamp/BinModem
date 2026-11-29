@@ -627,17 +627,12 @@ pub fn answer_only(
 ) -> Result<(String, Negotiated), String> {
     let Some(media) = offer.audio() else {
         if wants_t38(offer) {
-            // Where the T.38 answer would eventually be built. It would be an
-            // m=image line over udptl carrying the format t38, with
-            // a=T38FaxVersion:0, a=T38MaxBitRate matching the fax modes this
-            // workspace already has, a=T38FaxRateManagement:transferredTCF and
-            // a=T38FaxUdpEC:t38UDPRedundancy -- plus a UDPTL transport under
-            // it, which is a different packet format from RTP and is not
-            // written yet. Until then the caller turns this sentence into a
-            // 488 and the far end falls back to sending the fax as audio,
-            // which the V.17 and V.29 receivers here can already do.
+            // T.38 has its own answer, `answer_t38`, for a call that is
+            // already up as audio. A call that starts as T.38 alone has no
+            // audio for the modem to hear the fax on, so it is refused and
+            // the far end can call again as audio.
             return Err(
-                "the far end asked for a T.38 fax session on an m=image line, and this agent carries audio only"
+                "the far end offered a T.38 fax session with no audio; a call here starts as audio and changes to T.38 by re-INVITE"
                     .to_owned(),
             );
         }
@@ -768,7 +763,7 @@ pub fn read_answer_with(answer: &Sdp, offered: &[Law], linear: bool) -> Result<N
     let Some(media) = answer.audio() else {
         if wants_t38(answer) {
             return Err(
-                "the far end answered with a T.38 fax session instead of audio, which this agent cannot carry"
+                "the far end answered an audio offer with a T.38 fax session, which RFC 3264 6 does not allow"
                     .to_owned(),
             );
         }
@@ -835,13 +830,8 @@ pub fn read_answer_with(answer: &Sdp, offered: &[Law], linear: bool) -> Result<N
     })
 }
 
-/// Whether this description is asking for T.38 fax rather than audio.
-///
-/// It exists so that a far end's re-INVITE to fax is recognised for what it
-/// is and declined with a 488, rather than being taken for an audio
-/// description with nothing in it that we understand and answered with
-/// something that leaves both ends waiting. No UDPTL is implemented here and
-/// none is planned in this change.
+/// Whether this description is asking for T.38 fax rather than audio: an
+/// `m=image` line over UDPTL with the format `t38` (T.38 D.2.3.3).
 pub fn wants_t38(sdp: &Sdp) -> bool {
     sdp.media.iter().any(|m| {
         // Port 0 is a stream being withdrawn, which is the *end* of a fax
@@ -851,6 +841,296 @@ pub fn wants_t38(sdp: &Sdp) -> bool {
             && (m.protocol.to_ascii_lowercase().contains("udptl")
                 || m.formats.iter().any(|f| f.eq_ignore_ascii_case("t38")))
     })
+}
+
+// ---- T.38 ------------------------------------------------------------
+
+/// The T.38 version this end offers (T.38 clause 5, the table of ASN.1
+/// versions). Version 2 is the 2002 ASN.1 with its extensions; this end
+/// reads and writes both that and the 1998 form of version 0, and a far end
+/// that answers with a lower version gets that version.
+pub const T38_VERSION: u8 = 2;
+
+/// The fastest page rate this end has: V.17 at 14 400 (`a=T38MaxBitRate`).
+pub const T38_MAX_BIT_RATE: u32 = 14_400;
+
+/// The largest UDPTL datagram this end takes (`a=T38FaxMaxDatagram`). The
+/// socket reads 4096; this is what fits an Ethernet frame.
+pub const T38_MAX_DATAGRAM: u32 = 1400;
+
+/// The octets this end can hold of the far end's data before it reads
+/// them (`a=T38FaxMaxBuffer`). Packets go to the fax engine as they
+/// arrive, so this is only a statement for the far end's pacing.
+pub const T38_MAX_BUFFER: u32 = 2000;
+
+/// The rate management of `a=T38FaxRateManagement` (T.38 clause 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateManagement {
+    /// Method 1: the receiving gateway makes the TCF itself.
+    LocalTcf,
+    /// Method 2: the TCF goes across. Mandatory over UDP (8.2).
+    TransferredTcf,
+}
+
+impl RateManagement {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::LocalTcf => "localTCF",
+            Self::TransferredTcf => "transferredTCF",
+        }
+    }
+}
+
+/// The T.38 parameters of an `m=image` line (Table D.1/T.38), with the
+/// defaults that Annex D gives to what is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct T38Params {
+    /// Absent means version 0 (D.2.1.3.1, item 1).
+    pub version: u8,
+    pub max_bit_rate: u32,
+    /// Absent is taken as `transferredTCF`, the only method that UDP has
+    /// (8.2).
+    pub rate_management: RateManagement,
+    pub max_buffer: Option<u32>,
+    pub max_datagram: Option<u32>,
+    /// Absent is taken as no error correction.
+    pub error_correction: crate::udptl::ErrorCorrection,
+}
+
+impl T38Params {
+    /// What this end offers.
+    pub fn ours(error_correction: crate::udptl::ErrorCorrection) -> Self {
+        Self {
+            version: T38_VERSION,
+            max_bit_rate: T38_MAX_BIT_RATE,
+            rate_management: RateManagement::TransferredTcf,
+            max_buffer: Some(T38_MAX_BUFFER),
+            max_datagram: Some(T38_MAX_DATAGRAM),
+            error_correction,
+        }
+    }
+
+    /// Read them off a media line.
+    pub fn of(media: &MediaLine) -> Self {
+        let number = |name: &str| media.attribute(name).and_then(|v| v.trim().parse::<u32>().ok());
+        Self {
+            version: number("T38FaxVersion").map_or(0, |v| v.min(255) as u8),
+            max_bit_rate: number("T38MaxBitRate").unwrap_or(T38_MAX_BIT_RATE),
+            rate_management: match media.attribute("T38FaxRateManagement") {
+                Some(v) if v.trim().eq_ignore_ascii_case("localTCF") => RateManagement::LocalTcf,
+                _ => RateManagement::TransferredTcf,
+            },
+            max_buffer: number("T38FaxMaxBuffer"),
+            max_datagram: number("T38FaxMaxDatagram"),
+            error_correction: media
+                .attribute("T38FaxUdpEC")
+                .and_then(crate::udptl::ErrorCorrection::from_token)
+                .unwrap_or(crate::udptl::ErrorCorrection::None),
+        }
+    }
+
+    /// The `a=` lines, in the order of Table D.1.
+    fn attributes(&self) -> Vec<(String, Option<String>)> {
+        let mut out = vec![
+            ("T38FaxVersion".to_owned(), Some(self.version.to_string())),
+            ("T38MaxBitRate".to_owned(), Some(self.max_bit_rate.to_string())),
+            ("T38FaxRateManagement".to_owned(), Some(self.rate_management.token().to_owned())),
+        ];
+        if let Some(b) = self.max_buffer {
+            out.push(("T38FaxMaxBuffer".to_owned(), Some(b.to_string())));
+        }
+        if let Some(d) = self.max_datagram {
+            out.push(("T38FaxMaxDatagram".to_owned(), Some(d.to_string())));
+        }
+        out.push(("T38FaxUdpEC".to_owned(), Some(self.error_correction.token().to_owned())));
+        out
+    }
+}
+
+/// What two ends agreed for a T.38 session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedT38 {
+    /// Where the UDPTL datagrams go.
+    pub address: String,
+    pub port: u16,
+    /// The version both ends use, which says the ASN.1 form (T.38 clause 5).
+    pub version: u8,
+    pub error_correction: crate::udptl::ErrorCorrection,
+    /// The far end's largest datagram, or [`crate::udptl::DEFAULT_MAX_DATAGRAM`].
+    pub far_max_datagram: usize,
+    /// The far end's fastest page rate.
+    pub far_max_bit_rate: u32,
+}
+
+impl NegotiatedT38 {
+    /// In words, for a transcript.
+    pub fn describe(&self) -> String {
+        format!(
+            "T.38 version {} with {}:{}, {}, datagrams up to {} octets",
+            self.version,
+            self.address,
+            self.port,
+            self.error_correction.token(),
+            self.far_max_datagram
+        )
+    }
+}
+
+/// A description with one `m=image` line: what a re-INVITE to T.38 carries
+/// (T.38 D.2.4.1, Example 1, for the UDPTL line of it).
+pub fn offer_t38(address: &str, port: u16, ours: &T38Params) -> String {
+    Sdp {
+        origin: origin_line(address),
+        session_name: "-".to_owned(),
+        connection: Some(connection_line(address)),
+        attributes: Vec::new(),
+        media: vec![MediaLine {
+            kind: "image".to_owned(),
+            port,
+            protocol: "udptl".to_owned(),
+            formats: vec!["t38".to_owned()],
+            connection: None,
+            attributes: ours.attributes(),
+        }],
+    }
+    .to_string()
+}
+
+/// Whether a media line is T.38 over UDPTL that is still live.
+fn is_udptl_t38(media: &MediaLine) -> bool {
+    media.port != 0
+        && media.kind.eq_ignore_ascii_case("image")
+        && media.protocol.eq_ignore_ascii_case("udptl")
+        && media.formats.iter().any(|f| f.eq_ignore_ascii_case("t38"))
+}
+
+/// Answer an offer that has T.38 over UDPTL in it (D.2.3.5).
+///
+/// Every other `m=` line of the offer is answered with port 0, in its
+/// place (RFC 3264 6). The negotiated parameters follow D.2.3.5: the
+/// version is the lower of the two, the rate management and the error
+/// correction are the offer's, and the rest are this end's own
+/// declarations.
+pub fn answer_t38(
+    offer: &Sdp,
+    address: &str,
+    port: u16,
+    ours: &T38Params,
+) -> Result<(String, NegotiatedT38), String> {
+    let Some(at) = offer.media.iter().position(is_udptl_t38) else {
+        return Err("the offer has no T.38 over UDPTL in it".to_owned());
+    };
+    let media = &offer.media[at];
+    let theirs = T38Params::of(media);
+    if theirs.rate_management == RateManagement::LocalTcf {
+        // 8.2: method 2 is mandatory over UDP. Method 1 would have this end
+        // say CFR to a DCS with no TCF behind it, which the fax engine here
+        // does not do.
+        return Err(
+            "the far end asked for localTCF over UDPTL; this end does transferredTCF only (T.38 8.2)".to_owned(),
+        );
+    }
+    let Some(far_address) = offer.address_for(media) else {
+        return Err("the T.38 offer has no c= line, so there is nowhere to send UDPTL".to_owned());
+    };
+    let agreed = T38Params {
+        version: theirs.version.min(ours.version),
+        rate_management: theirs.rate_management,
+        error_correction: theirs.error_correction,
+        ..ours.clone()
+    };
+    let media_lines = offer
+        .media
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i == at {
+                MediaLine {
+                    kind: "image".to_owned(),
+                    port,
+                    protocol: "udptl".to_owned(),
+                    formats: vec!["t38".to_owned()],
+                    connection: None,
+                    attributes: agreed.attributes(),
+                }
+            } else {
+                MediaLine {
+                    kind: m.kind.clone(),
+                    port: 0,
+                    protocol: m.protocol.clone(),
+                    formats: m.formats.clone(),
+                    connection: None,
+                    attributes: Vec::new(),
+                }
+            }
+        })
+        .collect();
+    let body = Sdp {
+        origin: origin_line(address),
+        session_name: "-".to_owned(),
+        connection: Some(connection_line(address)),
+        attributes: Vec::new(),
+        media: media_lines,
+    }
+    .to_string();
+    Ok((
+        body,
+        NegotiatedT38 {
+            address: far_address.to_owned(),
+            port: media.port,
+            version: agreed.version,
+            error_correction: agreed.error_correction,
+            far_max_datagram: theirs.max_datagram.map_or(crate::udptl::DEFAULT_MAX_DATAGRAM, |d| d as usize),
+            far_max_bit_rate: theirs.max_bit_rate,
+        },
+    ))
+}
+
+/// Read the far end's answer to a T.38 offer of ours.
+pub fn read_t38_answer(answer: &Sdp, offered: &T38Params) -> Result<NegotiatedT38, String> {
+    let Some(media) = answer.media.iter().find(|m| is_udptl_t38(m)) else {
+        return Err("the far end's answer has no T.38 over UDPTL in it".to_owned());
+    };
+    let theirs = T38Params::of(media);
+    let Some(address) = answer.address_for(media) else {
+        return Err("the T.38 answer has no c= line, so there is nowhere to send UDPTL".to_owned());
+    };
+    Ok(NegotiatedT38 {
+        address: address.to_owned(),
+        port: media.port,
+        // D.2.3.5: the answer has the same version or a lower one. A higher
+        // one is a far end that did not read the offer; the offer's is the
+        // most either end can use.
+        version: theirs.version.min(offered.version),
+        error_correction: theirs.error_correction,
+        far_max_datagram: theirs.max_datagram.map_or(crate::udptl::DEFAULT_MAX_DATAGRAM, |d| d as usize),
+        far_max_bit_rate: theirs.max_bit_rate,
+    })
+}
+
+/// The `o=` line of a description we send again in the same session: the
+/// same as the last one but with the version one higher (RFC 4566 5.2,
+/// RFC 3264 8).
+pub fn next_origin(previous: &str) -> String {
+    let mut parts: Vec<String> = previous.split_whitespace().map(str::to_owned).collect();
+    if let Some(version) = parts.get_mut(2) {
+        let next = version.parse::<u64>().map_or(1, |v| v.wrapping_add(1));
+        *version = next.to_string();
+    }
+    parts.join(" ")
+}
+
+/// A body with its `o=` line put in place of the one it has.
+pub fn with_origin(body: &str, origin: &str) -> String {
+    body.split("\r\n")
+        .map(|line| if line.starts_with("o=") { format!("o={origin}") } else { line.to_owned() })
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+/// The value of a body's `o=` line.
+pub fn origin_of(body: &str) -> Option<&str> {
+    body.split("\r\n").find_map(|line| line.strip_prefix("o="))
 }
 
 // ---- the small shared pieces -----------------------------------------
@@ -1757,5 +2037,120 @@ mod tests {
         assert!(body.contains("o=- "), "{body}");
         let sdp = Sdp::parse(&body).unwrap();
         assert_eq!(sdp.address_for(sdp.audio().unwrap()), Some("2001:db8::4"));
+    }
+
+    #[test]
+    fn our_t38_offer_reads_back_as_annex_d_has_it() {
+        let ours = T38Params::ours(crate::udptl::ErrorCorrection::Redundancy);
+        let body = offer_t38("192.0.2.4", 40030, &ours);
+        assert!(body.contains("m=image 40030 udptl t38\r\n"), "{body}");
+        assert!(body.contains("a=T38FaxVersion:2\r\n"), "{body}");
+        assert!(body.contains("a=T38MaxBitRate:14400\r\n"), "{body}");
+        assert!(body.contains("a=T38FaxRateManagement:transferredTCF\r\n"), "{body}");
+        assert!(body.contains("a=T38FaxUdpEC:t38UDPRedundancy\r\n"), "{body}");
+        let sdp = Sdp::parse(&body).unwrap();
+        assert!(wants_t38(&sdp));
+        assert_eq!(T38Params::of(sdp.image().unwrap()), ours);
+    }
+
+    #[test]
+    fn the_answer_to_example_1_of_annex_d() {
+        // Table D.3/T.38: two image lines, UDPTL first. The answer takes the
+        // UDPTL one and puts port 0 on the TCP one.
+        let text = concat!(
+            "v=0\r\n",
+            "o=faxgw1 2890844526 2890842807 IN IP4 128.59.19.68\r\n",
+            "s=-\r\n",
+            "c=IN IP4 128.59.19.68\r\n",
+            "t=2873397496 0\r\n",
+            "m=image 49170 udptl t38\r\n",
+            "a=T38FaxRateManagement:transferredTCF\r\n",
+            "a=T38FaxUdpEC:t38UDPFEC\r\n",
+            "m=image 49172 tcp t38\r\n",
+            "a=T38FaxRateManagement:localTCF\r\n",
+        );
+        let offer = Sdp::parse(text).unwrap();
+        let ours = T38Params::ours(crate::udptl::ErrorCorrection::Redundancy);
+        let (body, agreed) = answer_t38(&offer, "192.1.2.3", 5002, &ours).unwrap();
+        assert_eq!(agreed.address, "128.59.19.68");
+        assert_eq!(agreed.port, 49170);
+        // No T38FaxVersion in the offer is version 0, the 1998 ASN.1.
+        assert_eq!(agreed.version, 0);
+        assert_eq!(agreed.error_correction, crate::udptl::ErrorCorrection::Fec);
+        assert_eq!(agreed.far_max_datagram, crate::udptl::DEFAULT_MAX_DATAGRAM);
+        let answer = Sdp::parse(&body).unwrap();
+        assert_eq!(answer.media.len(), 2);
+        assert_eq!(answer.media[0].port, 5002);
+        assert_eq!(answer.media[0].attribute("T38FaxUdpEC"), Some("t38UDPFEC"));
+        assert_eq!(answer.media[0].attribute("T38FaxVersion"), Some("0"));
+        assert_eq!(answer.media[0].attribute("T38FaxRateManagement"), Some("transferredTCF"));
+        assert_eq!(answer.media[1].port, 0);
+        assert_eq!(answer.media[1].protocol, "tcp");
+        // And that answer, read as an answer to our own offer, agrees.
+        let read = read_t38_answer(&answer, &ours).unwrap();
+        assert_eq!(read.port, 5002);
+        assert_eq!(read.version, 0);
+    }
+
+    #[test]
+    fn a_t38_answer_never_has_a_higher_version_than_the_offer() {
+        let offer =
+            Sdp::parse(&offer_t38("192.0.2.4", 4000, &T38Params::ours(crate::udptl::ErrorCorrection::None))).unwrap();
+        let mut ours = T38Params::ours(crate::udptl::ErrorCorrection::Fec);
+        ours.version = 3;
+        let (_, agreed) = answer_t38(&offer, "192.0.2.5", 4002, &ours).unwrap();
+        assert_eq!(agreed.version, T38_VERSION);
+        assert_eq!(agreed.error_correction, crate::udptl::ErrorCorrection::None, "the offer's");
+        assert_eq!(agreed.far_max_datagram, T38_MAX_DATAGRAM as usize);
+    }
+
+    #[test]
+    fn local_tcf_over_udptl_is_refused() {
+        let text = concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 192.0.2.9\r\n",
+            "s=-\r\n",
+            "c=IN IP4 192.0.2.9\r\n",
+            "t=0 0\r\n",
+            "m=image 4000 udptl t38\r\n",
+            "a=T38FaxRateManagement:localTCF\r\n",
+        );
+        let offer = Sdp::parse(text).unwrap();
+        let ours = T38Params::ours(crate::udptl::ErrorCorrection::Redundancy);
+        assert!(answer_t38(&offer, "192.0.2.4", 4002, &ours).is_err());
+    }
+
+    #[test]
+    fn audio_beside_image_is_answered_with_port_0() {
+        // D.2.4.2: an offer with both. The answer to a change to fax keeps
+        // the m= lines in their places.
+        let text = concat!(
+            "v=0\r\n",
+            "o=- 1 2 IN IP4 192.0.2.9\r\n",
+            "s=-\r\n",
+            "c=IN IP4 192.0.2.9\r\n",
+            "t=0 0\r\n",
+            "m=audio 3456 RTP/AVP 0\r\n",
+            "m=image 3458 udptl t38\r\n",
+            "a=T38FaxVersion:3\r\n",
+            "a=T38FaxMaxDatagram:176\r\n",
+        );
+        let offer = Sdp::parse(text).unwrap();
+        let ours = T38Params::ours(crate::udptl::ErrorCorrection::Redundancy);
+        let (body, agreed) = answer_t38(&offer, "192.0.2.4", 4002, &ours).unwrap();
+        assert_eq!(agreed.far_max_datagram, 176);
+        let answer = Sdp::parse(&body).unwrap();
+        assert_eq!(answer.media[0].kind, "audio");
+        assert_eq!(answer.media[0].port, 0);
+        assert_eq!(answer.media[1].port, 4002);
+    }
+
+    #[test]
+    fn a_description_sent_again_keeps_its_origin_with_the_next_version() {
+        assert_eq!(next_origin("- 3912 3912 IN IP4 192.0.2.4"), "- 3912 3913 IN IP4 192.0.2.4");
+        let body = offer_t38("192.0.2.4", 4000, &T38Params::ours(crate::udptl::ErrorCorrection::None));
+        let again = with_origin(&body, "- 1 7 IN IP4 192.0.2.4");
+        assert_eq!(origin_of(&again), Some("- 1 7 IN IP4 192.0.2.4"));
+        assert_eq!(Sdp::parse(&again).unwrap().origin_version(), Some(7));
     }
 }

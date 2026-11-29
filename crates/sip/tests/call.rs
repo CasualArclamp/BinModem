@@ -525,14 +525,13 @@ fn an_options_from_the_trunk_is_answered() {
     assert!(line.progress().registered, "the registration did not survive an OPTIONS");
 }
 
-/// A re-INVITE asking to switch the call to T.38 is declined with 488, and the
-/// call stays up on G.711.
+/// A re-INVITE asking to switch the call to T.38, on a line with no fax call
+/// on it, is declined with 488, and the call stays up on G.711.
 ///
-/// This is what keeps a fax working until T.38 itself is built: the far end
-/// hears no for an answer and carries on sending the fax as audio, which the
-/// V.17, V.29 and V.27 ter receivers in this workspace can already read. The
-/// failure to guard against is not the 488 -- it is the call being torn down,
-/// or the media path being repointed, by a renegotiation that was refused.
+/// T.38 D.2.2.5's fallback: the far end hears no for an answer and carries on
+/// as audio. The failure to guard against is not the 488 -- it is the call
+/// being torn down, or the media path being repointed, by a renegotiation
+/// that was refused.
 #[test]
 fn a_re_invite_asking_for_t38_is_declined_and_the_call_stays_up() {
     let (far, line, mut said) = registered();
@@ -569,6 +568,28 @@ fn a_re_invite_asking_for_t38_is_declined_and_the_call_stays_up() {
     wait(&line, &far, &mut said, "audio to keep flowing after the 488", || {
         line.progress().packets_received > before
     });
+}
+
+/// The same re-INVITE on a line with a fax call on it is accepted: the answer
+/// has an m=image line with this line's UDPTL port, and the line is on T.38.
+#[test]
+fn a_re_invite_asking_for_t38_during_a_fax_is_accepted() {
+    let (far, line, mut said) = registered();
+    line.dial(DIALLED);
+    wait(&line, &far, &mut said, "the call to come up", || line.up());
+    line.set_fax(true);
+    far.order(Order::T38ReInvite);
+    wait(&line, &far, &mut said, "the re-INVITE to be answered", || {
+        far.answers_to(Method::Invite).iter().any(|r| r.code >= 200 && r.body.windows(7).any(|w| w == b"m=image"))
+    });
+    let answer = far
+        .answers_to(Method::Invite)
+        .into_iter()
+        .find(|r| r.code >= 200 && r.body.windows(7).any(|w| w == b"m=image"))
+        .expect("checked in the wait above");
+    assert_eq!(answer.code, 200, "T.38 was answered {} {}", answer.code, answer.reason);
+    wait(&line, &far, &mut said, "the line to change to T.38", || line.t38().is_some());
+    assert!(line.up(), "the call is still up, on T.38");
 }
 
 /// 17.2.1: a request that arrives twice is answered twice with the same
