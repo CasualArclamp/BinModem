@@ -33,28 +33,28 @@ pub const FS: f64 = 8000.0;
 
 /// The client's phase 3 TRN, in symbols; a Courier's is some 6400, which the
 /// server's receiver does not need.
-const PHASE3_TRN: usize = 2048;
+pub(crate) const PHASE3_TRN: usize = 2048;
 /// Its phase 4 TRN at four points, then at sixteen.
-const PHASE4_TRN4: usize = 256;
-const PHASE4_TRN16: usize = 512;
+pub(crate) const PHASE4_TRN4: usize = 256;
+pub(crate) const PHASE4_TRN16: usize = 512;
 /// A rate change's TRN, on four points (x2-facts, "Rate change").
-const CHANGE_TRN: usize = 512;
+pub(crate) const CHANGE_TRN: usize = 512;
 /// How long the client sends J over the server's preamble: about 150 ms.
 const J_OVER_PREAMBLE: usize = 1200;
 /// Upstream data rates the client offers: to 28 800.
-const UPSTREAM_MASK: u16 = 0x0ffe;
+pub(crate) const UPSTREAM_MASK: u16 = 0x0ffe;
 
 /// The server's segment lengths, in octets, from the preamble's first.
-const PRE: usize = 363;
-const TRN: usize = 20004;
-const JW: usize = 1200;
-const ONES: usize = 6000;
-const ALIGN: usize = 1152;
+pub(crate) const PRE: usize = 363;
+pub(crate) const TRN: usize = 20004;
+pub(crate) const JW: usize = 1200;
+pub(crate) const ONES: usize = 6000;
+pub(crate) const ALIGN: usize = 1152;
 /// The start segment's frames in the data levels: 680 at the start-up.
-const START: usize = 680;
+pub(crate) const START: usize = 680;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Up {
+pub(crate) enum Up {
     Silence,
     S,
     SBar,
@@ -68,22 +68,40 @@ enum Up {
 
 /// What goes upstream, a symbol at a time.
 #[derive(Debug, Clone)]
-struct Upstream {
-    sender: Sender,
-    up: Up,
-    count: usize,
-    queue: VecDeque<bool>,
-    after: VecDeque<Up>,
-    size: Size,
-    encoder: Option<Encoder>,
-    data: VecDeque<bool>,
-    index: u8,
-    acked: bool,
-    mp_sent_acked: bool,
+pub(crate) struct Upstream {
+    pub(crate) sender: Sender,
+    pub(crate) up: Up,
+    pub(crate) count: usize,
+    pub(crate) queue: VecDeque<bool>,
+    pub(crate) after: VecDeque<Up>,
+    pub(crate) size: Size,
+    pub(crate) encoder: Option<Encoder>,
+    pub(crate) data: VecDeque<bool>,
+    pub(crate) index: u8,
+    pub(crate) acked: bool,
+    pub(crate) mp_sent_acked: bool,
 }
 
 impl Upstream {
-    fn start(&mut self, up: Up) {
+    /// Silent, the sender scrambling with GPA as the answering modem's, rate
+    /// index 1 asked for.
+    pub(crate) fn new() -> Self {
+        Self {
+            sender: Sender::new(Mode::Answer),
+            up: Up::Silence,
+            count: 0,
+            queue: VecDeque::new(),
+            after: VecDeque::new(),
+            size: Size::Four,
+            encoder: None,
+            data: VecDeque::new(),
+            index: 1,
+            acked: false,
+            mp_sent_acked: false,
+        }
+    }
+
+    pub(crate) fn start(&mut self, up: Up) {
         let was_trn = matches!(self.up, Up::Trn(..));
         self.up = up;
         self.count = 0;
@@ -104,13 +122,13 @@ impl Upstream {
         }
     }
 
-    fn then(&mut self, ups: &[Up]) {
+    pub(crate) fn then(&mut self, ups: &[Up]) {
         self.after = ups.iter().copied().collect();
         let first = self.after.pop_front().unwrap_or(Up::Silence);
         self.start(first);
     }
 
-    fn next_up(&mut self) {
+    pub(crate) fn next_up(&mut self) {
         let next = self.after.pop_front().unwrap_or(Up::Silence);
         self.start(next);
     }
@@ -127,7 +145,7 @@ impl Upstream {
         bits
     }
 
-    fn symbol(&mut self) -> Complex {
+    pub(crate) fn symbol(&mut self) -> Complex {
         loop {
             match self.up {
                 Up::Silence => return Complex::ZERO,
@@ -231,7 +249,7 @@ struct Front {
 }
 
 /// The server's L1 lasts 160 ms; the marker follows 10 to 100 ms after it.
-const MARKER_AFTER_PROBE: f64 = 0.190;
+pub(crate) const MARKER_AFTER_PROBE: f64 = 0.190;
 
 /// The simulated client.
 #[derive(Debug, Clone)]
@@ -529,7 +547,7 @@ impl Default for Client {
     }
 }
 
-fn upstream_rate() -> u32 {
+pub(crate) fn upstream_rate() -> u32 {
     (1..=12u32).rev().find(|n| UPSTREAM_MASK >> (n - 1) & 1 != 0).unwrap() * 2400
 }
 

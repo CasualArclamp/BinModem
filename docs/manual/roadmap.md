@@ -68,10 +68,16 @@ two-wire line, and no mode has run through a telephone network. See
 
 ## Next
 
-### V.33
+### V.33 on a real circuit
 
-V.33 is next. It uses the same trellis code as V.32bis again, on a leased
-line.
+V.33 works between two BinModems (see [What works](status.md#v33)). It has
+not met a real V.33 modem or a real leased circuit. That test is next.
+
+### V.32terbo
+
+V.32terbo (16 800 and 19 200) is not in BinModem. No published document gives
+its constellations. The only description comes from a proprietary binary. See
+[docs/design/v32terbo.md](../design/v32terbo.md).
 
 ### V.92
 
@@ -97,6 +103,20 @@ Sometimes the server of a quick connect sends no INFO0d or tone B within a
 round trip and 2.5 s of the hand-over. Then BinModem forgets the memo and
 sends CM for a full start-up. If that gets no JM, it hangs up.
 `BINMODEM_V92_TONEQ_MS=<ms>` ends TONEq early as a test.
+
+#### Modem-on-hold
+
+Two BinModems put a V.92 call on hold with `AT+PMHR` and bring it back with
+`ATO`. The far end grants or refuses as `AT+PMHT` tells it. See
+[What works](status.md#v92-modem-on-hold).
+
+These parts are next:
+
+- The return from hold by Phase 1 (QC or CM), as V.92 9.10.2.1 says. At this
+  time, BinModem returns with a retrain.
+- Hold on a V.92 call that runs in V.90 mode.
+- A cleardown on `ATH` during a hold.
+- A test against a real V.92 modem.
 
 #### The plan
 

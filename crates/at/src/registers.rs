@@ -45,14 +45,22 @@ pub const SPECS: &[Spec] = &[
     Spec { number: 12, default: 50, min: 0, max: 255, clause: "extension",
            note: "escape sequence guard time in fiftieths of a second; \
                   Hayes/TIA-602, absent from V.250" },
-    Spec { number: 70, default: 0,  min: 0, max: 1,   clause: "extension",
-           note: "1 offers U.S. Robotics x2 when answering as a V.90 or V.92 \
-                  server (+MS=V90 or V92) on a mu-law line, to a caller that \
-                  offers V.34 and no PCM; 0 does not. BinModem's own" },
-    Spec { number: 75, default: 0,  min: 0, max: 1,   clause: "extension",
+    Spec { number: 70, default: 0,  min: 0, max: 3,   clause: "extension",
+           note: "U.S. Robotics x2, two bits. Bit 0 (1) offers x2 when answering \
+                  as a V.90 or V.92 server (+MS=V90 or V92) on a mu-law line, to \
+                  a caller that offers V.34 and no PCM. Bit 1 (2) dials as an x2 \
+                  client with +MS=V34, V90 or V92 on a mu-law line: V.8 offers \
+                  V.34 and no PCM, and an answerer that does not show x2 in \
+                  INFO0a gets V.34. 3 is both. BinModem's own" },
+    Spec { number: 75, default: 1,  min: 0, max: 1,   clause: "extension",
            note: "1 enables the V.34 200 bit/s auxiliary channel in this \
-                  end's MP (V.34 8.3); it is used when the far end's MP \
-                  enables it too. 0 does not. BinModem's own" },
+                  end's MP (V.34 8.3), for the link reports two BinModems \
+                  send each other and a side channel; it is used when the \
+                  far end's MP enables it too. 0 does not. BinModem's own" },
+    Spec { number: 76, default: 1,  min: 0, max: 1,   clause: "extension",
+           note: "1 lets a V.34 call change its own receive rate and \
+                  transmit level by the far end's link reports; 0 does \
+                  not. BinModem's own" },
 ];
 
 pub fn spec_for(number: u8) -> Option<&'static Spec> {

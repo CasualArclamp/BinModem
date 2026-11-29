@@ -134,6 +134,54 @@ pub struct FarEnd {
     pub trim_db: f32,
 }
 
+/// How one end of a V.34 call receives the other, from a link report (see
+/// `datapump::v34::link`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LinkFigures {
+    /// Signal to noise of the decisions, and in the lower, middle and upper
+    /// thirds of the band, in dB.
+    pub snr_db: f32,
+    pub band_snr_db: [f32; 3],
+    /// What the decoder gets above what the receive rate needs, in dB.
+    pub margin_db: f32,
+    /// The receive rate, and the fastest the receiver could take now, in
+    /// bit/s.
+    pub receive_rate: u32,
+    pub best_rate: u32,
+    /// The received level against that end's own transmit level, in dB, and
+    /// samples clipped at full scale since its last report.
+    pub level_db: f32,
+    pub clipped: u32,
+    /// The echo canceller's return loss, in dB, if it has one.
+    pub echo_loss_db: Option<f32>,
+    /// The far clock against that end's, in parts per million.
+    pub drift_ppm: f32,
+    /// What the other end's precoding gives that receiver, in dB.
+    pub precoding_gain_db: f32,
+    /// Since the call began: the decoder lost and found again, damaged error
+    /// control frames, renegotiations and retrains.
+    pub strays: u32,
+    pub frame_errors: u32,
+    pub renegotiations: u32,
+    pub retrains: u32,
+}
+
+/// A V.34 call's link reports: this end's, and the far end's while it sends
+/// them, with what they have led this end to do.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct V34Link {
+    pub ours: LinkFigures,
+    /// None when the far end does not send link reports: it is not one of
+    /// these modems, or the auxiliary channel is off at either end.
+    pub far: Option<LinkFigures>,
+    /// Automatic actions taken, and the last as a word: "up", "down" or
+    /// "level".
+    pub actions: u32,
+    pub last_action: &'static str,
+    /// The power reduction this end's transmitter makes now, in dB.
+    pub reduction_db: u8,
+}
+
 /// One snapshot of the signal path, sized once and then written in place.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -194,6 +242,8 @@ pub struct Frame {
     pub echo_delay_ms: f32,
     /// What the far end says it hears of this end. Only V.ARC is told.
     pub far_end: Option<FarEnd>,
+    /// A V.34 call's link reports, both ends', once this end has made one.
+    pub v34_link: Option<V34Link>,
     /// An HST call's channels, while one is running.
     pub hst: Option<HstFace>,
     /// Received level in dBFS.
@@ -279,6 +329,16 @@ pub struct Frame {
     pub fax_class: bool,
     /// Where the reflection was found, in samples, and how strong it was.
     pub echo_at: Option<(usize, f64)>,
+    /// How many times the echo moved after training and was followed, and
+    /// how far it moved in all, in samples.
+    pub echo_moves: u32,
+    pub echo_moved: i64,
+    /// How much of a network echo the canceller puts back now: 1 while the
+    /// echo is where its taps read it, 0 while it seems gone from there.
+    pub echo_network_gain: Option<f64>,
+    /// Whether the waterfall, the spectrum and the line scope are showing
+    /// the line after the echo canceller, rather than as it came.
+    pub after_echo_canceller: bool,
 }
 
 impl Frame {
@@ -305,6 +365,7 @@ impl Frame {
             echo: Vec::new(),
             echo_delay_ms: 0.0,
             far_end: None,
+            v34_link: None,
             hst: None,
             rx_level_db: -120.0,
             snr_db: None,
@@ -336,6 +397,10 @@ impl Frame {
             fax_trouble: None,
             fax_class: false,
             echo_at: None,
+            echo_moves: 0,
+            echo_moved: 0,
+            echo_network_gain: None,
+            after_echo_canceller: false,
             tx_bytes: 0,
         }
     }

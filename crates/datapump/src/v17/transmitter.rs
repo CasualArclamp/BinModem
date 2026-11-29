@@ -62,6 +62,9 @@ pub struct Transmitter {
     started: bool,
     /// Bits of the bridge sent.
     bridge_bit: usize,
+    /// The sixteen bits segment 3 repeats: Table 5's bridge for V.17, or the
+    /// rate signal of Table 4/V.33 for V.33, which puts it in the same place.
+    segment_three: [bool; 16],
     history: Vec<(f64, f64)>,
     phase: f64,
     pending: VecDeque<bool>,
@@ -85,6 +88,7 @@ impl Transmitter {
             from: State::A,
             started: false,
             bridge_bit: 0,
+            segment_three: BRIDGE_PATTERN,
             history: vec![(0.0, 0.0); 2 * SPAN + 1],
             phase: 0.0,
             pending: VecDeque::new(),
@@ -97,6 +101,15 @@ impl Transmitter {
     /// counts "as part of the training sequences". Off unless asked for.
     pub fn set_echo_protection(&mut self, on: bool) {
         self.echo_protection = on;
+    }
+
+    /// Send `pattern` in segment 3 in place of Table 5's bridge.
+    ///
+    /// V.33 8.3 has its rate signal there: sixteen bits, eight times,
+    /// scrambled and coded by quarter turns exactly as V.17 5.1.3 codes the
+    /// bridge (Table 1B/V.33 is Table 6/V.17). Only the bits differ.
+    pub fn set_segment_three(&mut self, pattern: [bool; 16]) {
+        self.segment_three = pattern;
     }
 
     /// Raise the carrier and begin a burst at `rate`, with the training T.30
@@ -192,7 +205,7 @@ impl Transmitter {
     /// binary ones rather than the queue: segment 4, and the turn-off.
     fn coded(&mut self, ones: bool) -> (f64, f64) {
         let coded = self.rate.coded();
-        let mut group = [false; 6];
+        let mut group = [false; 7];
         for slot in group.iter_mut().take(coded.bits) {
             let bit = if ones { true } else { self.pending.pop_front().unwrap_or(true) };
             *slot = self.scrambler.scramble(bit);
@@ -255,7 +268,7 @@ impl Transmitter {
                 // last state of segment 2.
                 let mut dibit = 0u8;
                 for _ in 0..2 {
-                    let bit = BRIDGE_PATTERN[self.bridge_bit % BRIDGE_PATTERN.len()];
+                    let bit = self.segment_three[self.bridge_bit % self.segment_three.len()];
                     self.bridge_bit += 1;
                     dibit = dibit << 1 | u8::from(self.scrambler.scramble(bit));
                 }

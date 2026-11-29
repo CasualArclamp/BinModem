@@ -101,6 +101,42 @@ Bell 202 has no error control, no reverse channel, and no carrier to lose. An
 idle half-duplex line has no carrier, so the call stays up until a hang-up.
 The two Bell modems do not use V.8.
 
+### V.23
+
+`AT+MS=V23C` is V.23 with a constant carrier. One end sends 1200 bit/s on
+1300 Hz and 2100 Hz. The other end sends 75 bit/s on 390 Hz and 450 Hz. By
+default the end that calls receives 1200, as a videotex terminal does.
+
+To turn the direction round, use the receive rates of `+MS`. The fifth and
+sixth values are `<min_rx_rate>` and `<max_rx_rate>`:
+
+- `AT+MS=V23C,0,0,1200,0,75` makes this end receive 75 and send 1200.
+- `AT+MS=V23C,0,0,1200,0,1200` makes this end receive 1200 and send 75.
+
+A maximum rate below 1200 gives mode 1: 600 bit/s on 1300 Hz and 1700 Hz.
+
+`AT+MS=V23S` is V.23 with a switched carrier. Both ends use the 1200 bit/s
+channel and take turns, as Bell 202 ends do. V.23 has no error control in
+BinModem. A Minitel sends seven data bits and even parity. These bytes cross
+unchanged, with the parity bit as the top bit.
+
+### V.26, V.26 bis and V.26 ter
+
+All three use four-phase DPSK at 1200 baud on 1800 Hz.
+
+- `AT+MS=V26` is V.26 alternative A, and `AT+MS=V26ALTB` is alternative B.
+  Both send 2400 bit/s in both directions. V.26 is for four wires, so use it
+  only on a line without echo, for example a cable between two sound cards.
+- `AT+MS=V26B` is V.26 bis, half duplex. The two ends take turns. Set the
+  rate at both ends: `AT+MS=V26B,1,0,1200` gives 1200 bit/s. V.26 bis has no
+  rate negotiation.
+- `AT+MS=V26T` is V.26 ter, duplex on two wires. The operating sequence
+  selects 2400 or 1200 bit/s and trains the echo cancellers. It takes about
+  9 s after the answer.
+
+V.26 and V.26 ter carry V.42 error control. V.26 bis has none, because it is
+half duplex.
+
 ### Negotiation and `AT+MS`
 
 An ordinary `ATD` now negotiates before it starts. V.250 6.4.1 names the
@@ -185,7 +221,7 @@ waits for the next call.
 
 `--com` puts the modem behind a TCP port, and the serial port of DOSBox
 connects to that port. Thus a DOS terminal or BBS on COM1 controls it with
-`AT` commands as it controlled a Courier: `ATDT`, `CONNECT 14400/ARQ/HST`,
+`AT` commands as it controlled a Courier: `ATDT`, `CONNECT 16800/ARQ/HST`,
 `+++`, `ATH`. With `--in` and `--out` it dials and answers over that
 sound-card line.
 

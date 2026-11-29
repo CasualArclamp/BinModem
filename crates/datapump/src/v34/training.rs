@@ -38,9 +38,10 @@ use std::collections::VecDeque;
 use dsp::Complex;
 
 use super::constellation::Point;
-use super::data::{Acquired, Acquirer, Channel, Decoder, Encoder, Params};
+use super::data::{Acquired, Acquirer, Channel, Decoder, Encoder, Params, Refinder};
 use super::frame::Framing;
 use super::info::{Info0, Info1a, Info1c, SymbolRate};
+use super::link::{self, Deframer, LinkReport, Message};
 use super::mp::{Coefficient, Finder, Found, Mp, Trellis};
 use super::phase2::{self, Role};
 use super::probe;
@@ -143,9 +144,13 @@ pub struct Asks {
     /// noise its equaliser leaves (9.6.2, Table 21). None is yes.
     pub precoding: Option<bool>,
     /// Whether this end's MP enables the 200 bit/s auxiliary channel (8.3,
-    /// Table 20 bit 50). None is no. "Auxiliary channel is used only if both
-    /// modems set this bit to 1."
+    /// Table 20 bit 50). None is yes: the two ends' link reports ride on it
+    /// (see [`link`]). "Auxiliary channel is used only if both modems set
+    /// this bit to 1."
     pub auxiliary: Option<bool>,
+    /// Whether this end changes its own receive rate and transmit level by
+    /// what the link reports say, when the far end sends them. None is yes.
+    pub automatic: Option<bool>,
 }
 
 /// The data rate, as a multiple of 2400, from which this end asks for
@@ -160,7 +165,8 @@ pub const NON_LINEAR_FROM: u8 = 12;
 impl Asks {
     /// From `BINMODEM_V34_TRELLIS` (16, 32 or 64), and
     /// `BINMODEM_V34_NONLINEAR`, `BINMODEM_V34_EXPANDED`,
-    /// `BINMODEM_V34_PRECODING` and `BINMODEM_V34_AUXILIARY` (0 or 1).
+    /// `BINMODEM_V34_PRECODING`, `BINMODEM_V34_AUXILIARY` and
+    /// `BINMODEM_V34_AUTOMATIC` (0 or 1).
     /// Anything else, or nothing, is None.
     pub fn from_env() -> Self {
         let flag = |name: &str| match std::env::var(name).ok().as_deref().map(str::trim) {
@@ -180,6 +186,7 @@ impl Asks {
             expanded: flag("BINMODEM_V34_EXPANDED"),
             precoding: flag("BINMODEM_V34_PRECODING"),
             auxiliary: flag("BINMODEM_V34_AUXILIARY"),
+            automatic: flag("BINMODEM_V34_AUTOMATIC"),
         }
     }
 
@@ -218,66 +225,150 @@ impl Asks {
     }
 }
 
-/// Bytes over the auxiliary channel, framed as asynchronous characters are:
-/// a start bit of 0, the eight data bits first bit least significant, and a
-/// stop bit of 1, with the channel's idle ones between ([`AUXILIARY_IDLE`]).
+/// How often this end sends a link report, in seconds. A report and its
+/// framing take about 1.1 s of the auxiliary channel's 200 bit/s, which
+/// leaves room for side channel bytes between them.
+pub const REPORT_EVERY: f64 = 2.0;
+
+/// How old the far end's last report may be, in seconds, and still count:
+/// three reports' worth.
+pub const FAR_FRESH: f64 = 3.0 * REPORT_EVERY;
+
+/// The automatic actions (see `docs/design/v34-link-reports.md`).
 ///
-/// V.34 carries the auxiliary channel as bare bits, 56 a superframe, and
-/// leaves what they mean to Annex A, whose "clear secondary channel
-/// superframes" are bare bits too (A.3.1.1). This framing is this modem's
-/// own, on top of them: it needs no alignment to the superframe, and so
-/// comes through a renegotiation or a slip, which can lose or repeat a few
-/// of the bits, with at most the character in flight lost. Ten bits a
-/// character make it 20 bytes a second.
+/// No action within [`HOLD`] of the start of data mode or of the last rate
+/// renegotiation, either end's, and no downward one within [`HOLD_DOWN`].
+pub const HOLD: f64 = 20.0;
+pub const HOLD_DOWN: f64 = 4.0;
+
+/// Up a rate when the decoder's signal to noise has been at least this far
+/// above what the next rate up needs for [`UP_AFTER`] seconds.
+pub const UP_MARGIN_DB: f64 = 1.0;
+pub const UP_AFTER: f64 = 10.0;
+
+/// Down a rate when the decoder's signal to noise has been short of what the
+/// receive rate needs by more than this, at [`SHORT_LOOKS`] looks in a row;
+/// or when the
+/// decoder has lost its place, or error control has seen damaged frames,
+/// since the last look, with less than [`TROUBLE_MARGIN_DB`] to spare.
 ///
-/// [`AUXILIARY_IDLE`]: super::data::AUXILIARY_IDLE
-#[derive(Debug, Clone, Default)]
-pub struct AuxiliaryBytes {
-    /// Bits of the character being read, the start bit first, while there
-    /// is one.
-    reading: Vec<bool>,
+/// Three decibels: the rates the MPs choose sit at the edge of the same
+/// allowance, and a call whose margin reads a decibel or two short of it in
+/// data mode still decodes without an error.
+pub const DOWN_MARGIN_DB: f64 = -3.0;
+
+/// Looks in a row with the margin short that call for a rate down: six
+/// seconds of it, past the few that an echo canceller takes to settle again
+/// after the line or the far end's echo changes.
+pub const SHORT_LOOKS: u32 = 3;
+
+/// Looks in a row with the decoder losing its place or damaged frames, and
+/// a thin margin, that call for a rate down. An echo canceller that has to
+/// find the echo again leaves a look or two of errors and then none.
+pub const TROUBLED_LOOKS: u32 = 2;
+
+/// The margin, in dB, under which the decoder losing its place or damaged
+/// frames count as the rate being too fast for the line.
+pub const TROUBLE_MARGIN_DB: f64 = 1.0;
+
+/// Damaged error control frames between two looks that count as trouble.
+pub const DOWN_FRAME_ERRORS: u16 = 3;
+
+/// The far end's received level, against its own transmit level, above
+/// which this end lowers its transmit power, and below which it gives back a
+/// reduction it made, in dB. The gap between them stops the level from
+/// moving back and forth.
+pub const LOUDEST_DB: f64 = probe::LOUDEST_DB;
+pub const QUIETEST_DB: f64 = -30.0;
+
+/// A received sample this far from zero or further, the same as the one
+/// before it, is taken to be clipped: a flat top at full scale. A shaped
+/// V.34 signal at this modem's own level has peaks past this already, but
+/// never two the same in a row.
+pub const CLIP: f64 = 0.99;
+
+/// The signal to noise, in dB, that receiving at `rate` times 2400 at `baud`
+/// symbols a second needs, by the same allowance [`Modem::make_mp`] and
+/// phase 2's projections make.
+fn snr_needed(rate: u8, baud: f64) -> f64 {
+    let bits = f64::from(rate) * 2400.0 / baud;
+    10.0 * ((2f64.powf(bits) - 1.0) * 10f64.powf(0.6)).log10()
 }
 
-impl AuxiliaryBytes {
-    /// The bits that carry `bytes`.
-    pub fn frame(bytes: &[u8]) -> Vec<bool> {
-        let mut bits = Vec::with_capacity(10 * bytes.len());
-        for &byte in bytes {
-            bits.push(false);
-            bits.extend((0..8).map(|i| byte >> i & 1 == 1));
-            bits.push(true);
-        }
-        bits
-    }
+/// The fastest rate, as a multiple of 2400, that `snr_db` carries at `baud`,
+/// within `ceiling`.
+fn rate_for(snr_db: f64, baud: f64, ceiling: u8) -> u8 {
+    let snr = 10f64.powf(snr_db.min(60.0) / 10.0);
+    let bits = (1.0 + snr / 10f64.powf(0.6)).log2();
+    ((bits * baud / 2400.0).floor() as u8).clamp(1, ceiling)
+}
 
-    /// One bit read: a byte when it ends one. A character whose stop bit is
-    /// not a 1 is dropped, and the reading starts again from its first 0
-    /// after the start bit.
-    pub fn feed(&mut self, bit: bool) -> Option<u8> {
-        if self.reading.is_empty() {
-            if !bit {
-                self.reading.push(bit);
-            }
-            return None;
-        }
-        self.reading.push(bit);
-        if self.reading.len() < 10 {
-            return None;
-        }
-        let character = std::mem::take(&mut self.reading);
-        if character[9] {
-            return Some(character[1..9].iter().enumerate().fold(0u8, |byte, (i, &b)| byte | u8::from(b) << i));
-        }
-        // Out of step: look for a start bit again in what was read.
-        if let Some(at) = character[1..].iter().position(|&b| !b) {
-            for &b in &character[1 + at..] {
-                if let Some(byte) = self.feed(b) {
-                    return Some(byte);
-                }
-            }
-        }
-        None
+/// The times the link reports go and the automatic actions wait, in
+/// seconds: [`REPORT_EVERY`], [`HOLD`], [`HOLD_DOWN`] and [`UP_AFTER`] unless
+/// a test wants them shorter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timing {
+    pub report_every: f64,
+    pub hold: f64,
+    pub hold_down: f64,
+    pub up_after: f64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self { report_every: REPORT_EVERY, hold: HOLD, hold_down: HOLD_DOWN, up_after: UP_AFTER }
     }
+}
+
+/// What the link reports have this end do, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// A renegotiation to receive faster.
+    Up,
+    /// A renegotiation to receive slower, before the line forces a retrain.
+    Down,
+    /// A renegotiation to send at a new power reduction, in dB.
+    Level(u8),
+}
+
+/// The link reports and the automatic actions, for one call.
+#[derive(Debug, Clone, Default)]
+struct Linking {
+    deframer: Deframer,
+    /// Side channel bytes come.
+    side_in: Vec<u8>,
+    /// When the next report goes, in samples, and its number.
+    report_due: u64,
+    sequence: u8,
+    /// The last report this end sent, and the far end's last, with when it
+    /// came.
+    ours: Option<LinkReport>,
+    far: Option<(LinkReport, u64)>,
+    /// The received level, as a mean square, and samples at full scale since
+    /// the last report.
+    power: f64,
+    clipped: u32,
+    last_sample: f64,
+    /// From whoever runs this: the echo canceller's return loss, error
+    /// control's damaged frames, and retrains, for the reports.
+    echo_loss_db: Option<f64>,
+    frame_errors: u64,
+    retrains: u32,
+    /// For the actions: when data mode last began after a change, the
+    /// counts at the last look, looks in a row short of the rate, and since
+    /// when the margin has been enough to go up.
+    settled_at: u64,
+    strays_seen: u32,
+    errors_seen: u64,
+    short: u32,
+    troubled: u32,
+    room_since: Option<u64>,
+    /// Actions taken, the last one, and a power reduction waiting for the
+    /// renegotiation that brings it in.
+    actions: u32,
+    last_action: Option<Action>,
+    pending_reduction: Option<u8>,
+    timing: Timing,
 }
 
 /// The least prediction gain, in decibels, for which this end's MP gives the
@@ -1003,6 +1094,11 @@ pub struct Modem {
     /// Looking for where the far end's data frames are, and the receiver's
     /// slips as last seen, since one is a reason to look.
     acquirer: Option<Acquirer>,
+    /// Beside the acquirer after a slip: looks for the frames near where
+    /// they were, and is usually sure of them long before the acquirer.
+    refinder: Option<Refinder>,
+    /// Times the refinder found the frames before the acquirer did.
+    refound: u32,
     slips_seen: u32,
     /// 2D symbols the decoder has cost what a lost place does, in a row.
     strayed: usize,
@@ -1035,7 +1131,10 @@ pub struct Modem {
     /// them, and come.
     auxiliary_out: VecDeque<bool>,
     auxiliary_in: Vec<bool>,
-    auxiliary_bytes: AuxiliaryBytes,
+    /// The link reports both ways, and what they have this end do.
+    linking: Linking,
+    /// The power reduction this end's transmitter makes now, in dB.
+    reduction: u8,
 }
 
 impl Modem {
@@ -1090,6 +1189,8 @@ impl Modem {
             data_snr_at: 0,
             precoding: [(0, 0); 3],
             acquirer: None,
+            refinder: None,
+            refound: 0,
             slips_seen: 0,
             strayed: 0,
             unlike: 0.0,
@@ -1103,7 +1204,8 @@ impl Modem {
             channel: None,
             auxiliary_out: VecDeque::new(),
             auxiliary_in: Vec::new(),
-            auxiliary_bytes: AuxiliaryBytes::default(),
+            linking: Linking::default(),
+            reduction: settings.power_reduction,
         };
         match settings.role {
             Role::Call => {
@@ -1192,6 +1294,12 @@ impl Modem {
         self.found_again
     }
 
+    /// Of [`Self::found_again`], the times the place was found near where
+    /// the frames had been, before a whole superframe was read.
+    pub fn refound(&self) -> u32 {
+        self.refound
+    }
+
     /// Start a rate renegotiation from data mode (11.6.1.1), offering to
     /// receive no faster than `receive`, a multiple of 2400. False, and
     /// nothing done, outside data mode.
@@ -1231,9 +1339,13 @@ impl Modem {
     /// its S-bar, and over VoIP every millisecond of that went on the line.
     fn begin_renegotiation(&mut self, initiating: bool) {
         self.renegotiations += 1;
+        if !initiating {
+            self.linking.pending_reduction = None;
+        }
         self.initiated = initiating;
         self.status = Status::Retraining;
         self.acquirer = None;
+        self.refinder = None;
         self.b1_left = 0;
         self.listening = Listening::new(self.far_mode);
         self.far_s_bar = false;
@@ -1274,13 +1386,22 @@ impl Modem {
     /// The far end's S: clamp 104 and decide against four points.
     fn clamp(&mut self) {
         self.decoder = None;
+        self.refinder = None;
         self.channel = None;
         self.rx.set_size(Size::Four);
     }
 
     /// Look for where the far end's data frames are, from its data.
+    ///
+    /// Where they were is known when a decoder was reading them, or a
+    /// refinder looking for them: then a refinder looks near there too.
     fn search(&mut self) {
         let Some(params) = self.receive_params() else { return };
+        let expected = match (self.decoder.as_ref(), self.refinder.as_ref()) {
+            (Some(decoder), _) => Some(decoder.position()),
+            (None, Some(refinder)) => Some(refinder.expected_now()),
+            (None, None) => None,
+        };
         if self.decoder.is_none() && self.acquirer.is_none() {
             // From listening for E: the far end's data has been decided as
             // sixteen points since the error first rose, and every loop
@@ -1288,6 +1409,9 @@ impl Modem {
             self.rx.rewind(self.off_run as u64 + 32);
         }
         let params = self.receive_with(params);
+        // With the same parameters as the acquirer, and fed the same points:
+        // after the channel, where the far end precodes.
+        self.refinder = expected.map(|at| Refinder::new(params, at));
         let acquirer = Acquirer::new(params);
         self.decoder = None;
         self.acquirer = Some(acquirer);
@@ -1374,11 +1498,17 @@ impl Modem {
 
     /// Points the far end's signal is being decided against: four or sixteen
     /// in training, and data mode's L once B1 has begun.
+    ///
+    /// Also data mode's L while the frames are looked for again after a
+    /// slip: the symbols are still data mode's. The receiver's own size is
+    /// what phase 4 left, sixteen, and a scope drawn to it showed the data
+    /// zoomed in, as "16QAM", for as long as each search took.
     pub fn constellation_size(&self) -> usize {
-        match (self.decoder.as_ref(), self.rx.size()) {
-            (Some(decoder), _) => decoder.params().framing.l,
-            (None, Size::Four) => 4,
-            (None, Size::Sixteen) => 16,
+        match (self.decoder.as_ref(), self.acquirer.as_ref(), self.rx.size()) {
+            (Some(decoder), _, _) => decoder.params().framing.l,
+            (None, Some(acquirer), _) => acquirer.points(),
+            (None, None, Size::Four) => 4,
+            (None, None, Size::Sixteen) => 16,
         }
     }
 
@@ -1387,10 +1517,11 @@ impl Modem {
     /// 3/sqrt(10) for sixteen, and about one and a half for data mode's
     /// shaped hundreds.
     pub fn constellation_peak(&self) -> f64 {
-        match (self.decoder.as_ref(), self.rx.size()) {
-            (Some(decoder), _) => decoder.peak(),
-            (None, Size::Four) => std::f64::consts::FRAC_1_SQRT_2,
-            (None, Size::Sixteen) => 3.0 / 10f64.sqrt(),
+        match (self.decoder.as_ref(), self.acquirer.as_ref(), self.rx.size()) {
+            (Some(decoder), _, _) => decoder.peak(),
+            (None, Some(acquirer), _) => acquirer.peak(),
+            (None, None, Size::Four) => std::f64::consts::FRAC_1_SQRT_2,
+            (None, None, Size::Sixteen) => 3.0 / 10f64.sqrt(),
         }
     }
 
@@ -1455,6 +1586,13 @@ impl Modem {
     pub fn step(&mut self, line: f64) -> f64 {
         self.now += 1;
         self.rx.feed(line);
+        // The received level for the link reports: a mean square over about
+        // a second.
+        self.linking.power += (line * line - self.linking.power) / self.fs;
+        if line.abs() >= CLIP && line == self.linking.last_sample {
+            self.linking.clipped += 1;
+        }
+        self.linking.last_sample = line;
         let live = |status: Status| matches!(status, Status::Running | Status::Connected { .. } | Status::Retraining);
         // The far end's retrain tone can come at any point a call is up: it is
         // how a far end falls back when a renegotiation goes unanswered or the
@@ -1482,6 +1620,18 @@ impl Modem {
                 self.deadline_reached(why);
             } else {
                 self.stage_step();
+                self.link_step();
+                // A new transmit power goes in with this end's TRN in a
+                // renegotiation it began: the far end has heard S and S-bar
+                // at the old one by then, and trains on the TRN. Changed at
+                // S, the far end's data mode did not hear the S at all.
+                if self.stage == Stage::Renegotiation
+                    && self.source.segment == Segment::Trn
+                    && let Some(reduction) = self.linking.pending_reduction.take()
+                {
+                    self.reduction = reduction;
+                    self.tx.set_reduction(reduction);
+                }
             }
         }
         let source = &mut self.source;
@@ -1571,11 +1721,35 @@ impl Modem {
                     Some(channel) if self.decoder.is_some() || self.acquirer.is_some() => channel.feed(symbol.point),
                     _ => symbol.point,
                 };
+                if let Some(refinder) = self.refinder.as_mut() {
+                    match refinder.feed(point) {
+                        Acquired::Searching => {}
+                        Acquired::Found(decoder) => {
+                            self.refinder = None;
+                            self.acquirer = None;
+                            self.found_again += 1;
+                            self.refound += 1;
+                            self.decoder = Some(*decoder);
+                            self.take_decoded();
+                            return;
+                        }
+                        // Nothing near there for a superframe. Look near
+                        // there again: the slip that moved the frames may
+                        // still be to come, as when the decoder strayed
+                        // before the receiver found the slip that made it.
+                        Acquired::Nothing => {
+                            let at = refinder.expected_now();
+                            let params = *refinder.params();
+                            self.refinder = Some(Refinder::new(params, at));
+                        }
+                    }
+                }
                 if let Some(acquirer) = self.acquirer.as_mut() {
                     match acquirer.feed(point) {
                         Acquired::Searching => {}
                         Acquired::Found(decoder) => {
                             self.acquirer = None;
+                            self.refinder = None;
                             self.found_again += 1;
                             // An E that never came was sent all the same: its
                             // data is here. Where its B1 was is not known, and
@@ -1588,6 +1762,7 @@ impl Modem {
                         Acquired::Nothing if self.decoder.is_none() && self.stage != Stage::Data => {
                             // Not data mode after all: listen for E again.
                             self.acquirer = None;
+                            self.refinder = None;
                             // Sixteen points in phase 4, as this end's J asked;
                             // four in a renegotiation.
                             let size = if self.stage == Stage::Renegotiation { Size::Four } else { self.source.ask };
@@ -1792,18 +1967,211 @@ impl Modem {
         std::mem::take(&mut self.auxiliary_in)
     }
 
-    /// Bytes for the auxiliary channel, framed as [`AuxiliaryBytes`] frames
-    /// them.
+    /// Bytes for the side channel: in [`link::SIDE_DATA`] messages on the
+    /// auxiliary channel, between the link reports.
     pub fn send_auxiliary_bytes(&mut self, bytes: &[u8]) {
-        self.send_auxiliary(&AuxiliaryBytes::frame(bytes));
+        for chunk in bytes.chunks(link::SIDE_DATA_MOST) {
+            let bits = link::frame(&Message::side(chunk));
+            self.send_auxiliary(&bits);
+        }
     }
 
-    /// The far end's auxiliary channel bytes, taken. This and
-    /// [`Self::take_auxiliary`] take from the same bits, so one or the other
-    /// is to be used.
+    /// The far end's side channel bytes, taken.
     pub fn take_auxiliary_bytes(&mut self) -> Vec<u8> {
-        let bits = std::mem::take(&mut self.auxiliary_in);
-        bits.into_iter().filter_map(|b| self.auxiliary_bytes.feed(b)).collect()
+        self.read_auxiliary();
+        std::mem::take(&mut self.linking.side_in)
+    }
+
+    /// The auxiliary bits come, read into messages.
+    fn read_auxiliary(&mut self) {
+        for bit in std::mem::take(&mut self.auxiliary_in) {
+            let Some(message) = self.linking.deframer.feed(bit) else { continue };
+            match Message::parse(&message) {
+                Message::Report(report) => self.linking.far = Some((report, self.now)),
+                Message::Side(bytes) => self.linking.side_in.extend(bytes),
+                Message::Unknown => {}
+            }
+        }
+    }
+
+    /// The last link report this end sent.
+    pub fn link_report(&self) -> Option<LinkReport> {
+        self.linking.ours
+    }
+
+    /// The far end's last link report, while it is fresh: none from a far
+    /// end that does not send them, or has stopped.
+    pub fn far_report(&self) -> Option<LinkReport> {
+        self.linking
+            .far
+            .filter(|&(_, at)| self.now.saturating_sub(at) as f64 <= 3.0 * self.linking.timing.report_every * self.fs)
+            .map(|(report, _)| report)
+    }
+
+    /// Figures for the link reports that this end's start-up has and this
+    /// does not: the echo canceller's return loss, error control's damaged
+    /// frames since the call began, and retrains.
+    pub fn set_link_extras(&mut self, echo_loss_db: Option<f64>, frame_errors: u64, retrains: u32) {
+        self.linking.echo_loss_db = echo_loss_db;
+        self.linking.frame_errors = frame_errors;
+        self.linking.retrains = retrains;
+    }
+
+    /// The link reports' and the automatic actions' times.
+    pub fn set_timing(&mut self, timing: Timing) {
+        self.linking.timing = timing;
+    }
+
+    /// Automatic actions taken, and the last.
+    pub fn automatic_actions(&self) -> (u32, Option<Action>) {
+        (self.linking.actions, self.linking.last_action)
+    }
+
+    /// The power reduction this end's transmitter makes now, in dB.
+    pub fn transmit_reduction(&self) -> u8 {
+        self.reduction
+    }
+
+    /// The signal to noise the decoder gets, in dB: from what the best path
+    /// through the trellis costs, which takes in the far end's precoding;
+    /// from the decisions before there is a decoder.
+    pub fn decoder_snr(&self) -> f64 {
+        match self.decoder.as_ref() {
+            Some(d) if d.path_cost() > 0.0 => -10.0 * (d.path_cost() / (2.0 * d.grid_scale().powi(2))).log10(),
+            _ => self.rx.snr_db(),
+        }
+    }
+
+    /// This end's link report now.
+    fn make_report(&mut self) -> LinkReport {
+        let s = self.settings;
+        let baud = s.receive.baud();
+        let ceiling = if s.wide { probe::ceiling(s.receive.rate) } else { probe::ceiling(s.receive.rate).min(12) };
+        let receive_rate = self.rates().map_or(0, |r| r.1);
+        let snr = self.decoder_snr();
+        let bands = self.rx.noise_spectrum(&[-1.0 / 3.0, 0.0, 1.0 / 3.0]).unwrap_or_else(|| vec![self.rx.snr_db(); 3]);
+        let precoding_gain_db = if self.receive_precoding.iter().any(|&c| c != (0, 0)) {
+            (snr - self.rx.snr_db()).max(0.0)
+        } else {
+            0.0
+        };
+        let l = &mut self.linking;
+        let report = LinkReport {
+            sequence: l.sequence,
+            snr_db: self.rx.snr_db(),
+            band_snr_db: [bands[0], bands[1], bands[2]],
+            margin_db: snr - snr_needed(receive_rate.max(1), baud),
+            receive_rate,
+            best_rate: rate_for(snr, baud, ceiling),
+            level_db: 10.0 * (l.power / 0.5).max(1e-12).log10(),
+            clipped: l.clipped.min(255) as u8,
+            echo_loss_db: l.echo_loss_db,
+            drift_ppm: self.rx.drift_ppm(),
+            precoding_gain_db,
+            strays: self.found_again.min(u32::from(u16::MAX)) as u16,
+            frame_errors: (l.frame_errors % 65_536) as u16,
+            renegotiations: self.renegotiations.min(255) as u8,
+            retrains: l.retrains.min(255) as u8,
+        };
+        l.sequence = l.sequence.wrapping_add(1);
+        l.clipped = 0;
+        l.ours = Some(report);
+        report
+    }
+
+    /// Every [`REPORT_EVERY`] in data mode with the auxiliary channel: send
+    /// a report, and look at whether anything is to be done.
+    fn link_step(&mut self) {
+        if self.stage != Stage::Data || !self.has_auxiliary() || self.now < self.linking.report_due {
+            return;
+        }
+        self.linking.report_due = self.samples(self.linking.timing.report_every);
+        self.read_auxiliary();
+        // A report whose last is still going out would only queue behind it
+        // and arrive old: this one waits for the next turn.
+        let waiting = self.source.encoder.as_ref().map_or(0, Encoder::auxiliary_waiting);
+        if waiting > 64 {
+            return;
+        }
+        let report = self.make_report();
+        let bits = link::frame(&report.to_message());
+        self.send_auxiliary(&bits);
+        // Only with a far end that has sent a report in this call, which says
+        // it is one of these modems. Its last report need not be fresh for
+        // this end to step its own receive rate down: when the line gets
+        // worse, the reports are lost with the rest.
+        if self.asks.automatic != Some(false)
+            && let Some((last, _)) = self.linking.far
+        {
+            let fresh = self.far_report();
+            if let Some(action) = self.decide(&report, &fresh.unwrap_or(last), fresh.is_some()) {
+                self.act(action, &report);
+            }
+        }
+    }
+
+    /// What the reports call for, if anything. Only with the far end's
+    /// reports coming, which says it is one of these modems.
+    fn decide(&mut self, ours: &LinkReport, far: &LinkReport, fresh: bool) -> Option<Action> {
+        let (now, fs, found_again, reduction) = (self.now, self.fs, self.found_again, self.reduction);
+        let decoder_snr = self.decoder_snr();
+        let baud = self.settings.receive.baud();
+        let l = &mut self.linking;
+        let t = l.timing;
+        let since = now.saturating_sub(l.settled_at) as f64 / fs;
+        // Trouble since the last look: the decoder lost its place, or error
+        // control saw damaged frames.
+        let strayed = found_again > l.strays_seen;
+        let damaged = l.frame_errors.saturating_sub(l.errors_seen) >= u64::from(DOWN_FRAME_ERRORS);
+        l.strays_seen = found_again;
+        l.errors_seen = l.frame_errors;
+        l.short = if ours.margin_db < DOWN_MARGIN_DB { l.short + 1 } else { 0 };
+        // A stray or damaged frames with the margin there are an impulse or
+        // an echo that moved, which a slower rate would not have stopped.
+        let thin = ours.margin_db < TROUBLE_MARGIN_DB;
+        l.troubled = if (strayed || damaged) && thin { l.troubled + 1 } else { 0 };
+        if since >= t.hold_down && ours.receive_rate > 1 && (l.short >= SHORT_LOOKS || l.troubled >= TROUBLED_LOOKS) {
+            return Some(Action::Down);
+        }
+        if since < t.hold || !fresh {
+            l.room_since = None;
+            return None;
+        }
+        // The far end's level, as it receives this end.
+        if (far.level_db > LOUDEST_DB + 1.0 || far.clipped > 0) && reduction < probe::MOST_REDUCTION {
+            let over = if far.clipped > 0 { 3.0 } else { far.level_db - LOUDEST_DB };
+            return Some(Action::Level((reduction + over.ceil() as u8).min(probe::MOST_REDUCTION)));
+        }
+        if far.level_db < QUIETEST_DB && far.clipped == 0 && reduction > 0 {
+            let under = (QUIETEST_DB - far.level_db).ceil() as u8;
+            return Some(Action::Level(reduction.saturating_sub(under.max(1))));
+        }
+        // Room to go up, held for long enough.
+        let next = ours.receive_rate + 1;
+        let room = ours.best_rate >= next && decoder_snr - snr_needed(next, baud) >= UP_MARGIN_DB;
+        if !room {
+            l.room_since = None;
+            return None;
+        }
+        let from = *l.room_since.get_or_insert(now);
+        ((now - from) as f64 / fs >= t.up_after - 1e-9).then_some(Action::Up)
+    }
+
+    /// Start the renegotiation an action calls for.
+    fn act(&mut self, action: Action, ours: &LinkReport) {
+        let current = ours.receive_rate.max(1);
+        let receive = match action {
+            Action::Up => ours.best_rate,
+            Action::Down => ours.best_rate.min(current - 1).max(1),
+            Action::Level(reduction) => {
+                self.linking.pending_reduction = Some(reduction);
+                current
+            }
+        };
+        if self.renegotiate(receive) {
+            self.linking.actions += 1;
+            self.linking.last_action = Some(action);
+        }
     }
 
     /// Whether data mode is carrying the auxiliary channel.
@@ -1871,7 +2239,7 @@ impl Modem {
         Mp {
             call_to_answer: wide_cap(call_to_answer),
             answer_to_call: wide_cap(answer_to_call),
-            auxiliary: self.asks.auxiliary.unwrap_or(false),
+            auxiliary: self.asks.auxiliary.unwrap_or(true),
             trellis,
             non_linear,
             expanded_shaping,
@@ -2065,6 +2433,17 @@ impl Modem {
                     self.s_watch = SWatch::default();
                     self.far_s_bar = false;
                     self.receive_cap = None;
+                    // The link reports: the first a report's time from now,
+                    // the answer end's half a report later than the call
+                    // end's, so that the two do not look at the same moment.
+                    let offset = if self.settings.role == Role::Answer { 1.5 } else { 1.0 };
+                    self.linking.report_due = self.samples(offset * self.linking.timing.report_every);
+                    self.linking.settled_at = self.now;
+                    self.linking.short = 0;
+                    self.linking.troubled = 0;
+                    self.linking.room_since = None;
+                    self.linking.strays_seen = self.found_again;
+                    self.linking.errors_seen = self.linking.frame_errors;
                     self.enter(Stage::Data);
                 }
             } else {
@@ -2551,28 +2930,161 @@ mod tests {
         }
     }
 
+    /// Times short enough for a test: a report every second and a half, and
+    /// holds of a few seconds.
+    fn quick() -> Timing {
+        Timing { report_every: 1.5, hold: 6.0, hold_down: 3.0, up_after: 4.5 }
+    }
+
+    /// A link whose two ends send each other link reports on the auxiliary
+    /// channel, connected.
+    fn reporting_link(automatic: bool) -> Link {
+        let mut link = Link::new(0.030, 45.0, 60.0);
+        for m in [&mut link.caller, &mut link.answerer] {
+            m.set_asks(Asks { automatic: Some(automatic), ..Asks::default() });
+            m.set_timing(quick());
+        }
+        assert!(link.run_until(16.0, Link::both_connected), "stuck at {} and {}", link.caller.phase(), link.answerer.phase());
+        link
+    }
+
+    /// Data both ways, and whether it came through whole.
+    fn data_crosses(link: &mut Link) -> bool {
+        let (from_call, from_answer) = (pattern(3000, 37), pattern(3000, 13));
+        link.at_call.clear();
+        link.at_answer.clear();
+        link.caller.send_bits(&from_call);
+        link.answerer.send_bits(&from_answer);
+        link.run_until(0.8, |_| false);
+        contains(&link.at_answer, &from_call) && contains(&link.at_call, &from_answer)
+    }
+
+    /// Each end sends a link report every second and a half on the auxiliary
+    /// channel, and
+    /// each end has the other's: what the far end says of its own
+    /// reception is what it sent, to the steps the message carries. The data
+    /// is as it was. With the channel off at one end, neither end has a far
+    /// report, and nothing is done.
     #[test]
-    fn auxiliary_bytes_are_framed_as_characters_and_found_again_out_of_step() {
-        let bytes = b"V.34 8.3\x00\xff".to_vec();
-        let bits = AuxiliaryBytes::frame(&bytes);
-        assert_eq!(bits.len(), 10 * bytes.len());
-        // "V" is 0x56: a start bit, 0110 1010 first bit first, and a stop bit.
-        let first: String = bits[..10].iter().map(|&b| if b { '1' } else { '0' }).collect();
-        assert_eq!(first, "0011010101");
-        let mut reader = AuxiliaryBytes::default();
-        let mut idle = vec![true; 7];
-        idle.extend(&bits);
-        idle.extend([true; 5]);
-        let read: Vec<u8> = idle.iter().filter_map(|&b| reader.feed(b)).collect();
-        assert_eq!(read, bytes);
-        // Picked up in the middle of a character: what follows the idle after
-        // it is read whole.
-        let mut reader = AuxiliaryBytes::default();
-        let mut stream = bits[4..10].to_vec();
-        stream.extend([true; 12]);
-        stream.extend(AuxiliaryBytes::frame(b"ok"));
-        let read: Vec<u8> = stream.iter().filter_map(|&b| reader.feed(b)).collect();
-        assert!(read.ends_with(b"ok"), "{read:?}");
+    fn each_end_has_the_far_ends_link_report_and_the_data_is_whole() {
+        let mut link = reporting_link(true);
+        link.run_until(6.5, |_| false);
+        for (m, far) in [(&link.caller, &link.answerer), (&link.answerer, &link.caller)] {
+            let role = m.settings().role;
+            let got = m.far_report().unwrap_or_else(|| panic!("{role:?}: no far report"));
+            let sent = far.link_report().expect("the far end sent none");
+            assert!(got.sequence >= 1, "{role:?}: {got:?}");
+            // The report came a moment after it was made: the same, unless a
+            // newer one is on its way.
+            if got.sequence == sent.sequence {
+                assert!((got.snr_db - sent.snr_db).abs() <= 0.125, "{role:?}: {got:?} {sent:?}");
+                assert!((got.level_db - sent.level_db).abs() <= 0.25, "{role:?}");
+            }
+            // What the far end says matches what this end sees of the line:
+            // 45 dB of noise each way, 15 dB of loss, data at a fast rate.
+            assert!((got.snr_db - far.snr()).abs() < 3.0, "{role:?}: {got:?} against {}", far.snr());
+            assert!((got.level_db + 15.0).abs() < 1.5, "{role:?}: level {}", got.level_db);
+            assert_eq!(got.receive_rate, far.rates().unwrap().1, "{role:?}");
+            assert!(got.margin_db > 3.0 && got.best_rate >= got.receive_rate, "{role:?}: {got:?}");
+            assert!(got.band_snr_db.iter().all(|&b| (b - got.snr_db).abs() < 6.0), "{role:?}: {got:?}");
+            assert_eq!((got.clipped, got.strays, got.renegotiations), (0, 0, 0), "{role:?}");
+            assert!((got.drift_ppm.abs() - 60.0).abs() < 10.0, "{role:?}: drift {}", got.drift_ppm);
+            assert_eq!(m.automatic_actions().0, 0, "{role:?}");
+        }
+        assert!(data_crosses(&mut link), "the data did not come through with the reports beside it");
+
+        let mut link = Link::new(0.030, 45.0, 60.0);
+        link.caller.set_asks(Asks { auxiliary: Some(false), ..Asks::default() });
+        link.caller.set_timing(quick());
+        link.answerer.set_timing(quick());
+        assert!(link.run_until(16.0, Link::both_connected));
+        link.run_until(5.0, |_| false);
+        for m in [&link.caller, &link.answerer] {
+            assert!(!m.has_auxiliary());
+            assert_eq!(m.far_report(), None);
+            assert_eq!(m.link_report(), None, "a report with nowhere to go");
+        }
+        assert!(data_crosses(&mut link));
+    }
+
+    /// Noise that rises by 16 dB and falls again. An end sees its own margin
+    /// go, and renegotiates down before the line calls for a retrain; each
+    /// end's MP in that renegotiation asks for what its receiver can take,
+    /// so both directions come down. When the noise falls, and has stayed
+    /// down past the holds, an end renegotiates up again, and both
+    /// directions go up. The data comes through at each rate.
+    #[test]
+    fn the_rate_follows_noise_down_and_up_again() {
+        let mut link = reporting_link(true);
+        let before = (link.caller.rates().unwrap(), link.answerer.rates().unwrap());
+        link.run_until(7.0, |_| false);
+        assert_eq!(link.caller.automatic_actions().0, 0, "an action on a quiet line");
+        let quiet = link.noise;
+        link.noise = quiet * 10f64.powf(16.0 / 20.0);
+        // One end's renegotiation down is enough for both directions: each
+        // end's MP in it asks for what its own receiver can take now.
+        let down = |l: &Link| [&l.caller, &l.answerer].iter().any(|m| matches!(m.automatic_actions().1, Some(Action::Down)));
+        assert!(link.run_until(12.0, down), "no renegotiation down: {:?} {:?}", link.caller.automatic_actions(), link.answerer.automatic_actions());
+        assert!(link.run_until(6.0, Link::both_connected), "stuck after going down: {} {}", link.caller.phase(), link.answerer.phase());
+        let lowered = (link.caller.rates().unwrap(), link.answerer.rates().unwrap());
+        assert!(lowered.0.1 < before.0.1 && lowered.1.1 < before.1.1, "{before:?} to {lowered:?}");
+        for m in [&link.caller, &link.answerer] {
+            assert!(!m.wants_retrain, "{:?} asked for a retrain", m.settings().role);
+        }
+        link.run_until(2.0, |_| false);
+        assert!(data_crosses(&mut link), "the data at the lower rates");
+        link.noise = quiet;
+        let up = |l: &Link| [&l.caller, &l.answerer].iter().any(|m| matches!(m.automatic_actions().1, Some(Action::Up)));
+        assert!(link.run_until(30.0, up), "no renegotiation up: {:?} {:?}", link.caller.automatic_actions(), link.answerer.automatic_actions());
+        assert!(link.run_until(6.0, Link::both_connected));
+        let raised = (link.caller.rates().unwrap(), link.answerer.rates().unwrap());
+        assert!(raised.0.1 > lowered.0.1 && raised.1.1 > lowered.1.1, "{lowered:?} to {raised:?}");
+        link.run_until(2.0, |_| false);
+        assert!(data_crosses(&mut link), "the data at the higher rates again");
+    }
+
+    /// A line with 6 dB of gain: each end's report says the other end arrives
+    /// too loud, and once the hold is over each end lowers its own transmit power
+    /// at a renegotiation of its own, at the same rate. The far end then
+    /// reports it at or under this end's own level, and the data is whole.
+    #[test]
+    fn each_end_turns_its_power_down_when_the_far_end_says_it_is_too_loud() {
+        let mut link = Link::new(0.030, 45.0, 60.0);
+        link.loss = 10f64.powf(6.0 / 20.0);
+        link.noise = 10f64.powf(-45.0 / 20.0) * 0.707 * link.loss;
+        for m in [&mut link.caller, &mut link.answerer] {
+            m.set_timing(quick());
+        }
+        assert!(link.run_until(16.0, Link::both_connected), "stuck at {} and {}", link.caller.phase(), link.answerer.phase());
+        let lowered = |l: &Link| l.caller.transmit_reduction() > 0 && l.answerer.transmit_reduction() > 0;
+        assert!(link.run_until(25.0, lowered), "power as it was: {:?} {:?}", link.caller.automatic_actions(), link.answerer.automatic_actions());
+        assert!(link.run_until(6.0, Link::both_connected));
+        link.run_until(3.0, |_| false);
+        for (m, far) in [(&link.caller, &link.answerer), (&link.answerer, &link.caller)] {
+            let role = m.settings().role;
+            assert_eq!(m.automatic_actions().1, Some(Action::Level(6)), "{role:?}");
+            assert_eq!(m.automatic_actions().0, 1, "{role:?}: more than one step");
+            let heard = far.link_report().unwrap();
+            assert!(heard.level_db <= LOUDEST_DB + 1.0, "{role:?}: still {} dB at the far end", heard.level_db);
+        }
+        assert!(data_crosses(&mut link));
+    }
+
+    /// With the automatic actions turned off, the reports still go both
+    /// ways, and nothing is done about them.
+    #[test]
+    fn with_the_automatic_actions_off_the_reports_change_nothing() {
+        let mut link = reporting_link(false);
+        // Room to go up, were anything to act on it: a rate capped low.
+        assert!(link.caller.renegotiate(8));
+        assert!(link.run_until(6.0, Link::both_connected));
+        link.run_until(12.0, |_| false);
+        for m in [&link.caller, &link.answerer] {
+            assert!(m.far_report().is_some());
+            assert_eq!(m.automatic_actions(), (0, None));
+            assert_eq!((m.renegotiations(), m.transmit_reduction()), (1, 0));
+        }
+        assert_eq!(link.caller.rates().unwrap().1, 8, "the cap stood");
     }
 
     #[test]
@@ -2594,9 +3106,11 @@ mod tests {
         assert_eq!(modem.make_mp().precoding, Some([(0, 0); 3]));
         modem.set_asks(Asks { precoding: Some(false), ..Asks::default() });
         assert_eq!(modem.make_mp().precoding, None);
-        assert!(!modem.make_mp().auxiliary);
-        modem.set_asks(Asks { auxiliary: Some(true), ..Asks::default() });
+        // The auxiliary channel is enabled unless told otherwise: the link
+        // reports ride on it.
         assert!(modem.make_mp().auxiliary);
+        modem.set_asks(Asks { auxiliary: Some(false), ..Asks::default() });
+        assert!(!modem.make_mp().auxiliary);
     }
 
     #[test]
@@ -2771,7 +3285,17 @@ mod tests {
                 Role::Call => l.caller.found_again(),
                 Role::Answer => l.answerer.found_again(),
             };
+            let refound = |l: &Link| match towards {
+                Role::Call => l.caller.refound(),
+                Role::Answer => l.answerer.refound(),
+            };
+            let before = link.n as f64 / FS;
             assert!(link.run_until(2.0, |l| found(l) == 1), "{towards:?} dropped {dropped}: the frames were not found again");
+            // Found near where they were, and well inside the superframe of
+            // 224 ms a search from nothing reads.
+            assert_eq!(refound(&link), 1, "{towards:?} dropped {dropped}: found by a search from nothing");
+            let took = link.n as f64 / FS - before;
+            assert!(took < 0.2, "{towards:?} dropped {dropped}: {took:.3} s from the slip to the frames");
             assert!(link.both_connected(), "{towards:?} dropped {dropped}: {} and {}", link.caller.phase(), link.answerer.phase());
             let (from_call, from_answer) = (pattern(4000, 37), pattern(4000, 13));
             link.at_call.clear();

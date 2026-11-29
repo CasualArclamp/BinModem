@@ -14,6 +14,7 @@
 //! of the server firmware; D-Modem's published level banks are carried as
 //! data in `banks.rs`. No code of any of them is used.
 
+pub mod analogue;
 pub mod bank;
 pub mod client;
 mod banks;

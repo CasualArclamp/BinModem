@@ -26,6 +26,7 @@ pub mod dpsk;
 pub mod frame;
 pub mod halfduplex;
 pub mod info;
+pub mod link;
 pub mod mp;
 pub mod phase2;
 pub mod phase2h;

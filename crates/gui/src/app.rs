@@ -228,6 +228,15 @@ impl Modulation {
             13 => &[7200, 9600, 12_000, 14_400],
             // The 1986 HST: 9600 and nothing else.
             14 => &[9600],
+            // V.33 clause 3: 14 400, and 12 000 to fall back to.
+            15 => &[12_000, 14_400],
+            // V.23 clause 2: mode 1 up to 600 and mode 2 up to 1200. The
+            // backward channel's 75 goes with either.
+            16 | 17 => &[600, 1200],
+            // V.26 clause 3: 2400 and nothing else.
+            18 | 19 => &[2400],
+            // V.26 bis 1 b) and V.26 ter 2.5.1: 2400, and 1200 to fall back to.
+            20 | 21 => &[1200, 2400],
             // V.34 5.1: "2400 bit/s to 33 600 bit/s in multiples of 2400".
             _ => &[
                 2400, 4800, 7200, 9600, 12_000, 14_400, 16_800, 19_200, 21_600, 24_000, 26_400,
@@ -379,6 +388,9 @@ pub struct ScopeApp {
     control: Arc<Control>,
     frame: Frame,
     waterfall: Waterfall,
+    /// Show the line after the echo canceller in the waterfall, the spectrum
+    /// and the line scope, rather than as it came.
+    after_echo_canceller: bool,
     log: Vec<LogEntry>,
     last_seq: u64,
     /// Sequence of the newest transcript line known to be finished. Anything
@@ -714,6 +726,7 @@ impl ScopeApp {
             control,
             frame: Frame::new(SCOPE_LEN, SPECTRUM_BINS, sample_rate),
             waterfall: Waterfall::new(WATERFALL_W, WATERFALL_H),
+            after_echo_canceller: false,
             log: Vec::new(),
             last_seq: 0,
             frozen_seq: 0,
@@ -910,6 +923,8 @@ impl ScopeApp {
                     }
                 }
                 at::Action::ReturnOnline => self.console.resume_online(),
+                // A recording cannot be put on hold (V.250 6.8.4, 6.8.6).
+                at::Action::RequestHold | at::Action::HookFlash => self.console.refuse(),
                 // Settings that apply to the next call rather than this one.
                 // The interpreter has already recorded them; the scope has no
                 // call of its own to apply them to, since what it is looking at
@@ -1143,7 +1158,7 @@ impl ScopeApp {
     ///
     /// Positions are what the rate lists, the ceilings and the default go by,
     /// so a new one goes on the end rather than where it might read best.
-    const CARRIERS: [(&'static str, &'static str); 15] = [
+    const CARRIERS: [(&'static str, &'static str); 22] = [
         ("B103", "Bell 103 - 300 bit/s"),
         ("V22B", "V.22bis - 1200 or 2400"),
         ("V32", "V.32 - 4800 or 9600"),
@@ -1185,6 +1200,34 @@ impl ScopeApp {
         (
             "HST96",
             "HST 9600 - the first Courier HST, of 1986: 9600 one way and 300 the other, with the channels swapping as the traffic does. Only another HST modem answers it",
+        ),
+        (
+            "V33",
+            "V.33 - 14400 or 12000 on a four-wire leased line: one pair of wires each way, no dialling, no answer tone and no echo canceller. For two sound cards wired out to in, or another V.33 modem on a leased circuit",
+        ),
+        (
+            "V23C",
+            "V.23 - 1200 bit/s one way and 75 back, as Prestel and Minitel: the end that calls receives 1200. No error control",
+        ),
+        (
+            "V23S",
+            "V.23 half duplex - 1200 bit/s FSK both ways, one end at a time. No error control",
+        ),
+        (
+            "V26",
+            "V.26 - 2400 bit/s four-phase DPSK both ways, alternative A. For four wires or a cable: it does not cancel echo",
+        ),
+        (
+            "V26ALTB",
+            "V.26 alternative B - the same, with each phase change an eighth of a turn more",
+        ),
+        (
+            "V26B",
+            "V.26 bis - 2400 or 1200 bit/s DPSK, half duplex: the two ends take turns. No error control",
+        ),
+        (
+            "V26T",
+            "V.26 ter - 2400 or 1200 bit/s DPSK both ways at once on two wires, each end cancelling its own echo",
         ),
     ];
 
@@ -4606,16 +4649,53 @@ impl ScopeApp {
                         ui.label(RichText::new(about).small().color(theme::dim()));
                     });
                 };
-                caption(
-                    ui,
-                    "waterfall",
-                    format!(
-                        "0 - {:.0} Hz · newest at the top · {:.0} s deep · {:.0} rows a second",
-                        self.frame.display_hz,
-                        WATERFALL_H as f32 * self.row_secs,
-                        1.0 / self.row_secs
-                    ),
-                );
+                // Which signal the three views show: the line as it came, or
+                // as the receiver hears it with this end's echo taken out.
+                let source = match (self.after_echo_canceller, self.frame.after_echo_canceller) {
+                    (false, _) => "the line as it came",
+                    (true, true) => "after the echo canceller",
+                    (true, false) => "the line: no echo canceller running",
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("waterfall").strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "0 - {:.0} Hz · newest at the top · {:.0} s deep · {:.0} rows a second · {source}",
+                            self.frame.display_hz,
+                            WATERFALL_H as f32 * self.row_secs,
+                            1.0 / self.row_secs
+                        ))
+                        .small()
+                        .color(theme::dim()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut after = self.after_echo_canceller;
+                        if ui
+                            .selectable_label(after, "after EC")
+                            .on_hover_text(
+                                "The waterfall, the spectrum and the line scope show what the \
+                                 receiver hears: the line with this end's echo taken out. On V.32 \
+                                 and V.34 calls; the line as it came otherwise",
+                            )
+                            .clicked()
+                        {
+                            after = true;
+                        }
+                        if ui
+                            .selectable_label(!after, "line")
+                            .on_hover_text("The waterfall, the spectrum and the line scope show the line as it came")
+                            .clicked()
+                        {
+                            after = false;
+                        }
+                        if after != self.after_echo_canceller {
+                            self.after_echo_canceller = after;
+                            if let Source::Live(session) = &self.source {
+                                session.set_after_echo_canceller(after);
+                            }
+                        }
+                    });
+                });
                 let available = (ui.available_height() - 50.0).max(140.0);
                 self.waterfall
                     .paint(ui, available * 0.58, self.frame.modulation, self.row_secs);
@@ -4695,6 +4775,7 @@ impl ScopeApp {
                 &self.frame.waveform,
                 self.frame.sample_rate,
                 egui::vec2(ui.available_width(), SIDE),
+                if self.frame.after_echo_canceller { "after EC" } else { "line" },
             );
         });
         // Two more for a mode that has something to put in them: how the
@@ -5377,20 +5458,28 @@ impl ScopeApp {
     /// A modulation and nothing else. The rate is the modem's to find: every
     /// one of these settles on the fastest the line will carry, and a ceiling
     /// set on purpose is in the Advanced window with the rest of AT+MS.
-    const MODES: [(usize, &'static str); 15] = [
+    const MODES: [(usize, &'static str); 22] = [
         (7, "V.92"),
         (5, "V.90"),
         (4, "V.34"),
         (3, "V.32bis"),
         (2, "V.32"),
         (1, "V.22bis"),
+        (21, "V.26 ter"),
+        (20, "V.26 bis"),
+        (18, "V.26"),
+        (19, "V.26 alt B"),
         (11, "Bell 212A"),
         (12, "Bell 202"),
+        (16, "V.23"),
+        (17, "V.23 half duplex"),
         (6, "V.21"),
         (0, "Bell 103"),
         // Not a Recommendation's, and only for another of its kind.
         (13, "HST"),
         (14, "HST 9600"),
+        // A leased line, not a call.
+        (15, "V.33"),
         // Not slower than the rest: not for the same kind of line at all.
         (8, "V.ARC"),
         (9, "V.ARC/QAM"),
@@ -5979,27 +6068,40 @@ impl ScopeApp {
                 // constellation full of noise looks the same whether the noise
                 // is the line or this modem listening to itself.
                 if let Some(db) = f.echo_loss_db {
+                    let ms = |samples: f64| samples * 1000.0 / f.sample_rate;
                     let found = match f.echo_at {
-                        Some((delay, strength)) => format!(
-                            "reflection at {:.0} ms, {strength:.2} strong",
-                            delay as f64 * 1000.0 / f.sample_rate
+                        Some((delay, strength)) if f.echo_moved != 0 => format!(
+                            "reflection at {:.0} ms ({:.0} in training), {strength:.2} strong",
+                            ms(delay as f64 + f.echo_moved as f64),
+                            ms(delay as f64)
                         ),
+                        Some((delay, strength)) => {
+                            format!("reflection at {:.0} ms, {strength:.2} strong", ms(delay as f64))
+                        }
                         None => "reflection not found".into(),
                     };
                     // In data the far end is in what arrives and in what is
-                    // left, so the live figure reads near 0 dB on a line
-                    // whose echo is far below the far end. What training
-                    // reached is the figure that means something then.
+                    // left, so a figure in decibels reads near 0 dB there
+                    // whatever the canceller does. What training reached
+                    // means something, and so does what has happened to the
+                    // echo since: whether it moved, and whether it is still
+                    // where the taps read it.
                     let (shown, text) = match f.echo_trained_db {
-                        Some(trained) if f.bit_rate.is_some() => (
-                            trained,
-                            format!("took out {trained:.1} dB in training · now {db:.1} dB\n{found}"),
-                        ),
+                        Some(trained) if f.bit_rate.is_some() => {
+                            let since = match (f.echo_network_gain, f.echo_moves) {
+                                (Some(0.0), _) => "echo gone from its place, looking".to_owned(),
+                                (_, 0) => "echo held in place".to_owned(),
+                                (_, 1) => "echo moved once, followed".to_owned(),
+                                (_, n) => format!("echo moved {n} times, followed"),
+                            };
+                            (trained, format!("took out {trained:.1} dB in training · {since}\n{found}"))
+                        }
                         _ => (db, format!("taking out {db:.1} dB\n{found}")),
                     };
+                    let lost = f.bit_rate.is_some() && f.echo_network_gain == Some(0.0) && f.echo_at.is_some();
                     stage(
                         ui,
-                        if shown >= 6.0 && f.echo_at.is_some() { theme::good() } else { theme::warn() },
+                        if shown >= 6.0 && f.echo_at.is_some() && !lost { theme::good() } else { theme::warn() },
                         "Echo canceller",
                         text,
                     );
@@ -6114,6 +6216,46 @@ impl ScopeApp {
 {clipped} · {sending}",
                             far.level_db, far.peak_db
                         ),
+                    );
+                }
+
+                // A V.34 call between two of these modems: how each end
+                // receives the other, from the link reports on the
+                // auxiliary channel. Nothing for a far end that sends none.
+                if let Some(link) = f.v34_link
+                    && let Some(far) = link.far
+                {
+                    let ours = link.ours;
+                    let health = if far.margin_db < 0.0 || ours.margin_db < 0.0 || far.clipped > 0 {
+                        theme::bad()
+                    } else if far.margin_db < 2.0 || ours.margin_db < 2.0 {
+                        theme::warn()
+                    } else {
+                        theme::good()
+                    };
+                    let line = |who: &str, x: &telemetry::LinkFigures| {
+                        format!(
+                            "{who}: SNR {:.1} dB ({:.0}/{:.0}/{:.0}) · margin {:+.1} dB · {} of {} · {:+.1} dB level · {} frame errors",
+                            x.snr_db,
+                            x.band_snr_db[0],
+                            x.band_snr_db[1],
+                            x.band_snr_db[2],
+                            x.margin_db,
+                            x.receive_rate,
+                            x.best_rate,
+                            x.level_db,
+                            x.frame_errors
+                        )
+                    };
+                    let acted = match link.actions {
+                        0 => "no automatic action".to_owned(),
+                        n => format!("{n} automatic, last {} · sending {} dB down", link.last_action, link.reduction_db),
+                    };
+                    stage(
+                        ui,
+                        health,
+                        "Link reports",
+                        format!("{}\n{}\n{acted}", line("this end receives", &ours), line("far end receives", &far)),
                     );
                 }
 
@@ -6680,6 +6822,14 @@ fn family(modulation: &str) -> (Color32, Option<u32>, &'static str) {
         "V.22bis" => (QAM, Some(600), "QAM at 600 baud on two carriers, 1200 Hz calling and 2400 Hz answering."),
         "Bell 212A" => (QAM, Some(600), "Four-phase DPSK at 600 baud, 1200 Hz calling and 2400 Hz answering: V.22's modulation."),
         "Bell 202" => (FSK, Some(1200), "Frequency-shift keying, 1200 Hz mark and 2200 Hz space, one direction at a time."),
+        "V.23" => (
+            FSK,
+            None,
+            "Frequency-shift keying: 1300 Hz mark and 2100 Hz space at 1200 baud, and 390 and 450 Hz at 75 baud back.",
+        ),
+        "V.26" | "V.26 bis" | "V.26 ter" => {
+            (QAM, Some(1200), "Four-phase DPSK at 1200 baud on 1800 Hz: the phase change carries two bits, or one at 1200 bit/s.")
+        }
         "V.32" | "V.32bis" => (
             QAM,
             Some(2400),
@@ -7380,9 +7530,11 @@ mod modulation_tests {
         assert_eq!(Modulation::rates(11), &[300, 1200]);
         assert_eq!(ScopeApp::CARRIERS[12].0, "B202");
         assert_eq!(Modulation::rates(12), &[1200]);
-        assert_eq!(ScopeApp::CARRIERS.len(), 15);
+        assert_eq!(ScopeApp::CARRIERS.len(), 22);
         assert_eq!(ScopeApp::CARRIERS[14].0, "HST96");
         assert_eq!(Modulation::rates(14), &[9600]);
+        assert_eq!(ScopeApp::CARRIERS[15].0, "V33");
+        assert_eq!(Modulation::rates(15), &[12_000, 14_400]);
     }
 
     /// The two V.32 carriers are two ceilings on one modulation, and the
@@ -7408,6 +7560,8 @@ mod modulation_tests {
             automode,
             min_rate,
             max_rate,
+            min_rx_rate: 0,
+            max_rx_rate: 0,
         };
         let held = Modulation::default();
         let v22b = ms("V22B", true, 0, 0);
@@ -7426,7 +7580,7 @@ mod modulation_tests {
         // The window's own command arriving is not news to it.
         assert_eq!(follow(Some(&v22b), &typed, 4, held), None);
         // A name the box has no entry for moves nothing.
-        assert_eq!(follow(Some(&v22b), &ms("V23C", true, 0, 0), 1, held), None);
+        assert_eq!(follow(Some(&v22b), &ms("V27TC", true, 0, 0), 1, held), None);
     }
 
     #[test]

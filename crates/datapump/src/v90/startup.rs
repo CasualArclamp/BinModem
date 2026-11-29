@@ -17,7 +17,7 @@ use crate::v34::startup as v34;
 
 use crate::v92::digital as pcm;
 use crate::x2;
-use crate::v92::{FilterLimits, analogue as pcm_up, line as pcm_line, quick};
+use crate::v92::{FilterLimits, analogue as pcm_up, hold, line as pcm_line, quick};
 
 use super::sequences::Descriptor;
 use super::ucode::Law;
@@ -87,6 +87,106 @@ pub struct Analogue {
     /// Ja then asks for no DIL, which is what keeps it quick. Every other
     /// start-up, and every retrain, asks for one.
     after_quick: bool,
+    /// Modem-on-hold (8.9, 9.10): the transaction, the ear a retrain keeps
+    /// for one, and what this end does with a request.
+    hold: Hold,
+}
+
+/// Modem-on-hold, as one start-up wrapper carries it.
+///
+/// A transaction takes the line from data mode (this end asked) or from a
+/// retrain's phase 2 (the far end asked, and the ear heard it). While it runs
+/// the call reads as retraining, so the modem above keeps its link and
+/// freezes its clocks. Whatever brings the call back -- the requester's
+/// return, a fast reconnect, a request nobody answered -- is a retrain:
+/// phase 2 again, from this end.
+#[derive(Debug, Clone, Default)]
+struct Hold {
+    transaction: Option<Box<hold::Transaction>>,
+    ear: Option<Box<hold::Ear>>,
+    policy: hold::Policy,
+    events: Vec<hold::Event>,
+    /// Set when a transaction ended the call: a cleardown, or T1 run out.
+    ended: Option<hold::Outcome>,
+}
+
+impl Hold {
+    /// Step the transaction, if there is one: `Some(out)` while it has the
+    /// line, and whether the call now goes back through phase 2.
+    fn step(&mut self, line: f64) -> Option<(f64, bool)> {
+        if self.ended.is_some() {
+            return Some((0.0, false));
+        }
+        let t = self.transaction.as_mut()?;
+        let out = t.step(line);
+        self.events.extend(t.take_events());
+        match t.status() {
+            hold::Status::Done(outcome @ (hold::Outcome::ClearedDown(_) | hold::Outcome::HoldExpired)) => {
+                self.ended = Some(outcome);
+                Some((out, false))
+            }
+            hold::Status::Done(_) => {
+                self.transaction = None;
+                Some((out, true))
+            }
+            _ => Some((out, false)),
+        }
+    }
+
+    /// Listen for an initiating MH sequence beside phase 2. True, and a
+    /// transaction answering it, if one is heard.
+    fn listen(&mut self, line: f64, role: hold::Role, round_trip: f64, fs: f64) -> bool {
+        let Some(ear) = self.ear.as_mut() else { return false };
+        if let Some(mh) = ear.feed(line) {
+            self.ear = None;
+            let mut t = hold::Transaction::answering(role, mh, self.policy, round_trip, fs);
+            self.events.extend(t.take_events());
+            self.transaction = Some(Box::new(t));
+            return true;
+        }
+        if ear.expired() {
+            self.ear = None;
+        }
+        false
+    }
+
+    fn arm(&mut self, role: hold::Role, round_trip: f64, fs: f64) {
+        self.ear = Some(Box::new(hold::Ear::new(role, hold::ear_seconds(round_trip), fs)));
+    }
+
+    fn busy(&self) -> bool {
+        self.transaction.is_some() || self.ended.is_some()
+    }
+
+    fn status(&self) -> Option<hold::Status> {
+        match self.ended {
+            Some(outcome) => Some(hold::Status::Done(outcome)),
+            None => self.transaction.as_ref().map(|t| t.status()),
+        }
+    }
+
+    fn phase(&self) -> Option<&'static str> {
+        self.transaction.as_ref().map(|t| t.phase())
+    }
+
+    /// Take the line back from a requester left away. False if there is
+    /// none.
+    fn resume(&mut self) -> bool {
+        if matches!(self.status(), Some(hold::Status::Away(_))) {
+            self.transaction = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// What a start-up says while modem-on-hold has its line.
+fn hold_status(status: hold::Status) -> Status {
+    match status {
+        hold::Status::Done(hold::Outcome::ClearedDown(_) | hold::Outcome::HoldExpired) => Status::ClearedDown,
+        // On hold the call is up and its line is being rebuilt.
+        _ => Status::Retraining,
+    }
 }
 
 impl Analogue {
@@ -108,6 +208,7 @@ impl Analogue {
             pinned_up: None,
             remembered_round_trip: None,
             after_quick: false,
+            hold: Hold::default(),
         }
     }
 
@@ -320,6 +421,52 @@ impl Analogue {
         }
     }
 
+    /// What this end does with a modem-on-hold request from the far end
+    /// (`+PMHT`, V.250 6.8.3). Answering is mandatory whatever it says
+    /// (9.10): a refusal is MHnack.
+    pub fn set_hold_policy(&mut self, policy: hold::Policy) {
+        self.hold.policy = policy;
+    }
+
+    /// Ask for a hold, a cleardown or a fast reconnect by MH (9.10.1.1), from
+    /// V.92's data mode only, where circuit 107 is ON. False otherwise.
+    ///
+    /// A V.90-mode or V.34 call is not held: the transaction is not wired
+    /// into those modems.
+    pub fn request_hold(&mut self, request: hold::Request) -> bool {
+        let up = self.v92().is_some_and(|m| matches!(m.status(), pcm_up::Status::Connected { .. }));
+        if !up || self.hold.busy() {
+            return false;
+        }
+        let rtd = self.round_trip().unwrap_or(0.0);
+        self.v92 = None;
+        let t = hold::Transaction::initiate(hold::Role::Analogue, request, self.hold.policy, rtd, self.fs);
+        self.hold.transaction = Some(Box::new(t));
+        self.notes.push(format!("V.92 hold: asking ({request:?})"));
+        true
+    }
+
+    /// Bring back a call this end put on hold: a retrain (V.250 6.3.7).
+    /// False if this end is not away.
+    pub fn resume_hold(&mut self) -> bool {
+        if !self.hold.resume() {
+            return false;
+        }
+        self.notes.push("V.92 hold: back, retraining".into());
+        self.back_to_phase2();
+        true
+    }
+
+    /// Where a modem-on-hold transaction stands, while there is one.
+    pub fn hold_status(&self) -> Option<hold::Status> {
+        self.hold.status()
+    }
+
+    /// What modem-on-hold has done since this was last asked.
+    pub fn take_hold_events(&mut self) -> Vec<hold::Event> {
+        std::mem::take(&mut self.hold.events)
+    }
+
     /// Back through V.90's phase 2.
     fn back_to_phase2(&mut self) {
         self.v92 = None;
@@ -333,6 +480,9 @@ impl Analogue {
     }
 
     pub fn status(&self) -> Status {
+        if let Some(status) = self.hold.status() {
+            return hold_status(status);
+        }
         if let Some(m) = self.v92() {
             return match m.status() {
                 pcm_up::Status::Connected { downstream, upstream } => {
@@ -366,6 +516,9 @@ impl Analogue {
     }
 
     pub fn phase(&self) -> &'static str {
+        if let Some(phase) = self.hold.phase() {
+            return phase;
+        }
         if let Some(m) = self.v92() {
             return m.phase();
         }
@@ -417,6 +570,9 @@ impl Analogue {
 
     /// Whether there is anything to send bits into.
     pub fn accepts_bits(&self) -> bool {
+        if self.hold.busy() {
+            return false;
+        }
         if let Some(m) = self.v92() {
             return matches!(m.status(), pcm_up::Status::Connected { .. });
         }
@@ -428,6 +584,10 @@ impl Analogue {
 
     /// Whether the far end's data signal is there.
     pub fn carrier(&self) -> bool {
+        if self.hold.busy() {
+            // On hold there is no data signal to lose (9.10.2.1).
+            return true;
+        }
         if let Some(m) = self.v92() {
             // 109 comes on with B1d (9.6.2.1.6) and only a retrain, which
             // builds a new modem, turns it off; before data mode there is
@@ -459,6 +619,13 @@ impl Analogue {
 
     /// Carry the start-up one sample further.
     pub fn step(&mut self, line: f64) -> f64 {
+        if let Some((out, retrain)) = self.hold.step(line) {
+            if retrain {
+                self.notes.push("V.92 hold: over, retraining".into());
+                self.back_to_phase2();
+            }
+            return out;
+        }
         if let Some(m) = self.v92.as_mut() {
             let out = m.step(line);
             self.notes.extend(m.take_notes());
@@ -470,7 +637,14 @@ impl Analogue {
                 pcm_up::Status::Retrain(why) => {
                     // 9.7.2: Tone A and phase 2, whichever end began it.
                     self.notes.push(format!("V.92 retrain: {why}"));
+                    let from_data = self.connected_once;
                     self.back_to_phase2();
+                    if from_data {
+                        // It may be a hold request (9.10.1.1): phase 2 hears
+                        // a retrain, the ear an MH sequence.
+                        let rtd = self.round_trip().unwrap_or(0.0);
+                        self.hold.arm(hold::Role::Analogue, rtd, self.fs);
+                    }
                 }
                 pcm_up::Status::Failed(why) => {
                     // 9.5.2.2: back to phase 2. Twice in a row, and the next
@@ -518,6 +692,11 @@ impl Analogue {
             return out;
         }
         let out = self.v34.step(line);
+        let rtd = self.round_trip().unwrap_or(0.0);
+        if self.hold.listen(line, hold::Role::Analogue, rtd, self.fs) {
+            self.notes.push("V.92 hold: an MH request, not a retrain".into());
+            return out;
+        }
         if matches!(self.v34.status(), v34::Status::Connected { .. }) {
             self.connected_once = true;
         }
@@ -629,6 +808,8 @@ pub struct Digital {
     quick: Option<quick::Answer>,
     /// Whether that wait ran out, and the line goes back to ANSam and V.8.
     quick_gave_up: bool,
+    /// Modem-on-hold (8.9, 9.10), as the analogue modem's start-up has it.
+    hold: Hold,
 }
 
 impl Digital {
@@ -655,7 +836,53 @@ impl Digital {
             notes: Vec::new(),
             quick: None,
             quick_gave_up: false,
+            hold: Hold::default(),
         }
+    }
+
+    /// What this end does with a modem-on-hold request from the far end
+    /// (`+PMHT`, V.250 6.8.3). Answering is mandatory whatever it says
+    /// (9.10): a refusal is MHnack.
+    pub fn set_hold_policy(&mut self, policy: hold::Policy) {
+        self.hold.policy = policy;
+    }
+
+    /// Ask for a hold, a cleardown or a fast reconnect by MH (9.10.1.1), from
+    /// V.92's data mode only, where circuit 107 is ON. False otherwise.
+    pub fn request_hold(&mut self, request: hold::Request) -> bool {
+        let up = self.v92.as_ref().is_some_and(|m| matches!(m.status(), pcm::Status::Connected { .. }));
+        if !up || self.hold.busy() {
+            return false;
+        }
+        let rtd = self.round_trip().unwrap_or(0.0);
+        if let Some(mut m) = self.v92.take() {
+            self.notes.extend(m.take_notes());
+        }
+        let t = hold::Transaction::initiate(hold::Role::Digital, request, self.hold.policy, rtd, digital::FS);
+        self.hold.transaction = Some(Box::new(t));
+        self.notes.push(format!("V.92 hold: asking ({request:?})"));
+        true
+    }
+
+    /// Bring back a call this end put on hold: a retrain (V.250 6.3.7).
+    /// False if this end is not away.
+    pub fn resume_hold(&mut self) -> bool {
+        if !self.hold.resume() {
+            return false;
+        }
+        self.notes.push("V.92 hold: back, retraining".into());
+        self.v34.restart_phase2();
+        true
+    }
+
+    /// Where a modem-on-hold transaction stands, while there is one.
+    pub fn hold_status(&self) -> Option<hold::Status> {
+        self.hold.status()
+    }
+
+    /// What modem-on-hold has done since this was last asked.
+    pub fn take_hold_events(&mut self) -> Vec<hold::Event> {
+        std::mem::take(&mut self.hold.events)
     }
 
     /// Begin with the rest of short Phase 1: this end has just sent QCA1d in
@@ -806,6 +1033,9 @@ impl Digital {
         if let Some(m) = self.x2.as_ref() {
             return matches!(m.status(), x2::server::Status::Connected { .. });
         }
+        if self.hold.busy() {
+            return false;
+        }
         if self.v92.is_some() {
             // PCM inbound data mode is not built yet: Phase 4 stops at TRN2d
             // (see [`pcm::Modem`]), and nothing hands bits over before it.
@@ -821,6 +1051,10 @@ impl Digital {
     pub fn carrier(&self) -> bool {
         if let Some(m) = self.x2.as_ref() {
             return !matches!(m.status(), x2::server::Status::Failed(_));
+        }
+        if self.hold.busy() {
+            // On hold there is no data signal to lose (9.10.2.1).
+            return true;
         }
         if let Some(m) = self.v92.as_ref() {
             return !matches!(m.status(), pcm::Status::Failed(_) | pcm::Status::ClearedDown);
@@ -899,6 +1133,9 @@ impl Digital {
                 x2::server::Status::Running => Status::Running,
             };
         }
+        if let Some(status) = self.hold.status() {
+            return hold_status(status);
+        }
         if let Some(m) = self.v92.as_ref() {
             return match m.status() {
                 pcm::Status::Running | pcm::Status::Phase4 if self.connected_once => Status::Retraining,
@@ -937,6 +1174,9 @@ impl Digital {
         }
         if let Some(m) = self.x2.as_ref() {
             return m.phase();
+        }
+        if let Some(phase) = self.hold.phase() {
+            return phase;
         }
         if let Some(m) = self.v92.as_ref() {
             return m.phase();
@@ -1063,6 +1303,14 @@ impl Digital {
             }
             return out;
         }
+        if let Some((out, retrain)) = self.hold.step(input) {
+            if retrain {
+                self.notes.push("V.92 hold: over, retraining".into());
+                self.v34.restart_phase2();
+            }
+            // Phase 2's own power (8.2/V.90): RT, MH and ANSam alike.
+            return out * self.phase2_gain;
+        }
         if let Some(m) = self.v92.as_mut() {
             let out = m.step(input);
             if m.take_retrain() {
@@ -1070,8 +1318,14 @@ impl Digital {
                 // Its notes are taken first, or the line that says why is
                 // lost with the modem.
                 self.notes.extend(m.take_notes());
+                let from_data = self.connected_once;
                 self.v92 = None;
                 self.v34.restart_phase2();
+                if from_data {
+                    // It may be a hold request (9.10.1.1).
+                    let rtd = self.round_trip().unwrap_or(0.0);
+                    self.hold.arm(hold::Role::Digital, rtd, digital::FS);
+                }
                 return out;
             }
             let failed = matches!(m.status(), pcm::Status::Failed(_));
@@ -1104,6 +1358,11 @@ impl Digital {
             return out;
         }
         let out = self.v34.step(input);
+        let rtd = self.round_trip().unwrap_or(0.0);
+        if self.hold.listen(input, hold::Role::Digital, rtd, digital::FS) {
+            self.notes.push("V.92 hold: an MH request, not a retrain".into());
+            return out * self.phase2_gain;
+        }
         if matches!(self.v34.status(), v34::Status::Connected { .. }) {
             self.connected_once = true;
         }

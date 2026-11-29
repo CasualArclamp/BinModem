@@ -75,9 +75,22 @@ pub enum Rate {
     R12000,
     R9600,
     R7200,
+    /// Not V.17's: HST's forward channel at 16 800, the same modulation
+    /// with one more uncoded bit on 256 points ([`trellis::AT_16800`]).
+    /// [`Rate::of`] does not give it, so nothing that asks V.17 for a rate
+    /// gets it; [`Rate::hst`] does.
+    R16800,
 }
 
 impl Rate {
+    /// A rate HST's forward channel may run at, 16 800 included.
+    pub fn hst(bits_per_second: u32) -> Option<Self> {
+        match bits_per_second {
+            16_800 => Some(Self::R16800),
+            other => Self::of(other),
+        }
+    }
+
     pub fn of(bits_per_second: u32) -> Option<Self> {
         match bits_per_second {
             14_400 => Some(Self::R14400),
@@ -90,6 +103,7 @@ impl Rate {
 
     pub fn bits_per_second(self) -> u32 {
         match self {
+            Self::R16800 => 16_800,
             Self::R14400 => 14_400,
             Self::R12000 => 12_000,
             Self::R9600 => 9600,
@@ -106,6 +120,7 @@ impl Rate {
     /// The trellis coding and constellation, Figures 2 to 5.
     pub fn coded(self) -> Coded {
         match self {
+            Self::R16800 => trellis::AT_16800,
             Self::R14400 => trellis::AT_14400,
             Self::R12000 => trellis::AT_12000,
             Self::R9600 => trellis::AT_9600,
@@ -139,6 +154,11 @@ impl Rate {
             Self::R14400 => (41.0f64 / 40.0).sqrt(),
             Self::R12000 => (42.0f64 / 40.0).sqrt(),
             Self::R9600 | Self::R7200 => 1.0,
+            // The Courier's ROM draws the training points at (-6, -2) times
+            // 8 and the 16 800 points in steps of 4, which in this table's
+            // units puts the training at a power of 160 against the data's
+            // 170.
+            Self::R16800 => (170.0f64 / 160.0).sqrt(),
         }
     }
 }

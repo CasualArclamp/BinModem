@@ -41,6 +41,12 @@ pub enum Action {
     SelectV44(V44),
     /// `AT+FCLASS=` — data or facsimile (V.250 6.1.10).
     SelectServiceClass(ServiceClass),
+    /// `AT+PMHR` — ask the far end to hold the call (V.250 6.8.4, V.92
+    /// 9.10.2.1). The result comes later: `+PMHR: <n>` and OK, or ERROR.
+    RequestHold,
+    /// `AT+PMHF` — a hook flash while on hold (V.250 6.8.6). OK on hold,
+    /// ERROR otherwise, which only the modem knows.
+    HookFlash,
 }
 
 /// What the DCE is being asked to be.
@@ -86,17 +92,47 @@ pub struct Modulation {
     /// V.32 to its slower rate for every terminal that had not said otherwise.
     pub min_rate: u32,
     pub max_rate: u32,
+    /// The same for the receive direction alone, where it differs: 6.4.1,
+    /// "these can be used to select either direction for asymmetric
+    /// modulations like ITU-T Rec. V.23 with constant carrier". Zero is no
+    /// limit, and the two above then apply both ways.
+    pub min_rx_rate: u32,
+    pub max_rx_rate: u32,
 }
 
 /// What `+ES` asked for, in the terms of V.250 Table 20.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErrorControl {
     /// `<orig_rqst>`: 0 direct, 1 buffered only, 2 V.42 without the detection
-    /// phase, 3 V.42 with it.
+    /// phase, 3 V.42 with it, 4 the alternative protocol (MNP).
     pub request: u8,
     /// `<orig_fbk>`: 0 and 1 make error control optional, 2 and above require
-    /// it and hang up if it cannot be established.
+    /// it and hang up if it cannot be established; 3 accepts only LAPM and 4
+    /// only the alternative protocol.
     pub fallback: u8,
+    /// `<ans_fbk>`: 0 direct, 1 buffered, 2 and 3 error control optional, 4
+    /// required, 5 only LAPM, 6 only the alternative protocol.
+    pub answer: u8,
+    /// Whether MNP may follow when V.42 finds no LAPM at the far end.
+    ///
+    /// Not a V.250 value. Table 20's "either LAPM or Alternative acceptable"
+    /// is the recommended default, and taken at its word it would put a link
+    /// request on the line of every call to a far end without error control,
+    /// and delay its CONNECT by seconds. So this DCE does that only when the
+    /// terminal asks: `\N3` or `&Q5`, or a `+ES` value that names the
+    /// alternative protocol.
+    pub alternative: bool,
+}
+
+/// When MNP runs, for one end of a call (V.250 Table 20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alternative {
+    /// LAPM or nothing.
+    Never,
+    /// LAPM first, then MNP.
+    Fallback,
+    /// MNP only.
+    Only,
 }
 
 impl Default for Modulation {
@@ -104,11 +140,43 @@ impl Default for Modulation {
         // V.250 6.4.1: automode on, and both rates unspecified. "If
         // unspecified (set to 0), they are determined by the modulation means
         // selected", so zero is the absence of a limit rather than a slow one.
-        Self { carrier: "V22B".into(), automode: true, min_rate: 0, max_rate: 0 }
+        Self { carrier: "V22B".into(), automode: true, min_rate: 0, max_rate: 0, min_rx_rate: 0, max_rx_rate: 0 }
     }
 }
 
 impl ErrorControl {
+    /// `\N<n>`, the error control modes of modems before V.250, as their
+    /// `+ES` values: 0 buffered without error control, 1 direct, 2 MNP and
+    /// nothing else, 3 V.42 then MNP then none, 4 LAPM and nothing else.
+    pub fn from_n(n: u32) -> Option<Self> {
+        let (request, fallback, answer, alternative) = match n {
+            0 => (1, 0, 1, false),
+            1 => (0, 1, 0, false),
+            2 => (4, 4, 6, true),
+            3 => (3, 0, 2, true),
+            4 => (3, 3, 5, false),
+            _ => return None,
+        };
+        Some(Self { request, fallback, answer, alternative })
+    }
+
+    /// When MNP runs on a call this end places or answers.
+    pub fn alternative(self, answering: bool) -> Alternative {
+        if answering {
+            match self.answer {
+                6 => Alternative::Only,
+                2..=4 if self.alternative => Alternative::Fallback,
+                _ => Alternative::Never,
+            }
+        } else {
+            match (self.request, self.fallback) {
+                (4, _) | (_, 4) => Alternative::Only,
+                (2 | 3, 0..=2) if self.alternative => Alternative::Fallback,
+                _ => Alternative::Never,
+            }
+        }
+    }
+
     /// Whether V.42 should be attempted at all.
     pub fn wanted(self) -> bool {
         self.request >= 2
@@ -222,7 +290,8 @@ impl Default for ErrorControl {
     fn default() -> Self {
         // V.42 with the detection phase, and a connection without it is still
         // acceptable, which is what almost every modem shipped configured for.
-        Self { request: 3, fallback: 0 }
+        // V.250's recommended 3,0,2.
+        Self { request: 3, fallback: 0, answer: 2, alternative: false }
     }
 }
 
@@ -234,7 +303,7 @@ impl Action {
     /// call resolves (V.250 5.7.1). Everything else completes at once: V.250
     /// 6.1.1 is explicit that Z finishes all its work before issuing OK.
     pub fn defers_result(&self) -> bool {
-        matches!(self, Self::Dial(_) | Self::Answer | Self::ReturnOnline)
+        matches!(self, Self::Dial(_) | Self::Answer | Self::ReturnOnline | Self::RequestHold | Self::HookFlash)
     }
 
     /// True when the remainder of the command line must not be executed.
@@ -304,6 +373,13 @@ pub struct Config {
     /// 1 V.42bis and V.44 as `+DS` and `+DS44` allow them, 2 those and the
     /// long-history compressor of its own as well.
     pub varc_z: u8,
+    /// +PMH — V.92 modem-on-hold (V.250 6.8.2): note the sense, 0 enables
+    /// and 1 disables. Held here as whether it is disabled.
+    pub moh_disabled: bool,
+    /// +PMHT — what an incoming hold request gets (V.250 6.8.3): 0 a
+    /// refusal, 1 to 13 a grant with the timeout of V.92 Table 33 code `n`
+    /// (10 s to 16 min, 13 no limit).
+    pub moh_timeout: u8,
 }
 
 impl Default for Config {
@@ -323,6 +399,12 @@ impl Default for Config {
             varc: (0, 0, 0),
             varc_bis: (0, false),
             varc_z: 2,
+            // V.250 6.8.2 gives 0, enabled, as the default.
+            moh_disabled: false,
+            // 6.8.3 gives none. A refusal is the answer that changes nothing
+            // the terminal did not ask for: the far end gets MHnack and the
+            // call comes back by fast reconnect.
+            moh_timeout: 0,
         }
     }
 }
@@ -367,6 +449,11 @@ pub struct Interpreter {
     pub service_class: ServiceClass,
     /// `+A8E`'s `<v8b>`: whether V.8 bis runs in front of V.8.
     pub v8bis: bool,
+    /// `%C`'s MNP class 5: offered whenever MNP runs, unless `%C0` or `%C2`
+    /// turned it off.
+    pub mnp5: bool,
+    /// `+MNP`'s highest MNP class, 2 to 4.
+    pub mnp_class: u8,
     state: LineState,
     body: Vec<u8>,
     last_body: Vec<u8>,
@@ -399,13 +486,27 @@ impl Interpreter {
             // 9600 and V32B at 14 400. A far end that will not hold the faster
             // rates is asked for the slower carrier and gets exactly it. V90 is
             // the analogue half of V.90 only: this modem dials a server, and
-            // is not one. V92 is V.90 with V.92's phase 2 in it, and with PCM
+            // is not one. V91 is V.91, a digital modem at both ends of a
+            // digital path, which over a sound card is a G.711 SIP call. V92
+            // is V.90 with V.92's phase 2 in it, and with PCM
             // upstream when the far end offers it (V.92 9.3).
+            //
+            // V23C and V23S are V.23 with constant and with switched carrier,
+            // and V26B is V.26 bis, by those names in V.250 Table 13. The
+            // table has none for V.26 or V.26 ter, and the note under it
+            // keeps names that begin with V for the Recommendations, so
+            // V26, V26ALTB and V26T are this modem's own, after the pattern
+            // the table sets: V.26 alternative A, V.26 alternative B, and
+            // V.26 ter.
             //
             // HST is USRobotics' own: the Courier's asymmetric 14 400/450
             // modulation with MNP over it, and nobody's Recommendation.
             // HST96 is the first of them, the 1986 Courier HST: 9600 one
             // way and 300 back, and nothing else.
+            //
+            // V33 is V.33, 14 400 and 12 000 on a four-wire leased circuit:
+            // no answer tone, no V.8 and no echo canceller, so it is for a
+            // line whose two directions are two pairs.
             //
             // The last six are no Recommendation's: V.ARC, this modem's
             // own mode for a sound card wired to another one, as its
@@ -413,7 +514,10 @@ impl Interpreter {
             // end in 2W said the line was one pair of wires. Every V.ARC
             // call finds that out for itself now, and they are the first
             // three under names that old settings still use.
-            modulations: ["V92", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "HST", "HST96", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W"]
+            modulations: [
+                "V92", "V91", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
+                "V26ALTB", "V26B", "V26T", "HST", "HST96", "V33", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W",
+            ]
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
@@ -423,6 +527,8 @@ impl Interpreter {
             v44: V44::default(),
             service_class: ServiceClass::default(),
             v8bis: false,
+            mnp5: true,
+            mnp_class: 4,
             state: LineState::Idle,
             body: Vec::new(),
             last_body: Vec::new(),
@@ -462,6 +568,8 @@ impl Interpreter {
         self.error_control = ErrorControl::default();
         self.compression = Compression::default();
         self.v44 = V44::default();
+        self.mnp5 = true;
+        self.mnp_class = 4;
     }
 
     /// Queue an unsolicited or deferred result code, such as `RING` or the
@@ -620,6 +728,7 @@ impl Interpreter {
                 Ok(None)
             }
             Command::Basic { amp, letter, number } => self.basic(*amp, *letter, *number),
+            Command::Prefixed { prefix, letter, number } => self.prefixed(*prefix, *letter, *number),
             Command::Extended { name, op } => self.extended(name, op),
         }
     }
@@ -639,6 +748,18 @@ impl Interpreter {
                 'F' if n == 0 => {
                     self.restore_defaults();
                     Ok(Some(Action::FactoryDefaults(0)))
+                }
+                // Hayes' `&Q`: 0 direct, 5 error control (V.42, then MNP,
+                // then none), 6 buffered without it. 1 to 4 are synchronous
+                // modes this DCE does not have.
+                'Q' => {
+                    let e = match n {
+                        0 => 1,
+                        5 => 3,
+                        6 => 0,
+                        _ => return Err(ResultCode::Error),
+                    };
+                    self.select_error_control(ErrorControl::from_n(e).ok_or(ResultCode::Error)?)
                 }
                 _ => Err(ResultCode::Error),
             };
@@ -679,6 +800,27 @@ impl Interpreter {
         }
     }
 
+    fn select_error_control(&mut self, e: ErrorControl) -> Result<Option<Action>, ResultCode> {
+        self.error_control = e;
+        Ok(Some(Action::SelectErrorControl(e)))
+    }
+
+    /// `\N` and `%C`, the error control and compression commands of the
+    /// modems before V.250 gave them `+ES` and `+DS`.
+    fn prefixed(&mut self, prefix: char, letter: char, number: Option<u32>) -> Result<Option<Action>, ResultCode> {
+        let n = number.unwrap_or(0);
+        match (prefix, letter) {
+            ('\\', 'N') => self.select_error_control(ErrorControl::from_n(n).ok_or(ResultCode::Error)?),
+            // 0 none, 1 MNP 5, 2 V.42bis, 3 both.
+            ('%', 'C') if n <= 3 => {
+                self.mnp5 = n & 1 != 0;
+                self.compression.direction = if n & 2 != 0 { 3 } else { 0 };
+                Ok(Some(Action::SelectCompression(self.compression)))
+            }
+            _ => Err(ResultCode::Error),
+        }
+    }
+
     /// `+FCLASS` — which service class is in use (V.250 6.1.10).
     ///
     /// Zero is data and one is facsimile. Claiming a class that is not there
@@ -713,13 +855,18 @@ impl Interpreter {
         match op {
             ExtOp::Read => {
                 let m = &self.modulation;
-                let text = format!(
+                let mut text = format!(
                     "+MS: {},{},{},{}",
                     m.carrier,
                     u8::from(m.automode),
                     m.min_rate,
                     m.max_rate
                 );
+                // The receive rates only where they were set: a terminal that
+                // never used them reads back the four it wrote.
+                if m.min_rx_rate != 0 || m.max_rx_rate != 0 {
+                    text.push_str(&format!(",{},{}", m.min_rx_rate, m.max_rx_rate));
+                }
                 self.fmt.info(&text, &self.regs, &mut self.out);
                 Ok(None)
             }
@@ -757,11 +904,18 @@ impl Interpreter {
                 if max_rate != 0 && min_rate > max_rate {
                     return Err(ResultCode::Error);
                 }
+                let min_rx_rate = number(parts.next(), 0)?;
+                let max_rx_rate = number(parts.next(), 0)?;
+                if max_rx_rate != 0 && min_rx_rate > max_rx_rate {
+                    return Err(ResultCode::Error);
+                }
                 self.modulation = Modulation {
                     carrier,
                     automode: automode == 1,
                     min_rate,
                     max_rate,
+                    min_rx_rate,
+                    max_rx_rate,
                 };
                 Ok(Some(Action::SelectModulation(self.modulation.clone())))
             }
@@ -774,15 +928,15 @@ impl Interpreter {
         match op {
             ExtOp::Read => {
                 let e = self.error_control;
-                let text = format!("+ES: {},{}", e.request, e.fallback);
+                let text = format!("+ES: {},{},{}", e.request, e.fallback, e.answer);
                 self.fmt.info(&text, &self.regs, &mut self.out);
                 Ok(None)
             }
             ExtOp::Test => {
-                // Only the values this DCE can actually honour. The
-                // alternative protocol of 4 is MNP, which is not implemented.
+                // All of Table 20: the alternative protocol is MNP, V.42
+                // Annex A of the 10/96 edition.
                 self.fmt
-                    .info("+ES: (0-3),(0-3),(0-3)", &self.regs, &mut self.out);
+                    .info("+ES: (0-4),(0-4),(0-6)", &self.regs, &mut self.out);
                 Ok(None)
             }
             ExtOp::Set(value) => {
@@ -795,11 +949,13 @@ impl Interpreter {
                 };
                 let request = number(parts.next(), 3)?;
                 let fallback = number(parts.next(), 0)?;
-                if request > 3 || fallback > 3 {
+                let answer = number(parts.next(), 2)?;
+                if request > 4 || fallback > 4 || answer > 6 {
                     return Err(ResultCode::Error);
                 }
-                self.error_control = ErrorControl { request, fallback };
-                Ok(Some(Action::SelectErrorControl(self.error_control)))
+                // MNP only where a value names it.
+                let alternative = request == 4 || fallback == 4 || answer == 6;
+                self.select_error_control(ErrorControl { request, fallback, answer, alternative })
             }
             ExtOp::Execute => Err(ResultCode::Error),
         }
@@ -814,6 +970,60 @@ impl Interpreter {
     /// both under the DCE's control, which is 1 and 1 -- and anything else in
     /// them is refused rather than accepted and ignored. V.8 itself is
     /// turned off with `+MS`'s automode, as it always was.
+    /// The V.92 modem-on-hold commands (V.250 6.8.2 to 6.8.4 and 6.8.6).
+    ///
+    /// `+PMH` and `+PMHT` are parameters. `+PMHR` and `+PMHF` are actions,
+    /// whose result codes the modem gives once it knows them: `+PMHR: <n>`
+    /// with the granted Table 33 code (0 for a refusal) and OK, and for
+    /// `+PMHF` OK on hold or ERROR.
+    fn modem_on_hold(&mut self, name: &str, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
+        let set = |value: &str, most: u8| -> Result<Option<u8>, ResultCode> {
+            match value.trim() {
+                // 5.4.2.1: an omitted value keeps what is there.
+                "" => Ok(None),
+                v => v.parse::<u8>().ok().filter(|n| *n <= most).map(Some).ok_or(ResultCode::Error),
+            }
+        };
+        match (name, op) {
+            ("PMH", ExtOp::Read) => {
+                let text = format!("+PMH: {}", u8::from(self.config.moh_disabled));
+                self.fmt.info(&text, &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMH", ExtOp::Test) => {
+                self.fmt.info("+PMH: (0,1)", &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMH", ExtOp::Set(value)) => {
+                if let Some(n) = set(value, 1)? {
+                    self.config.moh_disabled = n == 1;
+                }
+                Ok(None)
+            }
+            ("PMHT", ExtOp::Read) => {
+                let text = format!("+PMHT: {}", self.config.moh_timeout);
+                self.fmt.info(&text, &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMHT", ExtOp::Test) => {
+                self.fmt.info("+PMHT: (0-13)", &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMHT", ExtOp::Set(value)) => {
+                if let Some(n) = set(value, 13)? {
+                    self.config.moh_timeout = n;
+                }
+                Ok(None)
+            }
+            // 6.8.4: "If MOH is disabled ... ERROR".
+            ("PMHR", ExtOp::Execute) if self.config.moh_disabled => Err(ResultCode::Error),
+            ("PMHR", ExtOp::Execute) => Ok(Some(Action::RequestHold)),
+            ("PMHF", ExtOp::Execute) => Ok(Some(Action::HookFlash)),
+            ("PMHR" | "PMHF", ExtOp::Test) => Ok(None),
+            _ => Err(ResultCode::Error),
+        }
+    }
+
     fn v8_controls(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
         match op {
             ExtOp::Read => {
@@ -1039,6 +1249,30 @@ impl Interpreter {
 
     /// `+VARCZ=<n>`: this modem's own. Compression of a V.ARC call's
     /// stream, which has no V.42 under it for `+DS` to be about.
+    /// `+MNP=<class>`: the highest MNP class offered, 2 to 4. Not V.250's,
+    /// which has no word for it: 2 is start-stop framing, 3 bit-oriented
+    /// framing, 4 that with the optimized data phase (V.42 A.6.4.1.5 and
+    /// A.6.4.1.8). Class 5 is `%C`.
+    fn mnp_select(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
+        match op {
+            ExtOp::Read | ExtOp::Execute => {
+                self.fmt.info(&format!("+MNP: {}", self.mnp_class), &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ExtOp::Test => {
+                self.fmt.info("+MNP: (2-4)", &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ExtOp::Set(value) => {
+                self.mnp_class = match value.trim() {
+                    "" => 4,
+                    v => v.parse::<u8>().ok().filter(|n| (2..=4).contains(n)).ok_or(ResultCode::Error)?,
+                };
+                Ok(None)
+            }
+        }
+    }
+
     fn varc_z_select(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
         match op {
             ExtOp::Read | ExtOp::Execute => {
@@ -1167,7 +1401,9 @@ impl Interpreter {
             "VARC" => return self.varc_select(op),
             "VARCBIS" => return self.varc_bis_select(op),
             "VARCZ" => return self.varc_z_select(op),
+            "MNP" => return self.mnp_select(op),
             "A8E" => return self.v8_controls(op),
+            "PMH" | "PMHT" | "PMHR" | "PMHF" => return self.modem_on_hold(name, op),
             // V.250 6.5.5 and 6.6.3. The same parameter twice over: one bit,
             // defaulting to off, saying whether the DCE should report what it
             // negotiated with the far end before it says CONNECT.

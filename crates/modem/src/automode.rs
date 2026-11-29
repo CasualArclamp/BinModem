@@ -11,11 +11,14 @@
 //!   V.22 and V.22bis's unscrambled binary 1 (a phase step of 270 degrees a
 //!   symbol at 600 baud on the 2400 Hz carrier), 2225 Hz is a Bell answer
 //!   (212A and 103 alike, with no V.25 tone in front), 1650 Hz is V.21's
-//!   answering mark. V.32's AC is the V.32 start-up's own to hear.
+//!   answering mark, and 1300 Hz is V.23's forward channel at mark, which a
+//!   videotex service raises after its answer tone (V.23 clause 2). V.32's
+//!   AC is the V.32 start-up's own to hear.
 //! - The answering modem cannot listen for anything: each of those callers is
 //!   silent until it hears its own answer. So it offers them in turn -- AC,
-//!   then unscrambled ones, then 2225 Hz, then V.21's mark -- and keeps the
-//!   first one the caller answers.
+//!   then unscrambled ones, then 2225 Hz, then V.21's mark, then V.23's
+//!   forward mark, then V.26 ter's rate pattern -- and keeps the first one
+//!   the caller answers.
 //!
 //! A V.32bis answerer can say two of these things in one call. NIST's time
 //! service (ACTS, +1 303 494 4774) sends ANS, then 3 s of unscrambled ones,
@@ -40,6 +43,9 @@ pub enum Answer {
     Bell,
     /// 1650 Hz: V.21's answering channel at mark.
     V21,
+    /// 1300 Hz: V.23's forward channel at mark (clause 2), from an answerer
+    /// that sends 1200 bit/s and listens for 75.
+    V23,
 }
 
 impl Answer {
@@ -49,6 +55,7 @@ impl Answer {
             Self::V22bis => "V22B",
             Self::Bell => "B212",
             Self::V21 => "V21",
+            Self::V23 => "V23C",
         }
     }
 
@@ -57,6 +64,7 @@ impl Answer {
             Self::V22bis => "unscrambled ones at 2250 Hz: V.22bis",
             Self::Bell => "2225 Hz: a Bell answer",
             Self::V21 => "1650 Hz: V.21's answering mark",
+            Self::V23 => "1300 Hz: V.23's forward mark",
         }
     }
 
@@ -65,11 +73,12 @@ impl Answer {
             Self::V22bis => 2250.0,
             Self::Bell => 2225.0,
             Self::V21 => 1650.0,
+            Self::V23 => 1300.0,
         }
     }
 }
 
-const ANSWERS: [Answer; 3] = [Answer::V22bis, Answer::Bell, Answer::V21];
+const ANSWERS: [Answer; 4] = [Answer::V22bis, Answer::Bell, Answer::V21, Answer::V23];
 
 /// One block's length in seconds: see the module header.
 const BLOCK: f64 = 0.040;
@@ -89,11 +98,11 @@ const QUIET: f64 = 1e-6;
 #[derive(Debug)]
 pub struct Ear {
     n: usize,
-    coefficients: [f64; 3],
-    state: [(f64, f64); 3],
+    coefficients: [f64; 4],
+    state: [(f64, f64); 4],
     energy: f64,
     count: usize,
-    run: [usize; 3],
+    run: [usize; 4],
     heard: Option<Answer>,
 }
 
@@ -101,7 +110,7 @@ impl Ear {
     pub fn new(fs: f64) -> Self {
         let n = (BLOCK * fs).round() as usize;
         let coefficients = ANSWERS.map(|a| 2.0 * (std::f64::consts::TAU * a.hertz() / fs).cos());
-        Self { n, coefficients, state: [(0.0, 0.0); 3], energy: 0.0, count: 0, run: [0; 3], heard: None }
+        Self { n, coefficients, state: [(0.0, 0.0); 4], energy: 0.0, count: 0, run: [0; 4], heard: None }
     }
 
     /// One sample from the line. Some once a tone has held long enough, and
@@ -135,7 +144,7 @@ impl Ear {
                 self.heard = Some(ANSWERS[i]);
             }
         }
-        self.state = [(0.0, 0.0); 3];
+        self.state = [(0.0, 0.0); 4];
         self.energy = 0.0;
         self.count = 0;
         self.heard
@@ -143,10 +152,12 @@ impl Ear {
 }
 
 /// What the answering modem offers, in the order it offers them.
-pub const OFFERS: [&str; 4] = ["V32B", "V22B", "B212", "V21"];
+pub const OFFERS: [&str; 6] = ["V32B", "V22B", "B212", "V21", "V23C", "V26T"];
 /// How long each offer is held for an answer, in seconds. A V.22bis caller
 /// answers unscrambled ones after 155 ms of them; a Bell caller answers 2225
-/// Hz within a second; V.32's AA comes within a second of AC.
+/// Hz within a second; V.32's AA comes within a second of AC. A V.23 caller
+/// answers the forward mark within half a second, and a V.26 ter caller the
+/// rate pattern within one.
 pub const OFFER_FOR: f64 = 3.0;
 
 #[cfg(test)]
@@ -169,6 +180,7 @@ mod tests {
         assert_eq!(hears(2250.0, 0.5), Some(Answer::V22bis));
         assert_eq!(hears(2225.0, 0.5), Some(Answer::Bell));
         assert_eq!(hears(1650.0, 0.5), Some(Answer::V21));
+        assert_eq!(hears(1300.0, 0.5), Some(Answer::V23));
         assert_eq!(hears(2100.0, 3.0), None, "ANS is not an answer of these");
         assert_eq!(hears(1800.0, 3.0), None);
         assert_eq!(hears(2225.0, 0.2), None, "too short to believe");
@@ -197,6 +209,20 @@ mod tests {
             heard = ear.feed_for(0.3 * (std::f64::consts::TAU * 2250.0 * k as f64 / FS).sin(), BLOCKS_HELD_OVER_AA);
         }
         assert_eq!(heard, Some(Answer::V22bis));
+    }
+
+    #[test]
+    fn v8_bis_initiating_tones_are_not_a_v23_answer() {
+        // V.8 bis's initiating pair is 1375 and 2002 Hz: 75 Hz from 1300,
+        // in the Goertzel filter's null, and half the energy each.
+        let mut ear = Ear::new(FS);
+        let mut heard = None;
+        for k in 0..FS as usize {
+            let t = k as f64 / FS;
+            let x = 0.2 * (std::f64::consts::TAU * 1375.0 * t).sin() + 0.2 * (std::f64::consts::TAU * 2002.0 * t).sin();
+            heard = ear.feed(x);
+        }
+        assert_eq!(heard, None);
     }
 
     #[test]

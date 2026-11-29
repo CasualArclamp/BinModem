@@ -382,10 +382,10 @@ fn modulation_selection_accepts_what_it_advertises() {
 #[test]
 fn a_modulation_that_is_not_offered_is_refused() {
     // Accepting one and then using something else is how a terminal ends up
-    // believing a connection is something it is not. V23 and V26 are simply
-    // not implemented at all.
+    // believing a connection is something it is not. V23 is no name of V.250
+    // Table 13's -- it has V23C and V23S -- and V27TC is not implemented.
     let mut it = quiet_dce();
-    for refused in ["V23", "V26"] {
+    for refused in ["V23", "V27TC"] {
         let (out, actions) = send(&mut it, &format!("AT+MS={refused}{CR}"));
         assert!(out.contains("ERROR"), "+MS={refused} answered {out:?}");
         assert!(actions.is_empty());
@@ -396,10 +396,27 @@ fn a_modulation_that_is_not_offered_is_refused() {
     // V.90 with V.92's phase 2, which is built, and PCM upstream, which Data
     // mode does not reach yet: it is offered because the exchange it names is
     // real.
-    for offered in ["B103", "B212", "B202", "V21", "V22B", "V32", "V34", "V90", "V92"] {
+    for offered in ["B103", "B212", "B202", "V21", "V22B", "V23C", "V23S", "V26", "V26ALTB", "V26B", "V26T", "V32", "V34", "V90", "V92"] {
         let (out, _) = send(&mut it, &format!("AT+MS={offered}{CR}"));
         assert!(out.contains("OK"), "+MS={offered} answered {out:?}");
     }
+}
+
+#[test]
+fn the_receive_rates_select_a_direction_of_v23() {
+    // V.250 6.4.1: <min_rx_rate> and <max_rx_rate> "can be used to select
+    // either direction for asymmetric modulations like ITU-T Rec. V.23 with
+    // constant carrier".
+    let mut it = quiet_dce();
+    let (_, actions) = send(&mut it, &format!("AT+MS=V23C,0,0,1200,0,75{CR}"));
+    let Some(Action::SelectModulation(m)) = actions.first() else {
+        panic!("no action from +MS: {actions:?}");
+    };
+    assert_eq!((m.max_rate, m.max_rx_rate), (1200, 75));
+    let (out, _) = send(&mut it, &format!("AT+MS?{CR}"));
+    assert!(out.contains("+MS: V23C,0,0,1200,0,75"), "read back {out:?}");
+    let (out, _) = send(&mut it, &format!("AT+MS=V23C,0,0,0,1200,75{CR}"));
+    assert!(out.contains("ERROR"), "a receive range upside down: {out:?}");
 }
 
 #[test]
@@ -443,14 +460,59 @@ fn error_control_selection_follows_table_20() {
 }
 
 #[test]
-fn the_alternative_protocol_is_refused_rather_than_pretended_at() {
-    // Table 20 value 4 is the alternative protocol, meaning MNP, which this
-    // DCE does not implement. Accepting it would have a terminal expect a
-    // protocol that never appears.
+fn the_alternative_protocol_is_mnp_and_is_accepted() {
+    // Table 20 value 4 is the alternative protocol: MNP, V.42 Annex A of the
+    // 10/96 edition.
     let mut it = quiet_dce();
-    let (out, actions) = send(&mut it, &format!("AT+ES=4{CR}"));
-    assert!(out.contains("ERROR"), "+ES=4 answered {out:?}");
-    assert!(actions.is_empty());
+    let (out, actions) = send(&mut it, &format!("AT+ES=4,4,6{CR}"));
+    assert!(out.contains("OK"), "+ES=4 answered {out:?}");
+    assert_eq!(actions.len(), 1);
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Only);
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Only);
+    let (out, _) = send(&mut it, &format!("AT+ES?{CR}"));
+    assert!(out.contains("+ES: 4,4,6"), "{out:?}");
+    let (out, _) = send(&mut it, &format!("AT+ES=5{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+}
+
+#[test]
+fn the_default_is_lapm_or_nothing_and_backslash_n3_adds_mnp() {
+    let mut it = quiet_dce();
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Never);
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Never);
+    let (out, _) = send(&mut it, &format!("AT\\N3{CR}"));
+    assert!(out.contains("OK"), "{out:?}");
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Fallback);
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Fallback);
+    send(&mut it, &format!("AT\\N4{CR}"));
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Never);
+    assert!(it.error_control.required());
+    send(&mut it, &format!("AT&Q5{CR}"));
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Fallback);
+    send(&mut it, &format!("AT&Q0{CR}"));
+    assert!(!it.error_control.wanted());
+    let (out, _) = send(&mut it, &format!("AT&Q2{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+    let (out, _) = send(&mut it, &format!("AT\\N9{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+}
+
+#[test]
+fn percent_c_picks_mnp5_and_v42bis() {
+    let mut it = quiet_dce();
+    assert!(it.mnp5 && it.compression.wanted());
+    send(&mut it, &format!("AT%C0{CR}"));
+    assert!(!it.mnp5 && !it.compression.wanted());
+    send(&mut it, &format!("AT%C1{CR}"));
+    assert!(it.mnp5 && !it.compression.wanted());
+    send(&mut it, &format!("AT%C2{CR}"));
+    assert!(!it.mnp5 && it.compression.wanted());
+    send(&mut it, &format!("AT%C3{CR}"));
+    assert!(it.mnp5 && it.compression.wanted());
+    let (out, _) = send(&mut it, &format!("AT%C4{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+    send(&mut it, &format!("AT%C0\\N3&F{CR}"));
+    assert!(it.mnp5 && !it.error_control.alternative);
 }
 
 #[test]
@@ -672,4 +734,59 @@ fn factory_defaults_reset_everything_the_table_says_they_do() {
     assert!(!it.config.report_error_control);
     assert!(!it.config.report_compression);
     assert_eq!(it.config.x, 4);
+}
+
+#[test]
+fn the_hold_parameters_read_back_their_defaults() {
+    // V.250 6.8.2: +PMH defaults to 0, which enables hold. 6.8.3 gives +PMHT
+    // no default; this DCE refuses until told otherwise.
+    let mut it = quiet_dce();
+    assert_eq!(send(&mut it, "AT+PMH?\r").0, "\r\n+PMH: 0\r\n\r\nOK\r\n");
+    assert_eq!(send(&mut it, "AT+PMHT?\r").0, "\r\n+PMHT: 0\r\n\r\nOK\r\n");
+}
+
+#[test]
+fn the_hold_test_replies_list_what_is_accepted() {
+    let mut it = quiet_dce();
+    assert_eq!(send(&mut it, "AT+PMH=?\r").0, "\r\n+PMH: (0,1)\r\n\r\nOK\r\n");
+    assert_eq!(send(&mut it, "AT+PMHT=?\r").0, "\r\n+PMHT: (0-13)\r\n\r\nOK\r\n");
+    for n in 0..=13 {
+        assert_eq!(send(&mut it, &format!("AT+PMHT={n}\r")).0, "\r\nOK\r\n", "{n}");
+        assert_eq!(it.config.moh_timeout, n);
+    }
+    assert_eq!(send(&mut it, "AT+PMHT=14\r").0, "\r\nERROR\r\n");
+    assert_eq!(it.config.moh_timeout, 13, "a refused value changes nothing");
+    assert_eq!(send(&mut it, "AT+PMH=2\r").0, "\r\nERROR\r\n");
+    assert_eq!(send(&mut it, "AT+PMH=1\r").0, "\r\nOK\r\n");
+    assert!(it.config.moh_disabled);
+}
+
+#[test]
+fn pmhr_and_pmhf_parse_as_actions_whose_result_comes_later() {
+    let mut it = quiet_dce();
+    let (out, actions) = send(&mut it, "AT+PMHR\r");
+    assert_eq!(out, "", "the modem answers +PMHR once the far end has");
+    assert_eq!(actions, vec![Action::RequestHold]);
+    let (out, actions) = send(&mut it, "AT+PMHF\r");
+    assert_eq!(out, "");
+    assert_eq!(actions, vec![Action::HookFlash]);
+}
+
+#[test]
+fn pmhr_is_an_error_while_hold_is_disabled() {
+    // 6.8.4: ERROR "if MOH is disabled".
+    let mut it = quiet_dce();
+    send(&mut it, "AT+PMH=1\r");
+    let (out, actions) = send(&mut it, "AT+PMHR\r");
+    assert_eq!(out, "\r\nERROR\r\n");
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn and_f_restores_the_hold_defaults() {
+    let mut it = quiet_dce();
+    send(&mut it, "AT+PMH=1;+PMHT=5\r");
+    send(&mut it, "AT&F\r");
+    assert!(!it.config.moh_disabled);
+    assert_eq!(it.config.moh_timeout, 0);
 }

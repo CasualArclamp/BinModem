@@ -30,9 +30,16 @@ use datapump::bell212;
 use datapump::hst;
 use datapump::v21;
 use datapump::v22bis;
+use datapump::v23;
+use datapump::v26;
 use datapump::v32;
+use datapump::v33;
 use datapump::v34;
 use datapump::v90;
+pub use datapump::v92::hold;
+
+use datapump::v91;
+use datapump::x2;
 pub use datapump::v92::memo::Recognized;
 pub mod bbs;
 mod automode;
@@ -63,6 +70,9 @@ const X2_REGISTER: u8 = 70;
 
 /// The S-register that enables the V.34 auxiliary channel in this end's MP.
 const V34_AUXILIARY_REGISTER: u8 = 75;
+
+/// The S-register that lets a V.34 call act on the far end's link reports.
+const V34_AUTOMATIC_REGISTER: u8 = 76;
 
 fn v92_pcm_upstream_wanted() -> bool {
     match std::env::var("BINMODEM_V92_PCM_UP") {
@@ -215,6 +225,14 @@ enum Pump {
     Bell212(Box<bell212::Modem>),
     /// Bell 202: 1200 bit/s FSK on one band, the two ends taking turns.
     Bell202(Box<bell202::Modem>),
+    /// V.23: 1200 or 600 bit/s FSK one way and 75 bit/s back, or the
+    /// forward channel both ways, one end at a time.
+    V23(Box<v23::Modem>),
+    /// V.26 on four wires, or V.26 bis half duplex: four-phase DPSK at
+    /// 1200 baud on 1800 Hz.
+    V26(Box<v26::Modem>),
+    /// V.26 ter: the same signal both ways at once, by echo cancellation.
+    V26ter(Box<v26::ter::Modem>),
     /// V.34: the line probed and ranged in phase 2, both receivers trained
     /// and data mode's parameters exchanged in phases 3 and 4, and data after.
     V34(Box<v34::startup::Modem>),
@@ -225,6 +243,14 @@ enum Pump {
     /// V.90's digital modem, answering: codewords downstream at exactly the
     /// levels the far end's encoder turns back into them, and V.34 upstream.
     V90Server(Box<v90::server::Line>),
+    /// V.33: 14 400 or 12 000 on a four-wire leased circuit, each end
+    /// sending all the time, with no echo canceller and no answer tone.
+    V33(Box<v33::Modem>),
+    /// U.S. Robotics x2's client, calling: V.34's phase 2, then x2 if the
+    /// server's INFO0a says it is an x2 server, and V.34 to the end if not.
+    X2(Box<x2::analogue::Line>),
+    /// V.91: codewords both ways, both ends on a digital path.
+    V91(Box<v91::line::Line>),
 }
 
 impl Pump {
@@ -235,6 +261,8 @@ impl Pump {
             Self::V32(m) => Self::V32(Box::new(m.past_answer_tone())),
             Self::V22bis(m) => Self::V22bis(Box::new(m.past_answer_tone())),
             Self::Bell212(m) => Self::Bell212(Box::new(m.past_billing())),
+            Self::V23(m) => Self::V23(Box::new(m.past_answer_tone())),
+            Self::V26ter(m) => Self::V26ter(Box::new(m.past_answer_tone())),
             other => other,
         }
     }
@@ -246,7 +274,12 @@ impl Pump {
             Self::V32(m) => !matches!(m.phase(), "answer tone" | "AC" | "AC (retrain)"),
             Self::V22bis(m) => !matches!(m.phase(), "answer tone" | "unscrambled ones"),
             Self::Bell212(m) => !matches!(m.phase(), "billing delay" | "answer tone"),
-            Self::Bell103(m) => m.carrier(),
+            // The caller's carrier at mark, not only its carrier: on two
+            // wires this end's own 1650 Hz comes back, and a little of it
+            // reaches the 980 and 1180 Hz band. It reads far off mark there.
+            Self::Bell103(m) => m.carrier() && m.level() > 0.5,
+            Self::V23(m) => m.heard_caller(),
+            Self::V26ter(m) => m.heard_caller(),
             _ => true,
         }
     }
@@ -258,9 +291,15 @@ impl Pump {
             Self::Bell103(m) => m.step(line),
             Self::Bell212(m) => m.step(line),
             Self::Bell202(m) => m.step(line),
+            Self::V23(m) => m.step(line),
+            Self::V26(m) => m.step(line),
+            Self::V26ter(m) => m.step(line),
             Self::V34(m) => m.step(line),
             Self::V90(m) => m.step(line),
             Self::V90Server(m) => m.step(line),
+            Self::V33(m) => m.step(line),
+            Self::X2(m) => m.step(line),
+            Self::V91(m) => m.step(line),
         }
     }
 
@@ -295,6 +334,23 @@ impl Pump {
                 bell202::Status::Connected(rate) => Progress::both_ways(rate),
                 bell202::Status::Failed => Progress::Failed,
             },
+            // V.23 is the other modulation here whose rates differ each way:
+            // 1200 or 600 forward and 75 back.
+            Self::V23(m) => match m.status() {
+                v23::Status::Negotiating => Progress::Negotiating,
+                v23::Status::Connected { receive, transmit } => Progress::Connected { receive, transmit },
+                v23::Status::Failed => Progress::Failed,
+            },
+            Self::V26(m) => match m.status() {
+                v26::Status::Negotiating => Progress::Negotiating,
+                v26::Status::Connected(rate) => Progress::both_ways(rate),
+                v26::Status::Failed => Progress::Failed,
+            },
+            Self::V26ter(m) => match m.status() {
+                v26::Status::Negotiating => Progress::Negotiating,
+                v26::Status::Connected(rate) => Progress::both_ways(rate),
+                v26::Status::Failed => Progress::Failed,
+            },
             // Rates can differ each way, and V.34 is the one modulation here
             // where they do: each end asks for what it can receive (MP, 10.1.3),
             // so a line that is worse one way round settles two rates.
@@ -322,6 +378,24 @@ impl Pump {
                 v90::startup::Status::Retraining => Progress::Retraining,
                 v90::startup::Status::ClearedDown | v90::startup::Status::Failed(_) => Progress::Failed,
             },
+            Self::V33(m) => match m.status() {
+                v33::Status::Negotiating => Progress::Negotiating,
+                v33::Status::Connected(rate) => Progress::both_ways(rate),
+                v33::Status::Retraining => Progress::Retraining,
+                v33::Status::Failed => Progress::Failed,
+            },
+            Self::X2(m) => match m.status() {
+                x2::analogue::LineStatus::Running => Progress::Negotiating,
+                x2::analogue::LineStatus::Connected { receive, transmit } => Progress::Connected { receive, transmit },
+                x2::analogue::LineStatus::Retraining => Progress::Retraining,
+                x2::analogue::LineStatus::Failed(_) => Progress::Failed,
+            },
+            Self::V91(m) => match m.status() {
+                v91::modem::Status::Running => Progress::Negotiating,
+                v91::modem::Status::Connected { receive, transmit, .. } => Progress::Connected { receive, transmit },
+                v91::modem::Status::Retraining => Progress::Retraining,
+                v91::modem::Status::ClearedDown | v91::modem::Status::Failed(_) => Progress::Failed,
+            },
         }
     }
 
@@ -336,8 +410,12 @@ impl Pump {
             Self::V34(m) => m.phase2().round_trip().map(|s| (s * 1000.0).round() as u32),
             Self::V90(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
             Self::V90Server(m) => m.modem().round_trip().map(|s| (s * 1000.0).round() as u32),
+            Self::X2(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
+            Self::V91(_) => None,
             Self::V22bis(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
-            Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) => None,
+            // A leased circuit has no round trip that anything measures.
+            Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) | Self::V33(_) => None,
+            Self::V23(_) | Self::V26(_) | Self::V26ter(_) => None,
         }
     }
 
@@ -354,9 +432,15 @@ impl Pump {
             Self::Bell103(m) => m.carrier(),
             Self::Bell212(m) => m.carrier(),
             Self::Bell202(m) => m.carrier(),
+            Self::V23(m) => m.carrier(),
+            Self::V26(m) => m.carrier(),
+            Self::V26ter(m) => m.carrier(),
             Self::V34(m) => m.carrier(),
             Self::V90(m) => m.carrier(),
             Self::V90Server(m) => m.modem().carrier(),
+            Self::V33(m) => m.carrier(),
+            Self::X2(m) => m.carrier(),
+            Self::V91(m) => !matches!(m.status(), v91::modem::Status::Failed(_) | v91::modem::Status::ClearedDown),
         }
     }
 
@@ -367,9 +451,15 @@ impl Pump {
             Self::Bell103(m) => m.take_bits(),
             Self::Bell212(m) => m.take_bits(),
             Self::Bell202(m) => m.take_bits(),
+            Self::V23(m) => m.take_bits(),
+            Self::V26(m) => m.take_bits(),
+            Self::V26ter(m) => m.take_bits(),
             Self::V34(m) => m.take_bits(),
             Self::V90(m) => m.take_bits(),
             Self::V90Server(m) => m.modem_mut().take_bits(),
+            Self::V33(m) => m.take_bits(),
+            Self::X2(m) => m.take_bits(),
+            Self::V91(m) => m.modem_mut().take_bits(),
         }
     }
 
@@ -380,9 +470,15 @@ impl Pump {
             Self::Bell103(m) => m.send_bits(bits),
             Self::Bell212(m) => m.send_bits(bits),
             Self::Bell202(m) => m.send_bits(bits),
+            Self::V23(m) => m.send_bits(bits),
+            Self::V26(m) => m.send_bits(bits),
+            Self::V26ter(m) => m.send_bits(bits),
             Self::V34(m) => m.send_bits(bits),
             Self::V90(m) => m.send_bits(bits),
             Self::V90Server(m) => m.modem_mut().send_bits(bits),
+            Self::V33(m) => m.send_bits(bits),
+            Self::X2(m) => m.send_bits(bits),
+            Self::V91(m) => m.modem_mut().send_bits(bits),
         }
     }
 
@@ -397,7 +493,17 @@ impl Pump {
             Self::V34(m) => m.accepts_bits(),
             Self::V90(m) => m.accepts_bits(),
             Self::V90Server(m) => m.modem().accepts_bits(),
-            Self::V22bis(_) | Self::V32(_) | Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) => true,
+            Self::X2(m) => m.accepts_bits(),
+            Self::V91(m) => m.modem().connected(),
+            Self::V22bis(_)
+            | Self::V32(_)
+            | Self::Bell103(_)
+            | Self::Bell212(_)
+            | Self::Bell202(_)
+            | Self::V23(_)
+            | Self::V26(_)
+            | Self::V26ter(_)
+            | Self::V33(_) => true,
         }
     }
 
@@ -433,9 +539,15 @@ impl Pump {
             Self::Bell103(m) => m.pending_bits(),
             Self::Bell212(m) => m.pending_bits(),
             Self::Bell202(m) => m.pending_bits(),
+            Self::V23(m) => m.pending_bits(),
+            Self::V26(m) => m.pending_bits(),
+            Self::V26ter(m) => m.pending_bits(),
             Self::V34(m) => m.pending_bits(),
             Self::V90(m) => m.pending_bits(),
             Self::V90Server(m) => m.modem().pending_bits(),
+            Self::V33(m) => m.pending_bits(),
+            Self::X2(m) => m.pending_bits(),
+            Self::V91(m) => m.modem().pending_bits(),
         }
     }
 
@@ -455,8 +567,13 @@ impl Pump {
             Self::V90(m) => m.v34().constellation_point(),
             // Upstream is V.34's, and that is what this end reads.
             Self::V90Server(m) => m.modem().constellation_point(),
+            Self::X2(m) => m.v34().and_then(|v| v.constellation_point()),
+            Self::V91(_) => None,
             Self::Bell212(m) => m.constellation_point(),
-            Self::Bell103(_) | Self::Bell202(_) => None,
+            Self::V33(m) => Some(m.constellation_point()),
+            Self::V26(m) => Some(m.constellation_point()),
+            Self::V26ter(m) => Some(m.constellation_point()),
+            Self::Bell103(_) | Self::Bell202(_) | Self::V23(_) => None,
         }
     }
 
@@ -467,6 +584,7 @@ impl Pump {
             Self::Bell103(m) => Some(m.level()),
             Self::Bell212(m) => m.level(),
             Self::Bell202(m) => Some(m.level()),
+            Self::V23(m) => Some(m.level()),
             _ => None,
         }
     }
@@ -477,6 +595,7 @@ impl Pump {
             Self::Bell103(m) => Some(m.framing_errors()),
             Self::Bell212(m) => m.framing_errors(),
             Self::Bell202(m) => Some(m.framing_errors()),
+            Self::V23(m) => Some(m.framing_errors()),
             // The synchronous pumps hand up a bit stream and have no idea
             // where a character begins, so the framing is done above them and
             // the count belongs there.
@@ -490,6 +609,7 @@ impl Pump {
             Self::Bell103(m) => m.take_symbol(),
             Self::Bell212(m) => m.take_symbol(),
             Self::Bell202(m) => m.take_symbol(),
+            Self::V23(m) => m.take_symbol(),
             _ => None,
         }
     }
@@ -501,10 +621,13 @@ impl Pump {
             Self::V22bis(m) => Some(m.residual_error()),
             Self::Bell212(m) => m.residual_error(),
             Self::V32(m) => Some(m.residual_error()),
+            Self::V33(m) => Some(m.residual_error()),
             // V.34 keeps its error as a power in decibels; as a distance it
             // is the root of that.
             Self::V34(m) => m.snr_db().map(|db| 10f64.powf(-db / 20.0)),
-            Self::Bell103(_) | Self::Bell202(_) | Self::V90(_) | Self::V90Server(_) => None,
+            Self::V26(m) => Some(m.residual_error()),
+            Self::V26ter(m) => Some(m.residual_error()),
+            Self::Bell103(_) | Self::Bell202(_) | Self::V23(_) | Self::V90(_) | Self::V90Server(_) | Self::X2(_) | Self::V91(_) => None,
         }
     }
 
@@ -521,13 +644,19 @@ impl Pump {
     fn reception(&self) -> Option<f64> {
         match self {
             Self::V32(m) => Some(m.residual_error() / m.point_spacing()),
+            Self::V33(m) => Some(m.residual_error() / m.point_spacing()),
             Self::V22bis(_)
             | Self::Bell103(_)
             | Self::Bell212(_)
             | Self::Bell202(_)
+            | Self::V23(_)
+            | Self::V26(_)
+            | Self::V26ter(_)
             | Self::V34(_)
             | Self::V90(_)
-            | Self::V90Server(_) => None,
+            | Self::V90Server(_)
+            | Self::X2(_)
+            | Self::V91(_) => None,
         }
     }
 
@@ -547,7 +676,8 @@ impl Pump {
                 }
                 _ => 4,
             },
-            Self::Bell103(_) | Self::Bell202(_) => 2,
+            Self::Bell103(_) | Self::Bell202(_) | Self::V23(_) => 2,
+            Self::V26(_) | Self::V26ter(_) => 4,
             Self::Bell212(m) if m.is_bell103() => 2,
             Self::Bell212(_) => 4,
             // Phase 3's TRN and J are four points, phase 4 is sixteen, and
@@ -556,13 +686,16 @@ impl Pump {
             Self::V90(m) if m.is_v90() => m.points(),
             Self::V90(m) => m.v34().constellation_size().unwrap_or(2),
             Self::V90Server(m) => m.modem().constellation_size().unwrap_or(2),
+            Self::V33(m) => m.constellation_size(),
+            Self::X2(m) => m.v34().and_then(|v| v.constellation_size()).unwrap_or(2),
+            Self::V91(_) => 2,
         }
     }
 
     /// Short name for the signal shape, as a faceplate would print it.
     fn shape(&self) -> &'static str {
         match self {
-            Self::V22bis(_) | Self::V32(_) => match self.states() {
+            Self::V22bis(_) | Self::V32(_) | Self::V33(_) => match self.states() {
                 // A trellis code carries one bit fewer than its alphabet
                 // suggests; the extra one is the encoder's, so the name says
                 // coded rather than a larger alphabet.
@@ -578,7 +711,8 @@ impl Pump {
                 },
                 _ => "4PSK",
             },
-            Self::Bell103(_) | Self::Bell202(_) => "2FSK",
+            Self::Bell103(_) | Self::Bell202(_) | Self::V23(_) => "2FSK",
+            Self::V26(_) | Self::V26ter(_) => "DPSK",
             Self::Bell212(m) if m.is_bell103() => "2FSK",
             Self::Bell212(_) => "4PSK",
             Self::V34(m) => match m.constellation_size() {
@@ -596,6 +730,14 @@ impl Pump {
             },
             // V.92's upstream is PCM too, and is drawn the same way.
             Self::V90Server(m) if m.modem().is_v92() => "PCM",
+            Self::X2(m) if m.is_x2() => "PCM",
+            Self::X2(m) => match m.v34().and_then(|v| v.constellation_size()) {
+                Some(4) => "4PSK",
+                Some(16) => "16QAM",
+                Some(_) => "QAM",
+                None => "DPSK",
+            },
+            Self::V91(_) => "PCM",
             Self::V90Server(m) => match m.modem().constellation_size() {
                 Some(4) => "4PSK",
                 Some(16) => "16QAM",
@@ -619,6 +761,9 @@ impl Pump {
             Self::Bell103(m) => m.standard(),
             Self::Bell212(m) => m.standard(),
             Self::Bell202(_) => "Bell 202",
+            Self::V23(_) => "V.23",
+            Self::V26(m) => m.plan().name(),
+            Self::V26ter(_) => "V.26 ter",
             Self::V34(_) => "V.34",
             // V.92 once PCM is going up as well as down (9.5, 9.6); V.90
             // until phase 2 says the far end is not a server.
@@ -630,6 +775,10 @@ impl Pump {
             Self::V90Server(m) if m.modem().is_v92() => "V.92",
             Self::V90Server(m) if m.modem().is_v90() || m.modem().v34().training().is_none() => "V.90",
             Self::V90Server(_) => "V.34",
+            Self::V33(_) => "V.33",
+            Self::X2(m) if m.is_x2() || m.v34().is_some_and(|v| v.training().is_none()) => "x2",
+            Self::X2(_) => "V.34",
+            Self::V91(_) => "V.91",
         }
     }
 
@@ -642,9 +791,58 @@ impl Pump {
             Self::Bell103(m) => m.line_phase(),
             Self::Bell212(m) => m.phase(),
             Self::Bell202(m) => m.phase(),
+            Self::V23(m) => m.phase(),
+            Self::V26(m) => m.phase(),
+            Self::V26ter(m) => m.phase(),
             Self::V34(m) => m.phase(),
             Self::V90(m) => m.phase(),
             Self::V90Server(m) => m.phase(),
+            Self::V33(m) => m.phase(),
+            Self::X2(m) => m.phase(),
+            Self::V91(m) => m.phase(),
+        }
+    }
+
+    /// Ask the far end to hold the call (V.92 9.10.2.1). Only a V.92 call in
+    /// data mode can be; false for anything else.
+    fn request_hold(&mut self, request: hold::Request) -> bool {
+        match self {
+            Self::V90(m) => m.request_hold(request),
+            Self::V90Server(m) => m.modem_mut().request_hold(request),
+            _ => false,
+        }
+    }
+
+    /// Bring back a call this end put on hold. False if it is not away.
+    fn resume_hold(&mut self) -> bool {
+        match self {
+            Self::V90(m) => m.resume_hold(),
+            Self::V90Server(m) => m.modem_mut().resume_hold(),
+            _ => false,
+        }
+    }
+
+    fn set_hold_policy(&mut self, policy: hold::Policy) {
+        match self {
+            Self::V90(m) => m.set_hold_policy(policy),
+            Self::V90Server(m) => m.modem_mut().set_hold_policy(policy),
+            _ => {}
+        }
+    }
+
+    fn hold_status(&self) -> Option<hold::Status> {
+        match self {
+            Self::V90(m) => m.hold_status(),
+            Self::V90Server(m) => m.modem().hold_status(),
+            _ => None,
+        }
+    }
+
+    fn take_hold_events(&mut self) -> Vec<hold::Event> {
+        match self {
+            Self::V90(m) => m.take_hold_events(),
+            Self::V90Server(m) => m.modem_mut().take_hold_events(),
+            _ => Vec::new(),
         }
     }
 
@@ -654,10 +852,29 @@ impl Pump {
     /// this is asked in `advance_handshake`).
     fn framed(&self) -> bool {
         match self {
-            Self::Bell103(_) | Self::Bell202(_) => true,
+            Self::Bell103(_) | Self::Bell202(_) | Self::V23(_) => true,
             Self::Bell212(m) => m.is_bell103(),
             _ => false,
         }
+    }
+
+    /// Whether the two ends take turns on the line: Bell 202, V.23's
+    /// switched carrier and V.26 bis. V.42 over a line that has to be turned
+    /// round for every frame and every acknowledgement is not something
+    /// these modems were asked to carry, so a turn-taking call has no error
+    /// control, as a framed one has none.
+    fn half_duplex(&self) -> bool {
+        match self {
+            Self::Bell202(_) => true,
+            Self::V23(m) => matches!(m.plan(), v23::Plan::HalfDuplex { .. }),
+            Self::V26(m) => matches!(m.plan(), v26::Plan::Bis { .. }),
+            _ => false,
+        }
+    }
+
+    /// Whether this call carries no V.42: framed on the line, or half duplex.
+    fn without_error_control(&self) -> bool {
+        self.framed() || self.half_duplex()
     }
 
     /// The V.34 start-up this pump is running, or the one inside V.90's.
@@ -666,6 +883,7 @@ impl Pump {
             Self::V34(m) => Some(m),
             Self::V90(m) => Some(m.v34()),
             Self::V90Server(m) => Some(m.modem().v34()),
+            Self::X2(m) => m.v34(),
             _ => None,
         }
     }
@@ -1317,6 +1535,8 @@ pub struct Modem {
     declared_lapm: bool,
     /// Whether V.8 settled on this end being V.90's analogue modem.
     pcm_role: Option<PcmRole>,
+    /// Whether V.8's menus made a V.91 pair (6.3/V.8): both ends said b7.
+    v91: bool,
     /// The rate of a connection the terminal has not been told about yet.
     ///
     /// V.250 6.5.5 puts the error control report "before the final result
@@ -1346,6 +1566,9 @@ pub struct Modem {
     hst: Option<hst::call::Call>,
     /// An HST call on its way down after `ATH`: how long its LD has had.
     hst_closing_ms: Option<u32>,
+    /// An `AT+PMHR` whose `+PMHR: <n>` has not been given yet (V.250
+    /// 6.8.4): the far end has not answered the request.
+    pmhr_pending: bool,
 }
 
 impl Modem {
@@ -1411,6 +1634,7 @@ impl Modem {
             recovered: Vec::new(),
             declared_lapm: false,
             pcm_role: None,
+            v91: false,
             announce: None,
             varc: None,
             varc_owed_ms: 0.0,
@@ -1421,6 +1645,7 @@ impl Modem {
             call_refused: None,
             hst: None,
             hst_closing_ms: None,
+            pmhr_pending: false,
         }
     }
 
@@ -1749,6 +1974,7 @@ impl Modem {
             Some(Pump::V90Server(m)) if m.modem().is_v92() => m.modem().constellation_peak().map_or(1.0, |peak| peak as f32),
             // Otherwise the server plots what comes up, which is V.34's.
             Some(Pump::V90Server(m)) => m.modem().constellation_peak().map_or(1.0, |peak| peak.max(1.0) as f32),
+            Some(Pump::V33(m)) if m.constellation_size() > 4 => m.constellation_peak() as f32,
             _ => 1.0,
         }
     }
@@ -1779,6 +2005,7 @@ impl Modem {
                 Some(s) if s.holding() == hst::Holding::Forward => "8DPSK",
                 // The forward channel is V.32bis's trellis code.
                 Some(s) => match s.points() {
+                    256 => "256TCM",
                     128 => "128TCM",
                     64 => "64TCM",
                     32 => "32TCM",
@@ -1823,11 +2050,17 @@ impl Modem {
             Some(p) => p.standard(),
             None => match self.at.modulation.carrier.as_str() {
                 "V34" => "V.34",
+                "V91" => "V.91",
                 "V32B" => "V.32bis",
                 "V32" => "V.32",
                 "B103" => "Bell 103",
                 "B212" => "Bell 212A",
                 "B202" => "Bell 202",
+                "V33" => "V.33",
+                "V23C" | "V23S" => "V.23",
+                "V26" | "V26ALTB" => "V.26",
+                "V26B" => "V.26 bis",
+                "V26T" => "V.26 ter",
                 "V21" => "V.21",
                 _ => "V.22bis",
             },
@@ -1916,6 +2149,27 @@ impl Modem {
         match self.pump.as_ref() {
             Some(Pump::V32(m)) => m.reflection(),
             Some(Pump::V34(m)) => m.reflection(),
+            _ => None,
+        }
+    }
+
+    /// The last sample from the line with this end's echo taken out, on a
+    /// V.32 or V.34 call: what the receiver heard. `None` with no canceller
+    /// running.
+    pub fn echo_cancelled(&self) -> Option<f64> {
+        match self.pump.as_ref() {
+            Some(Pump::V32(m)) => Some(m.echo_cancelled()),
+            Some(Pump::V34(m)) => Some(m.echo_cancelled()),
+            _ => None,
+        }
+    }
+
+    /// What the echo canceller has done with the echo since training, on a
+    /// V.32 or V.34 call.
+    pub fn echo_state(&self) -> Option<datapump::v34::startup::EchoState> {
+        match self.pump.as_ref() {
+            Some(Pump::V32(m)) => Some(m.echo_state()),
+            Some(Pump::V34(m)) => Some(m.echo_state()),
             _ => None,
         }
     }
@@ -2141,6 +2395,18 @@ impl Modem {
                     "Bell 212A: scrambled ones at 1200".to_owned()
                 },
             )),
+            Some(Pump::V23(m)) => rows.push((
+                "line",
+                match m.plan() {
+                    v23::Plan::HalfDuplex { .. } if m.transmitting() => "half duplex, this end sending".to_owned(),
+                    v23::Plan::HalfDuplex { .. } if m.far_carrier() => "half duplex, far end sending".to_owned(),
+                    v23::Plan::HalfDuplex { .. } => "half duplex, quiet".to_owned(),
+                    v23::Plan::Asymmetric { .. } => {
+                        let (receive, transmit) = m.rates();
+                        format!("asymmetric: {receive} in, {transmit} out")
+                    }
+                },
+            )),
             Some(Pump::Bell202(m)) => rows.push((
                 "line",
                 if m.transmitting() {
@@ -2193,6 +2459,8 @@ impl Modem {
                 _ => "establishing",
             },
             Phase::Transparent => "none",
+            Phase::Alternative if ec.is_connected() => "connected",
+            Phase::Alternative => "establishing",
         }
     }
 
@@ -2204,6 +2472,12 @@ impl Modem {
     /// in 65536 through while it does.
     pub fn error_control_detail(&self) -> &'static str {
         match self.ec.as_ref() {
+            Some(ec) if ec.is_connected() && ec.alternative_class().is_some() => match ec.alternative_class() {
+                Some(2) => "MNP 2",
+                Some(3) => "MNP 3",
+                Some(4) => "MNP 4",
+                _ => "MNP 5",
+            },
             Some(ec) if ec.is_connected() => match ec.fcs() {
                 ec::hdlc::Fcs::Bits32 => "V.42, FCS-32",
                 ec::hdlc::Fcs::Bits16 => "V.42, FCS-16",
@@ -2361,21 +2635,52 @@ impl Modem {
     /// Whether this end offers U.S. Robotics x2: S70 set, answering as a
     /// V.90 or V.92 server, on a mu-law line (x2 has no A-law).
     fn serves_x2(&self) -> bool {
-        self.at.regs.get(X2_REGISTER) == Ok(1)
+        self.x2()
             && self.role == Role::Answering
             && self.pcm_end == Role::Answering
             && matches!(self.ordinary_carrier(), "V90" | "V92")
             && !self.network_a_law
     }
 
-    /// Offer x2 from the next call on, or not: S70 (see [`Self::serves_x2`]).
-    pub fn set_x2(&mut self, on: bool) {
-        let _ = self.at.regs.set(X2_REGISTER, u32::from(on));
+    /// Whether this end dials as a U.S. Robotics x2 client: S70 bit 1 set,
+    /// calling with `+MS=V34`, `V90` or `V92`, on a mu-law line. V.8 then
+    /// offers V.34 and no PCM, as a Courier without its V.90 upgrade does,
+    /// and phase 2 sends the x2 marker to a server whose INFO0a shows x2.
+    /// Any other answerer gets V.34.
+    fn dials_x2(&self) -> bool {
+        self.x2_client()
+            && self.role == Role::Calling
+            && matches!(self.ordinary_carrier(), "V34" | "V90" | "V92")
+            && !self.network_a_law
     }
 
-    /// Whether S70 offers x2.
+    /// S70 as a number: bit 0 serves x2, bit 1 dials as an x2 client.
+    fn x2_bits(&self) -> u32 {
+        u32::from(self.at.regs.get(X2_REGISTER).unwrap_or(0))
+    }
+
+    /// Offer x2 from the next call on, or not: S70 bit 0 (see
+    /// [`Self::serves_x2`]). Bit 1 is left as it is.
+    pub fn set_x2(&mut self, on: bool) {
+        let bits = (self.x2_bits() & !1) | u32::from(on);
+        let _ = self.at.regs.set(X2_REGISTER, bits);
+    }
+
+    /// Whether S70 offers x2 as a server.
     pub fn x2(&self) -> bool {
-        self.at.regs.get(X2_REGISTER) == Ok(1)
+        self.x2_bits() & 1 != 0
+    }
+
+    /// Dial as an x2 client from the next call on, or not: S70 bit 1 (see
+    /// [`Self::dials_x2`]). Bit 0 is left as it is.
+    pub fn set_x2_client(&mut self, on: bool) {
+        let bits = (self.x2_bits() & !2) | (u32::from(on) << 1);
+        let _ = self.at.regs.set(X2_REGISTER, bits);
+    }
+
+    /// Whether S70 dials as an x2 client.
+    pub fn x2_client(&self) -> bool {
+        self.x2_bits() & 2 != 0
     }
 
     /// Enable the V.34 auxiliary channel in this end's MP from the next call
@@ -2388,6 +2693,39 @@ impl Modem {
     /// Whether S75 enables the V.34 auxiliary channel.
     pub fn v34_auxiliary_enabled(&self) -> bool {
         self.at.regs.get(V34_AUXILIARY_REGISTER) == Ok(1)
+    }
+
+    /// Let a V.34 call change its own receive rate and transmit level by the
+    /// far end's link reports from the next call on, or not: S76.
+    pub fn set_v34_automatic(&mut self, on: bool) {
+        let _ = self.at.regs.set(V34_AUTOMATIC_REGISTER, u32::from(on));
+    }
+
+    /// This end's last V.34 link report, and the far end's while it comes:
+    /// how each end receives the other (see `datapump::v34::link`).
+    pub fn v34_link_reports(&self) -> Option<(v34::link::LinkReport, Option<v34::link::LinkReport>)> {
+        match self.pump.as_ref() {
+            Some(Pump::V34(m)) => m.link_report().map(|ours| (ours, m.far_report())),
+            _ => None,
+        }
+    }
+
+    /// The automatic actions this V.34 call's link reports have led to, and
+    /// the last.
+    pub fn v34_automatic_actions(&self) -> (u32, Option<v34::training::Action>) {
+        match self.pump.as_ref() {
+            Some(Pump::V34(m)) => m.automatic_actions(),
+            _ => (0, None),
+        }
+    }
+
+    /// The power reduction this V.34 call's transmitter makes now, in dB:
+    /// what phase 2 settled, or a level action since.
+    pub fn v34_transmit_reduction(&self) -> u8 {
+        match self.pump.as_ref() {
+            Some(Pump::V34(m)) => m.training().map_or(0, |t| t.transmit_reduction()),
+            _ => 0,
+        }
     }
 
     /// Whether this V.34 call's data mode carries the auxiliary channel.
@@ -2444,8 +2782,11 @@ impl Modem {
     }
 
     pub fn give_network_levels(&mut self, levels: &[f64]) {
-        if let Some(Pump::V90Server(m)) = self.pump.as_mut() {
-            m.give_exact(levels);
+        match self.pump.as_mut() {
+            Some(Pump::V90Server(m)) => m.give_exact(levels),
+            // V.91 reads nothing but codewords: the network's own levels.
+            Some(Pump::V91(m)) => m.give_exact(levels),
+            _ => {}
         }
     }
 
@@ -2509,6 +2850,11 @@ impl Modem {
                 return out;
             }
         }
+        if let Pump::V91(m) = pump {
+            // Codewords both ways, as V.90's digital modem sends them.
+            m.take_exact(&mut self.network_levels);
+            self.network_exact = true;
+        }
         if let Pump::V90Server(m) = pump {
             // The server's V.92 Phases 3 and 4 tell their steps the same way.
             self.line_notes.extend(m.modem_mut().take_notes());
@@ -2523,6 +2869,7 @@ impl Modem {
                 self.quick = None;
                 self.declared_lapm = false;
                 self.pcm_role = None;
+                self.v91 = false;
                 self.negotiation = self.v8_end().map(v8line::Modem::resuming_at_ansam);
                 return out;
             }
@@ -2531,6 +2878,8 @@ impl Modem {
         if self.offering.is_some() && self.next_offer() {
             return out;
         }
+
+        self.follow_hold();
 
         match self.state {
             State::Handshaking => self.advance_handshake(),
@@ -2866,9 +3215,20 @@ impl Modem {
                     self.handshake_rows = rows;
                 }
             }
+            // Error control's damaged frames, for the V.34 link reports.
+            let damaged = self.ec.as_ref().map_or(0, |ec| ec.damaged_frames());
+            if let Some(Pump::V34(m)) = self.pump.as_mut() {
+                m.set_link_frame_errors(damaged);
+            }
         }
         if self.state == State::Handshaking {
             self.since_dial_ms = self.since_dial_ms.saturating_add(ms);
+        }
+        // `+PMH` and `+PMHT` can change at any time, and the next request is
+        // answered by what they say then.
+        let policy = self.hold_policy();
+        if let Some(pump) = self.pump.as_mut() {
+            pump.set_hold_policy(policy);
         }
         // V.42's clocks stop while the line is being rebuilt under them.
         //
@@ -2918,7 +3278,7 @@ impl Modem {
         // caller its Answerer Detection Pattern, so "answering" counts as a
         // reason on its own.
         let wants_ec = (self.want_error_control || self.role == Role::Answering)
-            && !self.pump.as_ref().is_some_and(Pump::framed);
+            && !self.pump.as_ref().is_some_and(Pump::without_error_control);
         // Announced but no stack yet: the CONNECT went out before the pump
         // reported connected, and returning here would skip the arm below that
         // builds the error-control stack. A V.92 call does exactly that -- its
@@ -3011,7 +3371,7 @@ impl Modem {
                 // apart into characters that were never there. So error
                 // control is off at 300 bit/s -- which is also how anyone ever
                 // dialled a board at 300 bit/s.
-                let framed = self.pump.as_ref().is_some_and(Pump::framed);
+                let framed = self.pump.as_ref().is_some_and(Pump::without_error_control);
                 // An answering modem with error control turned off still owes
                 // the caller an answer. 7.2.1.3 requires the answerer, on
                 // seeing the ODP, to "immediately send one of the Answerer
@@ -3115,6 +3475,18 @@ impl Modem {
                         // ends' proposals, so these are ceilings twice over.
                         stack.offer_dictionary(c.max_dict, c.max_string);
                     }
+                    // V.42's alternative procedure, MNP, where the terminal
+                    // asked for it (V.250 Table 20, `\N`, `&Q`). Last, since
+                    // MNP only starts the call at once in place of V.42.
+                    let when = match self.at.error_control.alternative(answering) {
+                        at::Alternative::Never => ec::stack::AltUse::Never,
+                        at::Alternative::Fallback => ec::stack::AltUse::Fallback,
+                        at::Alternative::Only => ec::stack::AltUse::Only,
+                    };
+                    if when != ec::stack::AltUse::Never && self.want_error_control {
+                        let offer = ec::alt::Offer { class: self.at.mnp_class, mnp5: self.at.mnp5, ..ec::alt::Offer::default() };
+                        stack = stack.with_alternative(when, offer);
+                    }
                     if std::env::var_os("V92_EC_TRACE").is_some() {
                         eprintln!("V92EC created at {:.2}s", self.call_samples as f64 / self.fs);
                     }
@@ -3181,10 +3553,11 @@ impl Modem {
         self.state = State::Data;
         self.escape.reset();
 
-        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A,
-        // which this modem does not do, so the report is between two.
+        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A:
+        // MNP.
         if self.at.config.report_error_control {
-            let kind = if self.error_controlled() { "LAPM" } else { "NONE" };
+            let mnp = self.ec.as_ref().is_some_and(|e| e.alternative_class().is_some());
+            let kind = if mnp { "ALT" } else if self.error_controlled() { "LAPM" } else { "NONE" };
             self.at.emit(ResultCode::Extended(format!("+ER: {kind}")));
         }
         // Table 29/V.250. Both are negotiated as a pair here -- both
@@ -3192,8 +3565,11 @@ impl Modem {
         // arise. It used to say V42B whenever anything was compressing,
         // V.44 included.
         if self.at.config.report_compression {
+            // MNP 5 has no value in Table 29, which leaves "other
+            // compression" out of scope; this one names it as modems did.
             let kind = match self.compression_name() {
                 Some("V.44") => "V44",
+                Some("MNP 5") => "MNP5",
                 Some(_) => "V42B",
                 None => "NONE",
             };
@@ -3247,6 +3623,63 @@ impl Modem {
         }
     }
 
+    /// Tell the terminal and the transcript what modem-on-hold has done.
+    ///
+    /// The requester's DTE gets the result of its `AT+PMHR` (V.250 6.8.4):
+    /// `+PMHR: <n>` with the Table 33 code the far end granted, or 0 for a
+    /// refusal or no answer, then OK. The held end's DTE is told nothing: its
+    /// call is still up, and comes back as a retrain does.
+    fn follow_hold(&mut self) {
+        let Some(pump) = self.pump.as_mut() else { return };
+        let events = pump.take_hold_events();
+        let gone = pump.hold_status().is_none();
+        for event in events {
+            self.line_notes.push(format!("V.92 hold: {event:?}"));
+            let code = match event {
+                hold::Event::Granted(t1) => Some(t1.code()),
+                hold::Event::Refused => Some(0),
+                _ => None,
+            };
+            if let Some(code) = code
+                && self.pmhr_pending
+            {
+                self.pmhr_pending = false;
+                self.at.emit(ResultCode::Extended(format!("+PMHR: {code}")));
+                self.at.emit(ResultCode::Ok);
+            }
+        }
+        if self.pmhr_pending && gone {
+            // The request went unanswered and the call is retraining.
+            self.pmhr_pending = false;
+            self.at.emit(ResultCode::Extended("+PMHR: 0".to_owned()));
+            self.at.emit(ResultCode::Ok);
+        }
+    }
+
+    /// What this end does with a far end's hold request: `+PMH` and `+PMHT`
+    /// (V.250 6.8.2, 6.8.3). Disabled, a request is still answered, with
+    /// MHnack (V.92 9.10).
+    fn hold_policy(&self) -> hold::Policy {
+        if self.at.config.moh_disabled {
+            hold::Policy::from_pmht(0)
+        } else {
+            hold::Policy::from_pmht(self.at.config.moh_timeout)
+        }
+    }
+
+    /// Where V.92 modem-on-hold stands on this call, in words, or None with
+    /// no transaction: for a window's status line.
+    pub fn hold_state(&self) -> Option<&'static str> {
+        Some(match self.pump.as_ref()?.hold_status()? {
+            hold::Status::Running => "hold: asking or answering",
+            hold::Status::Away(_) => "on hold (this end away)",
+            hold::Status::Holding(_) => "on hold (holding the far end)",
+            hold::Status::AnsweringReconnect => "hold refused: fast reconnect",
+            hold::Status::Done(hold::Outcome::HoldExpired) => "hold ran out",
+            hold::Status::Done(_) => "hold over",
+        })
+    }
+
     /// Whether the line is retraining right now.
     pub fn retraining(&self) -> bool {
         self.retraining
@@ -3264,7 +3697,7 @@ impl Modem {
     /// silence while the TRN1u in front of it trained.
     pub fn exact_levels(&self) -> bool {
         match &self.pump {
-            Some(Pump::V90Server(_)) => true,
+            Some(Pump::V90Server(_) | Pump::V91(_)) => true,
             Some(Pump::V90(m)) => m.is_v92(),
             _ => false,
         }
@@ -3490,6 +3923,7 @@ impl Modem {
             Some(Pump::V34(m)) => m.renegotiations() + m.retrains(),
             Some(Pump::V90(m)) => m.renegotiations() + m.retrains(),
             Some(Pump::V90Server(m)) => m.modem().renegotiations() + m.modem().retrains(),
+            Some(Pump::X2(m)) => m.v34().map_or(0, |v| v.renegotiations() + v.retrains()),
             _ => 0,
         }
     }
@@ -3561,6 +3995,13 @@ impl Modem {
                     }
                 }
             }
+        }
+        // V.42 A.7.2: an LD, or N400 used up, ends an MNP link, and "the
+        // entity shall terminate all protocol procedures and terminate the
+        // physical connection".
+        if self.ec.as_ref().is_some_and(Stack::released) {
+            self.end_call(Ended::CarrierLost);
+            return;
         }
         self.announce_connect();
 
@@ -3675,6 +4116,12 @@ impl Modem {
                 Action::OffHook => {}
                 Action::ReturnOnline => {
                     if self.state == State::OnlineCommand {
+                        // V.250 6.3.7: O0 also "retrain[s] after a hold
+                        // transaction". A call this end put on hold comes
+                        // back by a retrain, and its link with it.
+                        if self.pump.as_mut().is_some_and(Pump::resume_hold) {
+                            self.line_notes.push("V.92 hold: back on line".to_owned());
+                        }
                         self.state = State::Data;
                         self.escape.reset();
                         self.at.emit(ResultCode::Connect);
@@ -3696,6 +4143,32 @@ impl Modem {
                 // already recorded what was asked for.
                 Action::SelectModulation(_) | Action::SelectCompression(_) | Action::SelectV44(_) => {}
                 Action::SelectErrorControl(e) => self.want_error_control = e.wanted(),
+                Action::RequestHold => {
+                    // V.250 6.8.4: ERROR "if the DCE is idle" -- or if this
+                    // call cannot be held: only a V.92 call in data mode can.
+                    let online = matches!(self.state, State::Data | State::OnlineCommand);
+                    let asked = online
+                        && !self.pmhr_pending
+                        && self.pump.as_mut().is_some_and(|p| p.request_hold(hold::Request::Hold));
+                    if asked {
+                        self.pmhr_pending = true;
+                        self.retraining = true;
+                    } else {
+                        self.at.emit(ResultCode::Error);
+                    }
+                }
+                Action::HookFlash => {
+                    // V.250 6.8.6: OK while on hold, ERROR otherwise. A sound
+                    // card has no hook to flash; the line it is wired to is
+                    // somebody else's business.
+                    let away = matches!(self.pump.as_ref().and_then(Pump::hold_status), Some(hold::Status::Away(_)));
+                    if away {
+                        self.line_notes.push("V.92 hold: hook flash (none on this line)".to_owned());
+                        self.at.emit(ResultCode::Ok);
+                    } else {
+                        self.at.emit(ResultCode::Error);
+                    }
+                }
                 Action::ResetProfile(_) | Action::FactoryDefaults(_) => {
                     if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() {
                         self.drop_call();
@@ -3851,6 +4324,7 @@ impl Modem {
         if let Some(negotiation) = self.v8_end() {
             self.pump = None;
             self.pcm_role = None;
+            self.v91 = false;
             self.negotiation = Some(negotiation);
             return;
         }
@@ -3873,7 +4347,10 @@ impl Modem {
             // exchange". Asking costs one octet in a sequence already being
             // sent, and what comes back is a second opinion on the question
             // the detection phase is about to ask over a much worse channel.
-            if self.want_error_control {
+            //
+            // Not from an end that takes MNP only: it would say LAPM and then
+            // not do it, and the far end skips the MNP it would have tried.
+            if self.want_error_control && !self.mnp_only() {
                 negotiation = negotiation.offering_lapm();
             }
             // V.ARC, for a far end that is another of these: a block in the
@@ -3893,7 +4370,8 @@ impl Modem {
             if self.serves_x2() {
                 negotiation = negotiation.offering_x2();
             }
-            if matches!(self.ordinary_carrier(), "V90" | "V92") {
+            // An x2 client offers no PCM: a Courier without V.90 does not.
+            if matches!(self.ordinary_carrier(), "V90" | "V92") && !self.dials_x2() {
                 negotiation = match self.pcm_end {
                     Role::Calling => negotiation.offering_pcm(Pcm::ANALOGUE),
                     Role::Answering => negotiation.offering_pcm_on(
@@ -3902,12 +4380,20 @@ impl Modem {
                     ),
                 };
             }
+            // V.91 from either end: b7 of the PCM category, and the access
+            // category saying the line is digital, which a V.91 modem's is
+            // (Appendix I/V.91). V.34 goes beside it for a far end without
+            // V.91.
+            if self.ordinary_carrier() == "V91" {
+                negotiation = negotiation
+                    .offering_pcm_on(Pcm { v91: true, ..Pcm::default() }, Access { digital: true, ..Access::default() });
+            }
             // V.92's short Phase 1 (9.2). The digital modem answers a QC1a
             // whoever sends it; the analogue modem sends one to a place it
             // has connected to as V.92 before, or to anywhere when told to.
             // A far end that has never heard of it reads the CM behind the
             // QC1a, so asking a stranger costs a fifth of a second.
-            if self.at.modulation.carrier == "V92" && self.quick_connect != QuickConnect::Off {
+            if self.at.modulation.carrier == "V92" && self.quick_connect != QuickConnect::Off && !self.dials_x2() {
                 negotiation = match self.pcm_end {
                     Role::Answering => negotiation.answering_quick(datapump::v92::memo::DEFAULT_LEVEL),
                     Role::Calling => match (self.quick_memo, self.quick_connect) {
@@ -3946,12 +4432,18 @@ impl Modem {
             // without V.34 picks one of those, and the call goes ahead on it.
             // V.90 rides on V.34's bit, with the PCM category beside it, and
             // V.92 on V.90's: there is no separate V.8 code for it.
-            "V34" | "V90" | "V92" => Some(Modulation::V34Duplex),
+            "V34" | "V90" | "V92" | "V91" => Some(Modulation::V34Duplex),
             // V.8 does have a bit for V.21 (Table 4). But this modem's V.21
             // answers with V.25's tone, as a V.21 modem does, rather than
             // ANSam, and nothing after V.8 has been taught to skip it.
             // Nor for the Bell modems: V.8 is for V-series ones.
-            "B103" | "V21" | "B212" | "B202" => None,
+            // Nor for V.33, which has no switched-network start-up at all.
+            "B103" | "V21" | "B212" | "B202" | "V33" => None,
+            // Nor for V.23 and the V.26 family, which have no V.8 codes at
+            // all (Table 4), and nothing after V.8 that would take over from
+            // it. V.250 6.4.1: "there are modulations for which there is no
+            // automatic negotiation defined (e.g. ITU-T Rec. V.26 bis)".
+            "V23C" | "V23S" | "V26" | "V26ALTB" | "V26B" | "V26T" => None,
             _ => Some(Modulation::V22bis),
         }) else {
             return Modulations::NONE;
@@ -4057,6 +4549,12 @@ impl Modem {
         out
     }
 
+    /// Whether this end takes MNP and not LAPM on the call it is placing or
+    /// answering (V.250 Table 20: `<orig_rqst>` 4, `<ans_fbk>` 6).
+    fn mnp_only(&self) -> bool {
+        self.at.error_control.alternative(self.role == Role::Answering) == at::Alternative::Only
+    }
+
     /// What this end tells a V.8 bis far end it can do: the data mode, the
     /// modulations `+MS` allows, and V.42 if error control is wanted.
     fn bis_capabilities(&self) -> v8::bis::Message {
@@ -4067,9 +4565,9 @@ impl Modem {
         let at_least = |names: &[&str]| names.contains(&carrier);
         let data = Data {
             transparent: true,
-            v42: self.want_error_control,
-            v42bis: self.want_error_control && self.at.compression.wanted(),
-            v34: at_least(&["V34", "V90", "V92"]),
+            v42: self.want_error_control && !self.mnp_only(),
+            v42bis: self.want_error_control && !self.mnp_only() && self.at.compression.wanted(),
+            v34: at_least(&["V34", "V90", "V92", "V91"]),
             v32bis: at_least(&["V32B", "V34", "V90", "V92"]),
             v32: at_least(&["V32", "V32B", "V34", "V90", "V92"]),
             v22bis: at_least(&["V22B", "V32", "V32B", "V34", "V90", "V92"]),
@@ -4077,6 +4575,7 @@ impl Modem {
             v90_digital: pcm("V90") && server,
             v92_analogue: pcm("V92") && !server,
             v92_digital: pcm("V92") && server,
+            v91: carrier == "V91",
             ..Data::default()
         };
         let identification = Identification {
@@ -4242,6 +4741,7 @@ impl Modem {
                 }
                 self.far_menu = negotiation.far_menu();
                 self.pcm_role = negotiation.pcm_role();
+                self.v91 = negotiation.v91();
                 // The menu is agreed at the start of V.8's handover silence,
                 // not at its end: what follows has to be listening from the
                 // start and silent until the end (9.2.1.1.1/V.90 conditions
@@ -4328,6 +4828,10 @@ impl Modem {
         let role = self.role;
         let forced = if chosen.is_none() { self.forced_carrier.take() } else { None };
         let carrier = if let Some(forced) = forced { forced.to_owned() } else { match chosen {
+            // Both ends said V.91 in V.8: "operation shall proceed as specified
+            // in ITU-T V.90, V.91, or V.92" (6.3/V.8), and a V.91 pair has no
+            // halves to choose.
+            Some(_) if self.v91 => "V91".to_owned(),
             // V.8's joint menu named a V.90 server for this end to be the
             // analogue half of (9.1.1/V.90).
             // What V.8 agreed is V.34's bit either way; which V.90-family
@@ -4347,6 +4851,8 @@ impl Modem {
             // A caller that offered V.34 and no PCM to a server offering x2:
             // V.34's answer modem, which an x2 client's marker turns into x2.
             Some(Modulation::V34Duplex) if self.serves_x2() => "X2S".to_owned(),
+            // An x2 client calling: V.8 agreed V.34, and phase 2 says the rest.
+            Some(Modulation::V34Duplex) if self.dials_x2() => "X2".to_owned(),
             Some(Modulation::V34Duplex) => "V34".to_owned(),
             // V.8 cannot tell the two apart, so what it agreed does not
             // change which of them was asked for. Anything else -- a far end
@@ -4362,7 +4868,7 @@ impl Modem {
             // whose far end answered with a plain ANS on to V.32bis's own
             // start-up, and so does a V.8 that was turned off.
             _ => match self.ordinary_carrier() {
-                "V34" | "V90" | "V92" => "V32B".to_owned(),
+                "V34" | "V90" | "V92" | "V91" => "V32B".to_owned(),
                 other => other.to_owned(),
             },
         } };
@@ -4375,6 +4881,20 @@ impl Modem {
             }
             "V90S" => Pump::V90Server(Box::new(v90::server::Line::new(self.fs, self.server_info0d(), lead_in))),
             "X2S" => Pump::V90Server(Box::new(v90::server::Line::x2(self.fs, lead_in))),
+            // U.S. Robotics x2's client: V.34's call modem until the server shows
+            // x2, its marker, and x2 from there; V.34 to the end if it does not.
+            "X2" => Pump::X2(Box::new(x2::analogue::Line::new(self.fs))),
+            "V91" => {
+                // Transparent mode is asked for and not insisted on (8.7): a
+                // route that turns an octet over is granted nothing, and the
+                // call goes on in V.90's coding.
+                let settings = v91::modem::Settings {
+                    law: if self.network_a_law { v90::ucode::Law::A } else { v90::ucode::Law::Mu },
+                    transparent: true,
+                    ..v91::modem::Settings::default()
+                };
+                Pump::V91(Box::new(v91::line::Line::new(self.fs, settings, lead_in)))
+            }
             "V92S" => {
                 let pcm_upstream = self.pcm_upstream;
                 // The short phase 2 is asked for along with the short phase
@@ -4432,9 +4952,12 @@ impl Modem {
                     Role::Answering => v34::phase2::Role::Answer,
                 };
                 let mut modem = v34::startup::Modem::new(role, self.fs);
-                if self.v34_auxiliary_enabled() {
-                    modem.set_asks(v34::training::Asks { auxiliary: Some(true), ..modem.asks() });
-                }
+                let asks = v34::training::Asks {
+                    auxiliary: Some(self.v34_auxiliary_enabled()),
+                    automatic: Some(self.at.regs.get(V34_AUTOMATIC_REGISTER) == Ok(1)),
+                    ..modem.asks()
+                };
+                modem.set_asks(asks);
                 Pump::V34(Box::new(modem))
             }
             "V32" | "V32B" => {
@@ -4506,6 +5029,58 @@ impl Modem {
                     Role::Answering => bell103::Role::Answer,
                 };
                 Pump::Bell202(Box::new(bell202::Modem::new(hs_role, self.fs)))
+            }
+            // Both ends of a leased circuit are the same: each starts its
+            // synchronizing signal at once (clause 8/V.33), whichever of D
+            // and A put it on the line. A ceiling under 14 400 is 12 000.
+            "V33" => {
+                let most = if self.rate_range().1 >= 14_400 { v33::Rate::R14400 } else { v33::Rate::R12000 };
+                Pump::V33(Box::new(v33::Modem::new(most, self.fs)))
+            }
+            "V23C" | "V23S" => {
+                let hs_role = match role {
+                    Role::Calling => bell103::Role::Originate,
+                    Role::Answering => bell103::Role::Answer,
+                };
+                let m = &self.at.modulation;
+                let plan = if carrier == "V23S" {
+                    // A ceiling under 1200 asks for mode 1, which is 600.
+                    v23::Plan::HalfDuplex { speed: v23::Speed::at_most(m.max_rate) }
+                } else {
+                    // V.250 6.4.1: the receive rates select the direction.
+                    // With none, the end that calls receives the forward
+                    // channel, as a videotex terminal does.
+                    let rx_limit = if m.max_rx_rate != 0 { m.max_rx_rate } else { m.min_rx_rate };
+                    let receives_forward =
+                        if rx_limit != 0 { f64::from(rx_limit) > v23::BACKWARD_BAUD } else { role == Role::Calling };
+                    let forward_limit = if receives_forward && m.max_rx_rate != 0 { m.max_rx_rate } else { m.max_rate };
+                    v23::Plan::Asymmetric {
+                        speed: v23::Speed::at_most(forward_limit),
+                        caller_receives_forward: (role == Role::Calling) == receives_forward,
+                    }
+                };
+                Pump::V23(Box::new(v23::Modem::new(plan, hs_role, self.fs)))
+            }
+            "V26" | "V26ALTB" | "V26B" => {
+                let hs_role = match role {
+                    Role::Calling => bell103::Role::Originate,
+                    Role::Answering => bell103::Role::Answer,
+                };
+                let plan = match carrier.as_str() {
+                    "V26" => v26::Plan::FourWire(v26::Coding::A),
+                    "V26ALTB" => v26::Plan::FourWire(v26::Coding::B),
+                    // V.26 bis has no negotiation: the rate is what +MS says.
+                    _ => v26::Plan::Bis { rate: if self.rate_range().1 >= 2400 { 2400 } else { 1200 } },
+                };
+                Pump::V26(Box::new(v26::Modem::new(plan, hs_role, self.fs)))
+            }
+            "V26T" => {
+                let hs_role = match role {
+                    Role::Calling => bell103::Role::Originate,
+                    Role::Answering => bell103::Role::Answer,
+                };
+                let ceiling = if self.rate_range().1 >= 2400 { 2400 } else { 1200 };
+                Pump::V26ter(Box::new(v26::ter::Modem::new(hs_role, ceiling, self.fs)))
             }
             _ => {
                 let hs_role = match role {
@@ -4633,6 +5208,7 @@ impl Modem {
         self.quick = None;
         self.declared_lapm = false;
         self.pcm_role = None;
+        self.v91 = false;
         self.negotiation = self.v8_end().map(|n| n.resuming_at_cm(QUICK_RESCUE_PATIENCE + round_trip));
         self.quick_rescue = self.negotiation.is_some();
         if self.negotiation.is_none() {
@@ -4681,9 +5257,9 @@ impl Modem {
         // The original Courier HST of 1986: one forward rate and the slower
         // back channel, which is what it had before 14 400 and 450 came.
         let cfg = if self.at.modulation.carrier == "HST96" {
-            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, ..hst::Config::default() }
+            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, mnp5: self.at.mnp5, ..hst::Config::default() }
         } else {
-            hst::Config { rates, ..hst::Config::default() }
+            hst::Config { rates, mnp5: self.at.mnp5, ..hst::Config::default() }
         };
         self.hst = Some(hst::call::Call::new(self.fs, side, cfg));
     }
@@ -4825,7 +5401,7 @@ impl Modem {
 }
 
 /// The forward rates an HST call may offer, slowest first.
-static HST_RATES: [hst::Rate; 4] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400];
+static HST_RATES: [hst::Rate; 5] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400, hst::Rate::R16800];
 /// How long an HST call may take from going off hook to MNP being up.
 const HST_WAIT_MS: u32 = 60_000;
 /// Octets an HST call holds unacknowledged before it stops taking more from

@@ -553,10 +553,12 @@ impl Direction {
             (Some(call), Some(answer), Some(theirs)) => {
                 let (up, down) = negotiate(&call, &answer);
                 let rate = if self.me == 0 { up } else { down };
+                // The auxiliary channel rides along when both MPs enable it
+                // (8.3, Table 20 bit 50).
                 Framing::new(
                     self.rate,
                     u32::from(rate) * 2400,
-                    false,
+                    call.auxiliary && answer.auxiliary,
                     theirs.expanded_shaping,
                 )
                 .map(|framing| Params {

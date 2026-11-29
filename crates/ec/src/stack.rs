@@ -12,6 +12,7 @@
 //! something is the flag: it keeps the far end's framing synchronised, and its
 //! absence is how a modem notices the connection has gone.
 
+use crate::alt::{Alternative, Offer as AltOffer};
 use crate::detect::{Answer, Answerer, Originator, Outcome};
 use crate::frame::{Address, Frame, Kind, Role};
 use crate::hdlc::{Decoder, Encoder, Fcs};
@@ -177,7 +178,50 @@ pub enum Phase {
     /// connection is perfectly usable and simply has no protection; what runs
     /// over it is not this stack's business.
     Transparent,
+    /// V.42's alternative procedure, Annex A of the 10/96 edition: MNP
+    /// classes 2 to 5 ([`crate::alt`]). Establishing or established.
+    Alternative,
 }
+
+/// When an end uses the alternative procedure.
+///
+/// V.42 7.2.1.2 lets an originator that hears no ADP within T400 "attempt to
+/// detect the presence of an alternative error-correcting capability, such
+/// as that described in Annex A", and 7.2.1.3 has the answerer take "an
+/// alternative procedure protocol frame" as the start of the protocol phase.
+/// V.250 Table 20 names the choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AltUse {
+    /// LAPM or nothing, as before.
+    #[default]
+    Never,
+    /// LAPM first. An originator that hears no ADP sends an LR; an answerer
+    /// that hears no ODP waits for one.
+    Fallback,
+    /// The alternative procedure only (`<orig_rqst>` 4, `<ans_fbk>` 6). The
+    /// originator sends its LR at once; the answerer does not answer an ODP
+    /// and waits for an LR.
+    Only,
+}
+
+/// How long an answerer waits for a link request once it is listening for
+/// one, beyond T400.
+///
+/// Long enough for an originator that ran the detection phase first: its
+/// T400, and then a link request and two retries of it at
+/// [`ALT_CONNECT_MS`]. This implementation's figure; Annex A has none.
+pub const ALT_WAIT_MS: u32 = 4000;
+
+/// T401 in the alternative procedure's establishment phase, which A.7.5.1
+/// puts "in the range 0.5-9 seconds", before the line's round trip is added.
+pub const ALT_CONNECT_MS: u32 = 1000;
+
+/// Link requests an originator sends after its first, with nothing heard,
+/// before it gives up and runs without error control (A.7.2.2).
+pub const ALT_CONNECT_RETRIES: u32 = 3;
+
+/// N400 in the data phase: "The value of N400 shall be 12" (A.7.5.5).
+pub const ALT_N400: u32 = 12;
 
 /// One frame as it crossed the line, for a record of what a call carried.
 ///
@@ -312,6 +356,13 @@ pub struct Stack {
     /// Whether the far end's data mode may begin after this end's, so that
     /// an answerer waits ten T400s for its pattern and not one.
     late_far_end: bool,
+    /// When the alternative procedure may run, and what it offers.
+    alt_use: AltUse,
+    alt_offer: AltOffer,
+    /// The alternative procedure, once it runs.
+    alt: Option<Box<Alternative>>,
+    /// An answerer's time left to wait for a link request.
+    alt_wait_ms: u32,
 }
 
 /// One end of the detection phase (7.2.1). Which one depends on the role.
@@ -501,7 +552,70 @@ impl Stack {
             watch: None,
             suspended: false,
             late_far_end: false,
+            alt_use: AltUse::Never,
+            alt_offer: AltOffer::default(),
+            alt: None,
+            alt_wait_ms: 0,
         }
+    }
+
+    /// Allow V.42's alternative procedure (MNP), and say what it offers.
+    ///
+    /// [`AltUse::Only`] starts it at once: an originator sends its link
+    /// request, and an answerer listens for one and leaves an ODP
+    /// unanswered.
+    pub fn with_alternative(mut self, when: AltUse, offer: AltOffer) -> Self {
+        self.alt_use = when;
+        self.alt_offer = offer;
+        if when == AltUse::Only {
+            self.detect = Detect::Done;
+            self.enter_alternative(Vec::new());
+        }
+        self
+    }
+
+    /// The MNP class running, if the alternative procedure is up: 2 to 5.
+    pub fn alternative_class(&self) -> Option<u8> {
+        self.alt.as_ref().filter(|a| a.is_connected()).and_then(|a| a.class())
+    }
+
+    /// Whether an established alternative link has gone down, which A.7.2
+    /// makes the end of the call: "the entity shall terminate all protocol
+    /// procedures and terminate the physical connection".
+    pub fn released(&self) -> bool {
+        self.phase == Phase::Alternative && self.alt.as_ref().is_some_and(|a| a.released())
+    }
+
+    fn enter_alternative(&mut self, heard: Vec<bool>) {
+        let role = match self.role {
+            Role::Originator => crate::mnp::Role::Originator,
+            Role::Answerer => crate::mnp::Role::Responder,
+        };
+        let timing = crate::mnp::Timing {
+            retransmit_ms: self.lapm.t401_ms(),
+            retries: ALT_N400,
+            connect_ms: Some(ALT_CONNECT_MS + self.round_trip_ms),
+            // An answerer is ended by its own wait, not by retries.
+            connect_retries: Some(match self.role {
+                Role::Originator => ALT_CONNECT_RETRIES,
+                Role::Answerer => u32::MAX,
+            }),
+        };
+        let mut alt = Alternative::new(role, self.alt_offer, timing);
+        for &bit in &heard {
+            alt.feed_bit(bit);
+        }
+        self.unclaimed.extend(heard);
+        self.alt_wait_ms = self.t400_ms() + ALT_WAIT_MS;
+        self.alt = Some(Box::new(alt));
+        self.phase = Phase::Alternative;
+        self.trace("entering V.42 Annex A");
+    }
+
+    /// The alternative procedure did not come up: on without error control.
+    fn alternative_failed(&mut self) {
+        self.alt = None;
+        self.phase = Phase::Transparent;
     }
 
     /// Note that V.8 has already settled this (V.8 Table 6, 7.3).
@@ -784,6 +898,9 @@ impl Stack {
 
     /// Which compression is running, if any.
     pub fn compression_name(&self) -> Option<&'static str> {
+        if self.alt.as_ref().is_some_and(|a| a.link().compressing()) {
+            return Some("MNP 5");
+        }
         self.compression.as_ref().map(Compressor::name)
     }
 
@@ -872,6 +989,7 @@ impl Stack {
             Phase::Detecting | Phase::Negotiating => false,
             Phase::Transparent => true,
             Phase::Protocol => self.lapm.is_connected() || self.gave_up,
+            Phase::Alternative => self.alt.as_ref().is_some_and(|a| a.is_connected() || a.released()),
         }
     }
 
@@ -885,12 +1003,15 @@ impl Stack {
 
     /// Bytes handed down and not yet framed for the line.
     pub fn queued(&self) -> usize {
-        self.lapm.queued()
+        match &self.alt {
+            Some(a) => a.queued(),
+            None => self.lapm.queued(),
+        }
     }
 
     /// Whether compression was agreed and is running.
     pub fn compressing(&self) -> bool {
-        self.compression.is_some()
+        self.compression.is_some() || self.alt.as_ref().is_some_and(|a| a.link().compressing())
     }
 
     pub fn role(&self) -> Role {
@@ -902,12 +1023,15 @@ impl Stack {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.lapm.is_connected()
+        match &self.alt {
+            Some(a) => a.is_connected(),
+            None => self.lapm.is_connected(),
+        }
     }
 
     /// Frames that arrived damaged and were dropped.
     pub fn damaged_frames(&self) -> u64 {
-        self.damaged
+        self.damaged + self.alt.as_ref().map_or(0, |a| a.damaged_frames())
     }
 
     /// Compressed streams that would not decode.
@@ -921,6 +1045,15 @@ impl Stack {
 
     /// Take the frames that have crossed since this was last called.
     pub fn take_log(&mut self) -> Vec<Crossed> {
+        if let Some(a) = self.alt.as_mut() {
+            for (outbound, intact, body) in a.take_log() {
+                self.log.push(Crossed { outbound, intact, body });
+            }
+            if self.log.len() > LOG_FRAMES {
+                let extra = self.log.len() - LOG_FRAMES;
+                self.log.drain(..extra);
+            }
+        }
         std::mem::take(&mut self.log)
     }
 
@@ -952,6 +1085,10 @@ impl Stack {
 
     /// Ask for it to be released.
     pub fn disconnect(&mut self) {
+        if let Some(a) = self.alt.as_mut() {
+            a.disconnect();
+            return;
+        }
         self.lapm.disconnect();
     }
 
@@ -1072,6 +1209,21 @@ impl Stack {
                     }
                 }
             }
+            Phase::Alternative => {
+                if let Some(a) = self.alt.as_mut() {
+                    a.tick(dt_ms);
+                    if !a.is_connected() && !a.released() {
+                        self.alt_wait_ms = self.alt_wait_ms.saturating_sub(dt_ms);
+                        let waited = self.role == Role::Answerer && self.alt_wait_ms == 0;
+                        if a.gave_up() || waited {
+                            self.alternative_failed();
+                        }
+                    } else {
+                        self.unclaimed.clear();
+                    }
+                }
+                return;
+            }
             Phase::Protocol | Phase::Transparent => {}
         }
         // 7.2.1.3's own T400, still running behind a bypass. What it bounds is
@@ -1092,11 +1244,18 @@ impl Stack {
     ///
     /// False when there is no error-corrected connection to carry it.
     pub fn send_break(&mut self, length_ms: u32) -> bool {
+        if let Some(a) = self.alt.as_mut() {
+            return a.send_break();
+        }
         self.lapm.send_break(length_ms)
     }
 
     pub fn send(&mut self, data: &[u8]) {
         if data.is_empty() {
+            return;
+        }
+        if let Some(a) = self.alt.as_mut() {
+            a.send(data);
             return;
         }
         match &mut self.compression {
@@ -1114,6 +1273,9 @@ impl Stack {
 
     /// Data that has arrived, decompressed and in order.
     pub fn take_received(&mut self) -> Vec<u8> {
+        if let Some(a) = self.alt.as_mut() {
+            self.delivered.extend(a.take_received());
+        }
         std::mem::take(&mut self.delivered)
     }
 
@@ -1135,6 +1297,9 @@ impl Stack {
         }
         if self.phase == Phase::Transparent {
             return true;
+        }
+        if self.phase == Phase::Alternative {
+            return self.alt.as_mut().is_none_or(|a| a.next_bit());
         }
         if self.encoder.is_empty() {
             // Table 3's answer to an ODP that should never have arrived, put
@@ -1209,6 +1374,17 @@ impl Stack {
         }
         if self.phase == Phase::Transparent {
             self.unclaimed.push(bit);
+            return;
+        }
+        if self.phase == Phase::Alternative {
+            if let Some(a) = self.alt.as_mut() {
+                a.feed_bit(bit);
+                // Kept for the terminal until a link is up, in case none
+                // comes.
+                if !a.is_connected() && self.unclaimed.len() < 1 << 16 {
+                    self.unclaimed.push(bit);
+                }
+            }
             return;
         }
         // The detector a bypass leaves running (7.2.1.3), which may put this
@@ -1492,6 +1668,20 @@ impl Stack {
                 // fallen back from quickly rather than talked at for a minute.
                 self.enter_negotiating();
                 self.lapm.set_retransmissions(crate::lapm::UNCONFIRMED_N400);
+            }
+            // 7.2.1.2 for an originator that heard no ADP, 7.2.1.3 for an
+            // answerer that heard no ODP: no V.42 at the far end, so try the
+            // alternative procedure where this end may.
+            Outcome::TimedOut if self.alt_use != AltUse::Never && self.heard_adp.is_none() => {
+                let heard = match &mut self.detect {
+                    Detect::Origin(o) => o.take_heard(),
+                    Detect::Answer(a) => a.take_heard(),
+                    Detect::Done => Vec::new(),
+                };
+                self.detect = Detect::Done;
+                // An originator's own heard bits hold nothing for an
+                // originator's LR; an answerer's may hold one already.
+                self.enter_alternative(heard);
             }
             Outcome::Answered(_) | Outcome::TimedOut => {
                 // No error control at the far end, or nothing there that
