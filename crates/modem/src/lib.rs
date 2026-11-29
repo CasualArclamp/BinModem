@@ -34,6 +34,7 @@ use datapump::v32;
 use datapump::v33;
 use datapump::v34;
 use datapump::v90;
+pub use datapump::v92::hold;
 pub use datapump::v92::memo::Recognized;
 pub mod bbs;
 mod automode;
@@ -667,6 +668,49 @@ impl Pump {
             Self::V90(m) => m.phase(),
             Self::V90Server(m) => m.phase(),
             Self::V33(m) => m.phase(),
+        }
+    }
+
+    /// Ask the far end to hold the call (V.92 9.10.2.1). Only a V.92 call in
+    /// data mode can be; false for anything else.
+    fn request_hold(&mut self, request: hold::Request) -> bool {
+        match self {
+            Self::V90(m) => m.request_hold(request),
+            Self::V90Server(m) => m.modem_mut().request_hold(request),
+            _ => false,
+        }
+    }
+
+    /// Bring back a call this end put on hold. False if it is not away.
+    fn resume_hold(&mut self) -> bool {
+        match self {
+            Self::V90(m) => m.resume_hold(),
+            Self::V90Server(m) => m.modem_mut().resume_hold(),
+            _ => false,
+        }
+    }
+
+    fn set_hold_policy(&mut self, policy: hold::Policy) {
+        match self {
+            Self::V90(m) => m.set_hold_policy(policy),
+            Self::V90Server(m) => m.modem_mut().set_hold_policy(policy),
+            _ => {}
+        }
+    }
+
+    fn hold_status(&self) -> Option<hold::Status> {
+        match self {
+            Self::V90(m) => m.hold_status(),
+            Self::V90Server(m) => m.modem().hold_status(),
+            _ => None,
+        }
+    }
+
+    fn take_hold_events(&mut self) -> Vec<hold::Event> {
+        match self {
+            Self::V90(m) => m.take_hold_events(),
+            Self::V90Server(m) => m.modem_mut().take_hold_events(),
+            _ => Vec::new(),
         }
     }
 
@@ -1368,6 +1412,9 @@ pub struct Modem {
     hst: Option<hst::call::Call>,
     /// An HST call on its way down after `ATH`: how long its LD has had.
     hst_closing_ms: Option<u32>,
+    /// An `AT+PMHR` whose `+PMHR: <n>` has not been given yet (V.250
+    /// 6.8.4): the far end has not answered the request.
+    pmhr_pending: bool,
 }
 
 impl Modem {
@@ -1443,6 +1490,7 @@ impl Modem {
             call_refused: None,
             hst: None,
             hst_closing_ms: None,
+            pmhr_pending: false,
         }
     }
 
@@ -2565,6 +2613,8 @@ impl Modem {
             return out;
         }
 
+        self.follow_hold();
+
         match self.state {
             State::Handshaking => self.advance_handshake(),
             State::Data | State::OnlineCommand => {
@@ -2902,6 +2952,12 @@ impl Modem {
         }
         if self.state == State::Handshaking {
             self.since_dial_ms = self.since_dial_ms.saturating_add(ms);
+        }
+        // `+PMH` and `+PMHT` can change at any time, and the next request is
+        // answered by what they say then.
+        let policy = self.hold_policy();
+        if let Some(pump) = self.pump.as_mut() {
+            pump.set_hold_policy(policy);
         }
         // V.42's clocks stop while the line is being rebuilt under them.
         //
@@ -3294,6 +3350,63 @@ impl Modem {
             }
             _ => {}
         }
+    }
+
+    /// Tell the terminal and the transcript what modem-on-hold has done.
+    ///
+    /// The requester's DTE gets the result of its `AT+PMHR` (V.250 6.8.4):
+    /// `+PMHR: <n>` with the Table 33 code the far end granted, or 0 for a
+    /// refusal or no answer, then OK. The held end's DTE is told nothing: its
+    /// call is still up, and comes back as a retrain does.
+    fn follow_hold(&mut self) {
+        let Some(pump) = self.pump.as_mut() else { return };
+        let events = pump.take_hold_events();
+        let gone = pump.hold_status().is_none();
+        for event in events {
+            self.line_notes.push(format!("V.92 hold: {event:?}"));
+            let code = match event {
+                hold::Event::Granted(t1) => Some(t1.code()),
+                hold::Event::Refused => Some(0),
+                _ => None,
+            };
+            if let Some(code) = code
+                && self.pmhr_pending
+            {
+                self.pmhr_pending = false;
+                self.at.emit(ResultCode::Extended(format!("+PMHR: {code}")));
+                self.at.emit(ResultCode::Ok);
+            }
+        }
+        if self.pmhr_pending && gone {
+            // The request went unanswered and the call is retraining.
+            self.pmhr_pending = false;
+            self.at.emit(ResultCode::Extended("+PMHR: 0".to_owned()));
+            self.at.emit(ResultCode::Ok);
+        }
+    }
+
+    /// What this end does with a far end's hold request: `+PMH` and `+PMHT`
+    /// (V.250 6.8.2, 6.8.3). Disabled, a request is still answered, with
+    /// MHnack (V.92 9.10).
+    fn hold_policy(&self) -> hold::Policy {
+        if self.at.config.moh_disabled {
+            hold::Policy::from_pmht(0)
+        } else {
+            hold::Policy::from_pmht(self.at.config.moh_timeout)
+        }
+    }
+
+    /// Where V.92 modem-on-hold stands on this call, in words, or None with
+    /// no transaction: for a window's status line.
+    pub fn hold_state(&self) -> Option<&'static str> {
+        Some(match self.pump.as_ref()?.hold_status()? {
+            hold::Status::Running => "hold: asking or answering",
+            hold::Status::Away(_) => "on hold (this end away)",
+            hold::Status::Holding(_) => "on hold (holding the far end)",
+            hold::Status::AnsweringReconnect => "hold refused: fast reconnect",
+            hold::Status::Done(hold::Outcome::HoldExpired) => "hold ran out",
+            hold::Status::Done(_) => "hold over",
+        })
     }
 
     /// Whether the line is retraining right now.
@@ -3731,6 +3844,12 @@ impl Modem {
                 Action::OffHook => {}
                 Action::ReturnOnline => {
                     if self.state == State::OnlineCommand {
+                        // V.250 6.3.7: O0 also "retrain[s] after a hold
+                        // transaction". A call this end put on hold comes
+                        // back by a retrain, and its link with it.
+                        if self.pump.as_mut().is_some_and(Pump::resume_hold) {
+                            self.line_notes.push("V.92 hold: back on line".to_owned());
+                        }
                         self.state = State::Data;
                         self.escape.reset();
                         self.at.emit(ResultCode::Connect);
@@ -3752,6 +3871,32 @@ impl Modem {
                 // already recorded what was asked for.
                 Action::SelectModulation(_) | Action::SelectCompression(_) | Action::SelectV44(_) => {}
                 Action::SelectErrorControl(e) => self.want_error_control = e.wanted(),
+                Action::RequestHold => {
+                    // V.250 6.8.4: ERROR "if the DCE is idle" -- or if this
+                    // call cannot be held: only a V.92 call in data mode can.
+                    let online = matches!(self.state, State::Data | State::OnlineCommand);
+                    let asked = online
+                        && !self.pmhr_pending
+                        && self.pump.as_mut().is_some_and(|p| p.request_hold(hold::Request::Hold));
+                    if asked {
+                        self.pmhr_pending = true;
+                        self.retraining = true;
+                    } else {
+                        self.at.emit(ResultCode::Error);
+                    }
+                }
+                Action::HookFlash => {
+                    // V.250 6.8.6: OK while on hold, ERROR otherwise. A sound
+                    // card has no hook to flash; the line it is wired to is
+                    // somebody else's business.
+                    let away = matches!(self.pump.as_ref().and_then(Pump::hold_status), Some(hold::Status::Away(_)));
+                    if away {
+                        self.line_notes.push("V.92 hold: hook flash (none on this line)".to_owned());
+                        self.at.emit(ResultCode::Ok);
+                    } else {
+                        self.at.emit(ResultCode::Error);
+                    }
+                }
                 Action::ResetProfile(_) | Action::FactoryDefaults(_) => {
                     if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() {
                         self.drop_call();

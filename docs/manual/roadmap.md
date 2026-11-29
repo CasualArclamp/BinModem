@@ -104,6 +104,20 @@ round trip and 2.5 s of the hand-over. Then BinModem forgets the memo and
 sends CM for a full start-up. If that gets no JM, it hangs up.
 `BINMODEM_V92_TONEQ_MS=<ms>` ends TONEq early as a test.
 
+#### Modem-on-hold
+
+Two BinModems put a V.92 call on hold with `AT+PMHR` and bring it back with
+`ATO`. The far end grants or refuses as `AT+PMHT` tells it. See
+[What works](status.md#v92-modem-on-hold).
+
+These parts are next:
+
+- The return from hold by Phase 1 (QC or CM), as V.92 9.10.2.1 says. At this
+  time, BinModem returns with a retrain.
+- Hold on a V.92 call that runs in V.90 mode.
+- A cleardown on `ATH` during a hold.
+- A test against a real V.92 modem.
+
 #### The plan
 
 Eighteen agents read the Recommendation clause by clause from the rendered

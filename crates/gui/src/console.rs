@@ -188,6 +188,12 @@ impl Console {
         self.escape.reset();
     }
 
+    /// Answer a command whose result the interpreter left to the modem, for
+    /// a console that has no modem to give one.
+    pub fn refuse(&mut self) {
+        self.emit(ResultCode::Error);
+    }
+
     fn emit(&mut self, code: ResultCode) {
         self.at.emit(code);
         let out = self.at.take_output();

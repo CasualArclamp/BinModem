@@ -41,6 +41,12 @@ pub enum Action {
     SelectV44(V44),
     /// `AT+FCLASS=` — data or facsimile (V.250 6.1.10).
     SelectServiceClass(ServiceClass),
+    /// `AT+PMHR` — ask the far end to hold the call (V.250 6.8.4, V.92
+    /// 9.10.2.1). The result comes later: `+PMHR: <n>` and OK, or ERROR.
+    RequestHold,
+    /// `AT+PMHF` — a hook flash while on hold (V.250 6.8.6). OK on hold,
+    /// ERROR otherwise, which only the modem knows.
+    HookFlash,
 }
 
 /// What the DCE is being asked to be.
@@ -291,7 +297,7 @@ impl Action {
     /// call resolves (V.250 5.7.1). Everything else completes at once: V.250
     /// 6.1.1 is explicit that Z finishes all its work before issuing OK.
     pub fn defers_result(&self) -> bool {
-        matches!(self, Self::Dial(_) | Self::Answer | Self::ReturnOnline)
+        matches!(self, Self::Dial(_) | Self::Answer | Self::ReturnOnline | Self::RequestHold | Self::HookFlash)
     }
 
     /// True when the remainder of the command line must not be executed.
@@ -361,6 +367,13 @@ pub struct Config {
     /// 1 V.42bis and V.44 as `+DS` and `+DS44` allow them, 2 those and the
     /// long-history compressor of its own as well.
     pub varc_z: u8,
+    /// +PMH — V.92 modem-on-hold (V.250 6.8.2): note the sense, 0 enables
+    /// and 1 disables. Held here as whether it is disabled.
+    pub moh_disabled: bool,
+    /// +PMHT — what an incoming hold request gets (V.250 6.8.3): 0 a
+    /// refusal, 1 to 13 a grant with the timeout of V.92 Table 33 code `n`
+    /// (10 s to 16 min, 13 no limit).
+    pub moh_timeout: u8,
 }
 
 impl Default for Config {
@@ -380,6 +393,12 @@ impl Default for Config {
             varc: (0, 0, 0),
             varc_bis: (0, false),
             varc_z: 2,
+            // V.250 6.8.2 gives 0, enabled, as the default.
+            moh_disabled: false,
+            // 6.8.3 gives none. A refusal is the answer that changes nothing
+            // the terminal did not ask for: the far end gets MHnack and the
+            // call comes back by fast reconnect.
+            moh_timeout: 0,
         }
     }
 }
@@ -920,6 +939,60 @@ impl Interpreter {
     /// both under the DCE's control, which is 1 and 1 -- and anything else in
     /// them is refused rather than accepted and ignored. V.8 itself is
     /// turned off with `+MS`'s automode, as it always was.
+    /// The V.92 modem-on-hold commands (V.250 6.8.2 to 6.8.4 and 6.8.6).
+    ///
+    /// `+PMH` and `+PMHT` are parameters. `+PMHR` and `+PMHF` are actions,
+    /// whose result codes the modem gives once it knows them: `+PMHR: <n>`
+    /// with the granted Table 33 code (0 for a refusal) and OK, and for
+    /// `+PMHF` OK on hold or ERROR.
+    fn modem_on_hold(&mut self, name: &str, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
+        let set = |value: &str, most: u8| -> Result<Option<u8>, ResultCode> {
+            match value.trim() {
+                // 5.4.2.1: an omitted value keeps what is there.
+                "" => Ok(None),
+                v => v.parse::<u8>().ok().filter(|n| *n <= most).map(Some).ok_or(ResultCode::Error),
+            }
+        };
+        match (name, op) {
+            ("PMH", ExtOp::Read) => {
+                let text = format!("+PMH: {}", u8::from(self.config.moh_disabled));
+                self.fmt.info(&text, &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMH", ExtOp::Test) => {
+                self.fmt.info("+PMH: (0,1)", &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMH", ExtOp::Set(value)) => {
+                if let Some(n) = set(value, 1)? {
+                    self.config.moh_disabled = n == 1;
+                }
+                Ok(None)
+            }
+            ("PMHT", ExtOp::Read) => {
+                let text = format!("+PMHT: {}", self.config.moh_timeout);
+                self.fmt.info(&text, &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMHT", ExtOp::Test) => {
+                self.fmt.info("+PMHT: (0-13)", &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ("PMHT", ExtOp::Set(value)) => {
+                if let Some(n) = set(value, 13)? {
+                    self.config.moh_timeout = n;
+                }
+                Ok(None)
+            }
+            // 6.8.4: "If MOH is disabled ... ERROR".
+            ("PMHR", ExtOp::Execute) if self.config.moh_disabled => Err(ResultCode::Error),
+            ("PMHR", ExtOp::Execute) => Ok(Some(Action::RequestHold)),
+            ("PMHF", ExtOp::Execute) => Ok(Some(Action::HookFlash)),
+            ("PMHR" | "PMHF", ExtOp::Test) => Ok(None),
+            _ => Err(ResultCode::Error),
+        }
+    }
+
     fn v8_controls(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
         match op {
             ExtOp::Read => {
@@ -1299,6 +1372,7 @@ impl Interpreter {
             "VARCZ" => return self.varc_z_select(op),
             "MNP" => return self.mnp_select(op),
             "A8E" => return self.v8_controls(op),
+            "PMH" | "PMHT" | "PMHR" | "PMHF" => return self.modem_on_hold(name, op),
             // V.250 6.5.5 and 6.6.3. The same parameter twice over: one bit,
             // defaulting to off, saying whether the DCE should report what it
             // negotiated with the far end before it says CONNECT.

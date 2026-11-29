@@ -179,6 +179,44 @@ A codec or a VoIP path can cut the top of the band. Then the analogue modem
 asks for spectral shaping, as a real modem does. The server then sends almost
 nothing where the cut is.
 
+## V.92 modem-on-hold
+
+Two BinModems can put a V.92 call on hold and bring it back (V.92 8.9 and
+9.10). The commands are those of V.250 6.8:
+
+- `AT+PMHT=<n>` sets the answer to a hold request from the far end. 0
+  refuses. 1 to 13 grant the hold time of Table 33/V.92, from 10 s to no
+  limit. The default is 0.
+- `AT+PMH=1` disables hold. A request from the far end then gets a refusal.
+- `AT+PMHR` asks the far end for a hold. The modem gives `+PMHR: <n>` with the
+  granted code, or `+PMHR: 0` for a refusal.
+- `ATO` brings the call back. The modem retrains, and the V.42 link continues
+  with no second `CONNECT` at the far end.
+- `AT+PMHF` gives `OK` on hold and `ERROR` at other times.
+
+During the hold, the modem that asked sends nothing. The held modem sends
+ANSam. When the hold time ends, both modems hang up with `NO CARRIER`.
+
+After a refusal, the call comes back by fast reconnect (MHfrr) and a retrain.
+Text that a terminal types during the hold arrives after the return.
+
+Tests with two modems on a virtual cable show all of this. The data is
+correct byte for byte before and after the hold, in both directions.
+
+These items are not verified against a real V.92 modem:
+
+- The bit order of the MH sequences. It comes from clause 8 of V.92, and no
+  recording has an MH sequence in it.
+- The return from hold. BinModem returns with a retrain. V.92 9.10.2.1 tells
+  the held modem to wait for QC or CM (Phase 1). Thus a real modem that
+  returns with Phase 1 gets no answer.
+
+These items are not done:
+
+- Hold on a V.92 call that runs in V.90 mode or V.34.
+- A cleardown on `ATH` during a hold. The held modem waits for its hold time.
+- A hook flash. A sound card has no hook.
+
 ## How the constellations were read
 
 Every constellation was read from the figures by position, not from extracted
@@ -200,7 +238,7 @@ and one table.
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
 | **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128. MNP classes 2 to 4, the alternative procedure of V.42 Annex A (10/96 edition), on V.22, V.22bis, V.32, V.32bis and V.34. See [MNP](#mnp) |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band. MNP class 5 on MNP and HST links |
-| **Commands** | V.250 AT: `+MS`, `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
+| **Commands** | V.250 AT: `+MS`, `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, `+PMH`, `+PMHT`, `+PMHR`, `+PMHF`, S-registers (S70: x2 on offer, S75: V.34 auxiliary channel, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
 | **Terminal** | ANSI/CP437 with mouse reports. Telnet (RFC 854) lets you use the terminal alone |
 | **Settings** | kept between runs, so the modem starts again in the state in which you left it |
 | **Files** | ZMODEM send and receive |
