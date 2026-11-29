@@ -48,18 +48,41 @@ struct Path {
     moved: f64,
 }
 
+/// Samples either side of the point that a moving echo is read between.
+const BETWEEN: i64 = 16;
+
+/// The weight of a sample `t` samples from the point read: a sinc in a Hann
+/// window.
+fn between(t: f64) -> f64 {
+    let window = 0.5 + 0.5 * (std::f64::consts::PI * t / (BETWEEN + 1) as f64).cos();
+    if t.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) * window }
+}
+
 impl Path {
     fn new(echo: Echo) -> Self {
-        let reach = echo.delay + echo.shape.len() + 64;
+        let reach = echo.delay + echo.shape.len() + 64 + BETWEEN as usize;
         Self { echo, sent: VecDeque::from(vec![0.0; reach]), moved: 0.0 }
     }
 
     /// What comes back now, and then the sample that was just sent goes in.
+    ///
+    /// An echo that moves is read between samples as a sound card's
+    /// converter reads it, with the band kept whole. A straight line between
+    /// two samples is a filter as well as a delay: half way between them it
+    /// takes 15 dB off at 3000 Hz, which no clock does, and a canceller that
+    /// follows a delay cannot follow that.
     fn back(&mut self, sent: f64) -> f64 {
         self.moved += self.echo.drift_ppm * 1e-6;
-        let (whole, part) = (self.moved.floor() as usize, self.moved.fract());
-        let at = |lag: usize| -> f64 { self.echo.shape.iter().enumerate().map(|(i, s)| s * self.sent[self.echo.delay + lag + i]).sum() };
-        let heard = (1.0 - part) * at(whole) + part * at(whole + 1);
+        let (whole, part) = (self.moved.floor() as i64, self.moved.fract());
+        let at = |lag: i64| -> f64 {
+            let from = (self.echo.delay as i64 + lag) as usize;
+            self.echo.shape.iter().enumerate().map(|(i, s)| s * self.sent[from + i]).sum()
+        };
+        let heard = if part == 0.0 {
+            at(whole)
+        } else {
+            (1 - BETWEEN..=BETWEEN).map(|j| between(j as f64 - part) * at(whole + j)).sum()
+        };
         self.sent.pop_back();
         self.sent.push_front(sent);
         heard
@@ -367,25 +390,32 @@ fn a_line_with_no_echo_keeps_no_canceller() {
 /// that stay where training put them are useless in seconds. The canceller
 /// finds that out and changes to taps that follow the echo, and the call
 /// stays up.
+///
+/// Before the canceller learned how fast the echo moves from this end's own
+/// TRN, the start-up through this echo got to data mode at one of these
+/// drifts only: with the taps where training put them until well into
+/// phase 4, one receiver or the other lost the far end there, and its MP
+/// with it. The auxiliary channel changes the MP, and with it the signal,
+/// so each drift is tried with it and without it.
 #[test]
 fn an_echo_that_moves_is_followed() {
-    let mut pair = Pair::new(Echo { drift_ppm: 20.0, ..Echo::copy(CROSSING, 1.0) });
-    // The start-up through this echo is at the edge: with the auxiliary
-    // channel off it fails at 19, 21 and 22 ppm as well, the call end
-    // missing E, and with the channel on -- a different MP, and so a
-    // different signal -- at 20 too. What is tested here is the canceller
-    // following the echo in data mode, which needs the start-up to get there.
-    pair.caller.set_v34_auxiliary(false);
-    pair.host.set_v34_auxiliary(false);
-    pair.connect_and_talk("a moving echo");
-    pair.run(20.0);
-    assert!(pair.up(), "the caller is in {} and the host in {}", pair.caller.line_phase(), pair.host.line_phase());
-    assert!(pair.caller.echo_following() && pair.host.echo_following());
-    pair.at_caller.clear();
-    for b in b"still here" {
-        pair.host.feed_dte(*b);
+    for auxiliary in [false, true] {
+        for drift_ppm in [18.0, 19.0, 20.0, 21.0, 22.0] {
+            let what = format!("an echo that moves {drift_ppm} ppm, auxiliary channel {auxiliary}");
+            let mut pair = Pair::new(Echo { drift_ppm, ..Echo::copy(CROSSING, 1.0) });
+            pair.caller.set_v34_auxiliary(auxiliary);
+            pair.host.set_v34_auxiliary(auxiliary);
+            pair.connect_and_talk(&what);
+            pair.run(20.0);
+            assert!(pair.up(), "{what}: the caller is in {} and the host in {}", pair.caller.line_phase(), pair.host.line_phase());
+            assert!(pair.caller.echo_following() && pair.host.echo_following(), "{what}");
+            pair.at_caller.clear();
+            for b in b"still here" {
+                pair.host.feed_dte(*b);
+            }
+            pair.run(4.0);
+            assert_eq!(String::from_utf8_lossy(&pair.at_caller), "still here", "{what}");
+            eprintln!("{what}: {:?} and {:?} bit/s", pair.caller.rate(), pair.host.rate());
+        }
     }
-    pair.run(4.0);
-    assert_eq!(String::from_utf8_lossy(&pair.at_caller), "still here");
-    eprintln!("moving echo: {:?} and {:?} bit/s", pair.caller.rate(), pair.host.rate());
 }
