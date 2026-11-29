@@ -486,7 +486,9 @@ impl Interpreter {
             // 9600 and V32B at 14 400. A far end that will not hold the faster
             // rates is asked for the slower carrier and gets exactly it. V90 is
             // the analogue half of V.90 only: this modem dials a server, and
-            // is not one. V92 is V.90 with V.92's phase 2 in it, and with PCM
+            // is not one. V91 is V.91, a digital modem at both ends of a
+            // digital path, which over a sound card is a G.711 SIP call. V92
+            // is V.90 with V.92's phase 2 in it, and with PCM
             // upstream when the far end offers it (V.92 9.3).
             //
             // V23C and V23S are V.23 with constant and with switched carrier,
@@ -513,7 +515,7 @@ impl Interpreter {
             // call finds that out for itself now, and they are the first
             // three under names that old settings still use.
             modulations: [
-                "V92", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
+                "V92", "V91", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
                 "V26ALTB", "V26B", "V26T", "HST", "HST96", "V33", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W",
             ]
                 .iter()

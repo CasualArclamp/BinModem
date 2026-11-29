@@ -323,6 +323,13 @@ impl Pcm {
     ///
     /// That last case generalises: when either assignment would do, the
     /// calling modem is the analogue one.
+    /// Whether both ends can be V.91 modems: b7 in both PCM categories. V.91
+    /// has no halves -- "two V.91 capable modems that have digital
+    /// interfaces" (Appendix I/V.91) -- so there is no role to choose.
+    pub fn v91_pair(ours: Self, far: Self) -> bool {
+        ours.v91 && far.v91
+    }
+
     pub fn pair(ours: Self, far: Self, calling: bool) -> Option<PcmRole> {
         let we_analogue = ours.analogue && far.digital;
         let we_digital = ours.digital && far.analogue;
@@ -673,7 +680,11 @@ impl Menu {
     /// the received CM".
     pub fn joint_pcm(&self, ours: Modulations, protocol: Protocol, pcm: Pcm, access: Access) -> Self {
         let mut jm = self.joint(ours, protocol);
-        let paired = self.pcm.and_then(|far| Pcm::pair(pcm, far, false)).is_some();
+        // A V.91 pair as well: both ends say b7, "V.91 availability", and
+        // "If the PCM Modem availability category is contained in JM,
+        // operation shall proceed as specified in ITU-T V.90, V.91, or V.92"
+        // (6.3/V.8).
+        let paired = self.pcm.is_some_and(|far| Pcm::pair(pcm, far, false).is_some() || Pcm::v91_pair(pcm, far));
         if paired {
             jm.pcm = Some(pcm);
             jm.access = Some(Access { call_cellular: self.access.is_some_and(|a| a.call_cellular), ..access });
@@ -1489,6 +1500,32 @@ mod pcm_tests {
             varc: None,
         };
         assert_eq!(menu.octets(), CONEXANT_CM.to_vec());
+    }
+
+    /// Two V.91 modems: b7 both ways, and the category comes back in the JM,
+    /// which is what sends both to V.91 (6.3/V.8). A V.90 analogue modem
+    /// calling a V.91 one gets no PCM category back.
+    #[test]
+    fn a_joint_menu_carries_pcm_back_to_a_v91_caller() {
+        let v91 = Pcm { v91: true, ..Pcm::default() };
+        let on_isdn = Access { digital: true, ..Access::default() };
+        let ours = Modulations::of(&[Modulation::V34Duplex]);
+        let cm = Menu {
+            function: CallFunction::Data,
+            modulations: ours,
+            protocol: Protocol::Lapm,
+            access: Some(on_isdn),
+            pcm: Some(v91),
+            varc: None,
+        };
+        let cm = Menu::parse(&cm.octets()).expect("it parses");
+        assert_eq!(cm.pcm, Some(v91));
+        let jm = cm.joint_pcm(ours, Protocol::Lapm, v91, on_isdn);
+        assert_eq!(jm.pcm, Some(v91));
+        assert!(Pcm::v91_pair(v91, jm.pcm.unwrap()));
+        assert_eq!(Pcm::pair(v91, v91, true), None, "no V.90 halves in a V.91 pair");
+        let analogue = Menu { pcm: Some(Pcm::ANALOGUE), ..cm };
+        assert_eq!(analogue.joint_pcm(ours, Protocol::Lapm, v91, on_isdn).pcm, None);
     }
 
     /// 7.4: the PCM category goes back only when the two ends make a pair.
