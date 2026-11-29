@@ -443,14 +443,59 @@ fn error_control_selection_follows_table_20() {
 }
 
 #[test]
-fn the_alternative_protocol_is_refused_rather_than_pretended_at() {
-    // Table 20 value 4 is the alternative protocol, meaning MNP, which this
-    // DCE does not implement. Accepting it would have a terminal expect a
-    // protocol that never appears.
+fn the_alternative_protocol_is_mnp_and_is_accepted() {
+    // Table 20 value 4 is the alternative protocol: MNP, V.42 Annex A of the
+    // 10/96 edition.
     let mut it = quiet_dce();
-    let (out, actions) = send(&mut it, &format!("AT+ES=4{CR}"));
-    assert!(out.contains("ERROR"), "+ES=4 answered {out:?}");
-    assert!(actions.is_empty());
+    let (out, actions) = send(&mut it, &format!("AT+ES=4,4,6{CR}"));
+    assert!(out.contains("OK"), "+ES=4 answered {out:?}");
+    assert_eq!(actions.len(), 1);
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Only);
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Only);
+    let (out, _) = send(&mut it, &format!("AT+ES?{CR}"));
+    assert!(out.contains("+ES: 4,4,6"), "{out:?}");
+    let (out, _) = send(&mut it, &format!("AT+ES=5{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+}
+
+#[test]
+fn the_default_is_lapm_or_nothing_and_backslash_n3_adds_mnp() {
+    let mut it = quiet_dce();
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Never);
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Never);
+    let (out, _) = send(&mut it, &format!("AT\\N3{CR}"));
+    assert!(out.contains("OK"), "{out:?}");
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Fallback);
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Fallback);
+    send(&mut it, &format!("AT\\N4{CR}"));
+    assert_eq!(it.error_control.alternative(false), at::Alternative::Never);
+    assert!(it.error_control.required());
+    send(&mut it, &format!("AT&Q5{CR}"));
+    assert_eq!(it.error_control.alternative(true), at::Alternative::Fallback);
+    send(&mut it, &format!("AT&Q0{CR}"));
+    assert!(!it.error_control.wanted());
+    let (out, _) = send(&mut it, &format!("AT&Q2{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+    let (out, _) = send(&mut it, &format!("AT\\N9{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+}
+
+#[test]
+fn percent_c_picks_mnp5_and_v42bis() {
+    let mut it = quiet_dce();
+    assert!(it.mnp5 && it.compression.wanted());
+    send(&mut it, &format!("AT%C0{CR}"));
+    assert!(!it.mnp5 && !it.compression.wanted());
+    send(&mut it, &format!("AT%C1{CR}"));
+    assert!(it.mnp5 && !it.compression.wanted());
+    send(&mut it, &format!("AT%C2{CR}"));
+    assert!(!it.mnp5 && it.compression.wanted());
+    send(&mut it, &format!("AT%C3{CR}"));
+    assert!(it.mnp5 && it.compression.wanted());
+    let (out, _) = send(&mut it, &format!("AT%C4{CR}"));
+    assert!(out.contains("ERROR"), "{out:?}");
+    send(&mut it, &format!("AT%C0\\N3&F{CR}"));
+    assert!(it.mnp5 && !it.error_control.alternative);
 }
 
 #[test]

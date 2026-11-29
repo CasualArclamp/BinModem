@@ -151,7 +151,7 @@ struct Tables {
     four: Slicer,
     /// The trellis codings, by code, in the order of the bits a symbol
     /// carries: 7200, 9600, 12 000, 14 400.
-    coded: [Slicer; 4],
+    coded: [Slicer; 5],
     /// Segment 2 of a long train, as states and at unit power.
     states: Vec<State>,
     known: Vec<Complex>,
@@ -166,7 +166,7 @@ fn tables() -> &'static Tables {
     TABLES.get_or_init(|| {
         let unit = |(x, y): (f64, f64)| Complex::new(x, y).scale(1.0 / CONSTELLATION_RMS);
         let four = Slicer::table(Constellation::new(State::ALL.iter().map(|s| s.unit()).collect()));
-        let coded = [Rate::R7200, Rate::R9600, Rate::R12000, Rate::R14400].map(|rate| {
+        let coded = [Rate::R7200, Rate::R9600, Rate::R12000, Rate::R14400, Rate::R16800].map(|rate| {
             let coded = rate.coded();
             Slicer::table(Constellation::new((0..coded.size()).map(|code| unit(coded.point(code))).collect()))
         });

@@ -87,13 +87,14 @@ fn hst_is_a_modulation_the_terminal_can_ask_for() {
 }
 
 #[test]
-fn an_hst_call_connects_at_14400_and_says_so_like_a_courier() {
+fn an_hst_call_connects_at_16800_and_says_so_like_a_courier() {
+    // 16 800 is the Courier's top HST rate, on its own 256 points.
     let p = connect("HST", "HST");
     for (name, saw) in [("caller", Pair::saw(&p.at_caller)), ("host", Pair::saw(&p.at_host))] {
-        assert!(saw.contains("CONNECT 14400/ARQ/HST"), "the {name} was told {saw:?}");
+        assert!(saw.contains("CONNECT 16800/ARQ/HST"), "the {name} was told {saw:?}");
     }
-    assert_eq!(p.caller.rate(), Some(14_400));
-    assert_eq!(p.host.rate(), Some(14_400));
+    assert_eq!(p.caller.rate(), Some(16_800));
+    assert_eq!(p.host.rate(), Some(16_800));
 }
 
 #[test]
@@ -195,9 +196,9 @@ fn both_ends_of_an_hst_call_give_the_scope_points() {
             back.push(z);
         }
     }
-    // The host holds the forward channel at 14 400, so the caller reads it.
-    assert_eq!(p.caller.shape(), "128TCM");
-    assert_eq!(p.caller.states(), 128);
+    // The host holds the forward channel at 16 800, so the caller reads it.
+    assert_eq!(p.caller.shape(), "256TCM");
+    assert_eq!(p.caller.states(), 256);
     assert_eq!(p.host.shape(), "8DPSK");
     assert_eq!(p.host.states(), 8);
 

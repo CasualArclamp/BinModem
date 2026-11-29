@@ -1802,6 +1802,7 @@ impl Modem {
                 Some(s) if s.holding() == hst::Holding::Forward => "8DPSK",
                 // The forward channel is V.32bis's trellis code.
                 Some(s) => match s.points() {
+                    256 => "256TCM",
                     128 => "128TCM",
                     64 => "64TCM",
                     32 => "32TCM",
@@ -2217,6 +2218,8 @@ impl Modem {
                 _ => "establishing",
             },
             Phase::Transparent => "none",
+            Phase::Alternative if ec.is_connected() => "connected",
+            Phase::Alternative => "establishing",
         }
     }
 
@@ -2228,6 +2231,12 @@ impl Modem {
     /// in 65536 through while it does.
     pub fn error_control_detail(&self) -> &'static str {
         match self.ec.as_ref() {
+            Some(ec) if ec.is_connected() && ec.alternative_class().is_some() => match ec.alternative_class() {
+                Some(2) => "MNP 2",
+                Some(3) => "MNP 3",
+                Some(4) => "MNP 4",
+                _ => "MNP 5",
+            },
             Some(ec) if ec.is_connected() => match ec.fcs() {
                 ec::hdlc::Fcs::Bits32 => "V.42, FCS-32",
                 ec::hdlc::Fcs::Bits16 => "V.42, FCS-16",
@@ -3139,6 +3148,18 @@ impl Modem {
                         // ends' proposals, so these are ceilings twice over.
                         stack.offer_dictionary(c.max_dict, c.max_string);
                     }
+                    // V.42's alternative procedure, MNP, where the terminal
+                    // asked for it (V.250 Table 20, `\N`, `&Q`). Last, since
+                    // MNP only starts the call at once in place of V.42.
+                    let when = match self.at.error_control.alternative(answering) {
+                        at::Alternative::Never => ec::stack::AltUse::Never,
+                        at::Alternative::Fallback => ec::stack::AltUse::Fallback,
+                        at::Alternative::Only => ec::stack::AltUse::Only,
+                    };
+                    if when != ec::stack::AltUse::Never && self.want_error_control {
+                        let offer = ec::alt::Offer { class: self.at.mnp_class, mnp5: self.at.mnp5, ..ec::alt::Offer::default() };
+                        stack = stack.with_alternative(when, offer);
+                    }
                     if std::env::var_os("V92_EC_TRACE").is_some() {
                         eprintln!("V92EC created at {:.2}s", self.call_samples as f64 / self.fs);
                     }
@@ -3205,10 +3226,11 @@ impl Modem {
         self.state = State::Data;
         self.escape.reset();
 
-        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A,
-        // which this modem does not do, so the report is between two.
+        // Table 24/V.250. `ALT` is for the alternative protocol of Annex A:
+        // MNP.
         if self.at.config.report_error_control {
-            let kind = if self.error_controlled() { "LAPM" } else { "NONE" };
+            let mnp = self.ec.as_ref().is_some_and(|e| e.alternative_class().is_some());
+            let kind = if mnp { "ALT" } else if self.error_controlled() { "LAPM" } else { "NONE" };
             self.at.emit(ResultCode::Extended(format!("+ER: {kind}")));
         }
         // Table 29/V.250. Both are negotiated as a pair here -- both
@@ -3216,8 +3238,11 @@ impl Modem {
         // arise. It used to say V42B whenever anything was compressing,
         // V.44 included.
         if self.at.config.report_compression {
+            // MNP 5 has no value in Table 29, which leaves "other
+            // compression" out of scope; this one names it as modems did.
             let kind = match self.compression_name() {
                 Some("V.44") => "V44",
+                Some("MNP 5") => "MNP5",
                 Some(_) => "V42B",
                 None => "NONE",
             };
@@ -3586,6 +3611,13 @@ impl Modem {
                 }
             }
         }
+        // V.42 A.7.2: an LD, or N400 used up, ends an MNP link, and "the
+        // entity shall terminate all protocol procedures and terminate the
+        // physical connection".
+        if self.ec.as_ref().is_some_and(Stack::released) {
+            self.end_call(Ended::CarrierLost);
+            return;
+        }
         self.announce_connect();
 
         let Some(pump) = self.pump.as_mut() else { return };
@@ -3897,7 +3929,10 @@ impl Modem {
             // exchange". Asking costs one octet in a sequence already being
             // sent, and what comes back is a second opinion on the question
             // the detection phase is about to ask over a much worse channel.
-            if self.want_error_control {
+            //
+            // Not from an end that takes MNP only: it would say LAPM and then
+            // not do it, and the far end skips the MNP it would have tried.
+            if self.want_error_control && !self.mnp_only() {
                 negotiation = negotiation.offering_lapm();
             }
             // V.ARC, for a far end that is another of these: a block in the
@@ -4082,6 +4117,12 @@ impl Modem {
         out
     }
 
+    /// Whether this end takes MNP and not LAPM on the call it is placing or
+    /// answering (V.250 Table 20: `<orig_rqst>` 4, `<ans_fbk>` 6).
+    fn mnp_only(&self) -> bool {
+        self.at.error_control.alternative(self.role == Role::Answering) == at::Alternative::Only
+    }
+
     /// What this end tells a V.8 bis far end it can do: the data mode, the
     /// modulations `+MS` allows, and V.42 if error control is wanted.
     fn bis_capabilities(&self) -> v8::bis::Message {
@@ -4092,8 +4133,8 @@ impl Modem {
         let at_least = |names: &[&str]| names.contains(&carrier);
         let data = Data {
             transparent: true,
-            v42: self.want_error_control,
-            v42bis: self.want_error_control && self.at.compression.wanted(),
+            v42: self.want_error_control && !self.mnp_only(),
+            v42bis: self.want_error_control && !self.mnp_only() && self.at.compression.wanted(),
             v34: at_least(&["V34", "V90", "V92"]),
             v32bis: at_least(&["V32B", "V34", "V90", "V92"]),
             v32: at_least(&["V32", "V32B", "V34", "V90", "V92"]),
@@ -4713,9 +4754,9 @@ impl Modem {
         // The original Courier HST of 1986: one forward rate and the slower
         // back channel, which is what it had before 14 400 and 450 came.
         let cfg = if self.at.modulation.carrier == "HST96" {
-            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, ..hst::Config::default() }
+            hst::Config { rates: &HST_RATES[1..2], back: hst::BackRate::B300, mnp5: self.at.mnp5, ..hst::Config::default() }
         } else {
-            hst::Config { rates, ..hst::Config::default() }
+            hst::Config { rates, mnp5: self.at.mnp5, ..hst::Config::default() }
         };
         self.hst = Some(hst::call::Call::new(self.fs, side, cfg));
     }
@@ -4857,7 +4898,7 @@ impl Modem {
 }
 
 /// The forward rates an HST call may offer, slowest first.
-static HST_RATES: [hst::Rate; 4] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400];
+static HST_RATES: [hst::Rate; 5] = [hst::Rate::R7200, hst::Rate::R9600, hst::Rate::R12000, hst::Rate::R14400, hst::Rate::R16800];
 /// How long an HST call may take from going off hook to MNP being up.
 const HST_WAIT_MS: u32 = 60_000;
 /// Octets an HST call holds unacknowledged before it stops taking more from

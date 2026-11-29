@@ -185,7 +185,7 @@ waits for the next call.
 
 `--com` puts the modem behind a TCP port, and the serial port of DOSBox
 connects to that port. Thus a DOS terminal or BBS on COM1 controls it with
-`AT` commands as it controlled a Courier: `ATDT`, `CONNECT 14400/ARQ/HST`,
+`AT` commands as it controlled a Courier: `ATDT`, `CONNECT 16800/ARQ/HST`,
 `+++`, `ATH`. With `--in` and `--out` it dials and answers over that
 sound-card line.
 
