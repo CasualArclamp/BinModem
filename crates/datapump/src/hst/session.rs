@@ -199,7 +199,7 @@ impl Session {
         let role = if side == Side::Caller { Role::Originator } else { Role::Responder };
         let mut link = Link::new(role, ours);
         // Long enough to cover a forward training and a handover.
-        link.set_timing(Timing { retransmit_ms: 3000, retries: 15 });
+        link.set_timing(Timing { retransmit_ms: 3000, retries: 15, ..Timing::default() });
         link.connect();
         let mut s = Self {
             fs,
