@@ -892,6 +892,9 @@ pub struct Acquirer {
     /// 4D symbols each pairing's trials have read.
     read: [usize; 2],
     failed: usize,
+    /// The largest coordinate a point reaches, at unit mean power, as
+    /// [`Decoder::peak`].
+    peak: f64,
 }
 
 impl Acquirer {
@@ -908,6 +911,7 @@ impl Acquirer {
             trials: Vec::new(),
             read: [0, 0],
             failed: 0,
+            peak: peak(&params) / bent.sqrt(),
         };
         acquirer.restart();
         acquirer
@@ -916,6 +920,17 @@ impl Acquirer {
     /// What a unit-power symbol is multiplied by to be in grid units.
     pub fn grid_scale(&self) -> f64 {
         self.scale
+    }
+
+    /// Points in the constellation searched for: data mode's L.
+    pub fn points(&self) -> usize {
+        self.params.framing.l
+    }
+
+    /// The largest coordinate a point of it reaches, at the unit mean power
+    /// symbols are fed in at.
+    pub fn peak(&self) -> f64 {
+        self.peak
     }
 
     /// How far out the constellation's points reach, in grid units.

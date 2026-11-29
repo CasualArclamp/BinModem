@@ -1148,11 +1148,17 @@ impl Modem {
 
     /// Points the far end's signal is being decided against: four or sixteen
     /// in training, and data mode's L once B1 has begun.
+    ///
+    /// Also data mode's L while the frames are looked for again after a
+    /// slip: the symbols are still data mode's. The receiver's own size is
+    /// what phase 4 left, sixteen, and a scope drawn to it showed the data
+    /// zoomed in, as "16QAM", for as long as each search took.
     pub fn constellation_size(&self) -> usize {
-        match (self.decoder.as_ref(), self.rx.size()) {
-            (Some(decoder), _) => decoder.params().framing.l,
-            (None, Size::Four) => 4,
-            (None, Size::Sixteen) => 16,
+        match (self.decoder.as_ref(), self.acquirer.as_ref(), self.rx.size()) {
+            (Some(decoder), _, _) => decoder.params().framing.l,
+            (None, Some(acquirer), _) => acquirer.points(),
+            (None, None, Size::Four) => 4,
+            (None, None, Size::Sixteen) => 16,
         }
     }
 
@@ -1161,10 +1167,11 @@ impl Modem {
     /// 3/sqrt(10) for sixteen, and about one and a half for data mode's
     /// shaped hundreds.
     pub fn constellation_peak(&self) -> f64 {
-        match (self.decoder.as_ref(), self.rx.size()) {
-            (Some(decoder), _) => decoder.peak(),
-            (None, Size::Four) => std::f64::consts::FRAC_1_SQRT_2,
-            (None, Size::Sixteen) => 3.0 / 10f64.sqrt(),
+        match (self.decoder.as_ref(), self.acquirer.as_ref(), self.rx.size()) {
+            (Some(decoder), _, _) => decoder.peak(),
+            (None, Some(acquirer), _) => acquirer.peak(),
+            (None, None, Size::Four) => std::f64::consts::FRAC_1_SQRT_2,
+            (None, None, Size::Sixteen) => 3.0 / 10f64.sqrt(),
         }
     }
 
