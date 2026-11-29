@@ -2224,7 +2224,17 @@ mod tests {
                 Role::Call => l.caller.found_again(),
                 Role::Answer => l.answerer.found_again(),
             };
+            let refound = |l: &Link| match towards {
+                Role::Call => l.caller.refound(),
+                Role::Answer => l.answerer.refound(),
+            };
+            let before = link.n as f64 / FS;
             assert!(link.run_until(2.0, |l| found(l) == 1), "{towards:?} dropped {dropped}: the frames were not found again");
+            // Found near where they were, and well inside the superframe of
+            // 224 ms a search from nothing reads.
+            assert_eq!(refound(&link), 1, "{towards:?} dropped {dropped}: found by a search from nothing");
+            let took = link.n as f64 / FS - before;
+            assert!(took < 0.2, "{towards:?} dropped {dropped}: {took:.3} s from the slip to the frames");
             assert!(link.both_connected(), "{towards:?} dropped {dropped}: {} and {}", link.caller.phase(), link.answerer.phase());
             let (from_call, from_answer) = (pattern(4000, 37), pattern(4000, 13));
             link.at_call.clear();
