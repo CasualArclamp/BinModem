@@ -23,14 +23,14 @@ trunk.
 
 | Function | Summary |
 |---|---|
-| **Modulations** | Bell 103, Bell 212A, Bell 202, V.21, V.22, V.22bis, V.23, V.26, V.26 bis, V.26 ter, V.32, V.32bis, V.33 (four-wire), V.34 (4800 to 33600), V.90 analogue and digital modems (28000 to 56000 PCM down), U.S. Robotics x2 as a server |
+| **Modulations** | Bell 103, Bell 212A, Bell 202, V.21, V.22, V.22bis, V.23, V.26, V.26 bis, V.26 ter, V.32, V.32bis, V.33 (four-wire), V.34 (4800 to 33600), V.90 analogue and digital modems (28000 to 56000 PCM down), V.92 with quick connect and modem-on-hold, V.91, U.S. Robotics x2 as a server and as a client, U.S. Robotics HST (7200 to 16 800) |
 | **Negotiation** | V.8 and ANSam, and the V.25 answer tone |
-| **Error control** | V.42 LAPM |
-| **Compression** | V.44 (LZJH) and V.42bis (BTLZ) |
+| **Error control** | V.42 LAPM, and MNP classes 2 to 4 (the alternative procedure of V.42) |
+| **Compression** | V.44 (LZJH), V.42bis (BTLZ) and MNP class 5 |
 | **Commands** | V.250 AT commands and S-registers |
 | **Terminal** | ANSI/CP437 with mouse reports, and telnet (RFC 854) |
 | **Files** | ZMODEM send and receive |
-| **Fax** | T.30 group 3, send and receive: V.17, V.29, V.27 ter and Super G3 at up to 33 600. Colour and greyscale pages |
+| **Fax** | T.30 group 3, send and receive: V.17, V.29, V.27 ter and Super G3 at up to 33 600. Colour and greyscale pages. T.38 on a SIP line |
 | **Network** | PPP with LCP, PAP, CHAP and IPCP, a dial-in login prompt and a login script |
 | **Internet** | our own TCP (RFC 9293) and an HTTP/HTTPS proxy (RFC 9112) |
 | **SIP** | our own SIP caller (RFC 3261, 3550 and 4566) and a dialler |
