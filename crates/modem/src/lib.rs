@@ -71,6 +71,9 @@ const X2_REGISTER: u8 = 70;
 /// The S-register that enables the V.34 auxiliary channel in this end's MP.
 const V34_AUXILIARY_REGISTER: u8 = 75;
 
+/// The S-register that lets a V.34 call act on the far end's link reports.
+const V34_AUTOMATIC_REGISTER: u8 = 76;
+
 fn v92_pcm_upstream_wanted() -> bool {
     match std::env::var("BINMODEM_V92_PCM_UP") {
         Ok(v) => matches!(v.trim(), "1" | "yes" | "on" | "true"),
@@ -2692,6 +2695,39 @@ impl Modem {
         self.at.regs.get(V34_AUXILIARY_REGISTER) == Ok(1)
     }
 
+    /// Let a V.34 call change its own receive rate and transmit level by the
+    /// far end's link reports from the next call on, or not: S76.
+    pub fn set_v34_automatic(&mut self, on: bool) {
+        let _ = self.at.regs.set(V34_AUTOMATIC_REGISTER, u32::from(on));
+    }
+
+    /// This end's last V.34 link report, and the far end's while it comes:
+    /// how each end receives the other (see `datapump::v34::link`).
+    pub fn v34_link_reports(&self) -> Option<(v34::link::LinkReport, Option<v34::link::LinkReport>)> {
+        match self.pump.as_ref() {
+            Some(Pump::V34(m)) => m.link_report().map(|ours| (ours, m.far_report())),
+            _ => None,
+        }
+    }
+
+    /// The automatic actions this V.34 call's link reports have led to, and
+    /// the last.
+    pub fn v34_automatic_actions(&self) -> (u32, Option<v34::training::Action>) {
+        match self.pump.as_ref() {
+            Some(Pump::V34(m)) => m.automatic_actions(),
+            _ => (0, None),
+        }
+    }
+
+    /// The power reduction this V.34 call's transmitter makes now, in dB:
+    /// what phase 2 settled, or a level action since.
+    pub fn v34_transmit_reduction(&self) -> u8 {
+        match self.pump.as_ref() {
+            Some(Pump::V34(m)) => m.training().map_or(0, |t| t.transmit_reduction()),
+            _ => 0,
+        }
+    }
+
     /// Whether this V.34 call's data mode carries the auxiliary channel.
     pub fn v34_auxiliary(&self) -> bool {
         matches!(self.pump.as_ref(), Some(Pump::V34(m)) if m.has_auxiliary())
@@ -3178,6 +3214,11 @@ impl Modem {
                 if !rows.is_empty() {
                     self.handshake_rows = rows;
                 }
+            }
+            // Error control's damaged frames, for the V.34 link reports.
+            let damaged = self.ec.as_ref().map_or(0, |ec| ec.damaged_frames());
+            if let Some(Pump::V34(m)) = self.pump.as_mut() {
+                m.set_link_frame_errors(damaged);
             }
         }
         if self.state == State::Handshaking {
@@ -4911,9 +4952,12 @@ impl Modem {
                     Role::Answering => v34::phase2::Role::Answer,
                 };
                 let mut modem = v34::startup::Modem::new(role, self.fs);
-                if self.v34_auxiliary_enabled() {
-                    modem.set_asks(v34::training::Asks { auxiliary: Some(true), ..modem.asks() });
-                }
+                let asks = v34::training::Asks {
+                    auxiliary: Some(self.v34_auxiliary_enabled()),
+                    automatic: Some(self.at.regs.get(V34_AUTOMATIC_REGISTER) == Ok(1)),
+                    ..modem.asks()
+                };
+                modem.set_asks(asks);
                 Pump::V34(Box::new(modem))
             }
             "V32" | "V32B" => {

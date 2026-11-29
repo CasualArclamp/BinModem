@@ -119,16 +119,18 @@ steps higher. To send Type 0 MPs with no coefficients, set
 
 The 200 bit/s auxiliary channel (V.34 8.3) works. Each data frame carries W
 auxiliary bits in the place of I1 of the first group, as AMP gives. The
-auxiliary bits are not scrambled. The channel is on only when the MPs of both
-ends enable it. To enable it in our MP, set `ATS75=1` (or
-`BINMODEM_V34_AUXILIARY=1`).
+auxiliary bits are not scrambled. Our MP enables the channel by default
+(`ATS75=1`). The channel is on only when the MPs of both ends enable it. The
+modem control of V.34 Annex A is not done.
 
-The modem layer uses the channel as a side channel of bytes, separate from
-the data of the terminal. Each byte has a start bit (0), eight data bits and
-a stop bit (1). Thus the side channel carries 20 bytes each second. The
-calls are `send_v34_auxiliary` and `take_v34_auxiliary`. The terminal and
-error control do not use the side channel. The modem control of V.34
-Annex A is not done.
+Two BinModems use the channel for link reports. Each end tells the other end
+its SNR, margin, best rate, received level, clipped samples, echo loss, clock
+drift and error counts. The call card shows the figures of both ends. Each
+end also changes its own receive rate and transmit level from the figures,
+before a retrain is necessary. To stop these changes, set `ATS76=0`. The
+channel also carries side channel bytes for the modem layer
+(`send_v34_auxiliary` and `take_v34_auxiliary`). See
+[docs/design/v34-link-reports.md](../design/v34-link-reports.md).
 
 Two of these modems connect with each trellis code, with non-linear encoding
 on and off, with expanded shaping, with precoding on and off, and with the
@@ -139,6 +141,10 @@ modem has not yet received from us a request for these items:
 - A power reduction.
 - Precoding coefficients.
 - The auxiliary channel.
+
+Two BinModems in a loop test exchange link reports. When the noise increases,
+the rate goes down before a retrain, and it goes up again later. When the far
+end receives too loud, the transmit level goes down. The data stays correct.
 
 V.34 has an echo canceller for one pair of wires. Two of these modems on one
 shared virtual cable, with an echo 182 ms away, connect at 33 600. Phase 2
@@ -341,7 +347,7 @@ and one table.
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
 | **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128. MNP classes 2 to 4, the alternative procedure of V.42 Annex A (10/96 edition), on V.22, V.22bis, V.32, V.32bis and V.34. See [MNP](#mnp) |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band. MNP class 5 on MNP and HST links |
-| **Commands** | V.250 AT: `+MS` (with the receive rates), `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, `+PMH`, `+PMHT`, `+PMHR`, `+PMHF`, S-registers (S70: x2 as a server and as a client, S75: V.34 auxiliary channel, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
+| **Commands** | V.250 AT: `+MS` (with the receive rates), `+ES` (with 4, the alternative protocol), `+DS`, `+DS44`, `+ER` (with `ALT`), `+DR`, `+PMH`, `+PMHT`, `+PMHR`, `+PMHF`, S-registers (S70: x2 as a server and as a client, S75: V.34 auxiliary channel, S76: V.34 automatic link actions, our own), `+++`. From the modems before V.250: `\N0` to `\N4`, `&Q0`, `&Q5`, `&Q6`, `%C0` to `%C3`. Our own: `+MNP` |
 | **Terminal** | ANSI/CP437 with mouse reports. Telnet (RFC 854) lets you use the terminal alone |
 | **Settings** | kept between runs, so the modem starts again in the state in which you left it |
 | **Files** | ZMODEM send and receive |

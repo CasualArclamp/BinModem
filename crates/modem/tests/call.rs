@@ -525,6 +525,21 @@ fn s75_at_both_ends_gives_a_v34_call_a_side_channel() {
         // The terminals see the data and nothing of the side channel.
         assert!(p.host_saw().contains("cactus"), "the host saw {:?}", p.host_saw());
         assert!(!p.host_saw().contains("side"), "the host saw {:?}", p.host_saw());
+        // The link reports: each end has the other's when both send them,
+        // and what the far end says it receives is what that end sent.
+        p.run(4.0);
+        for (modem, other) in [(&p.caller, &p.host), (&p.host, &p.caller)] {
+            if both {
+                let (_, far) = modem.v34_link_reports().expect("no link report of this end's own");
+                let far = far.expect("no far report");
+                let (sent, _) = other.v34_link_reports().unwrap();
+                assert!((far.snr_db - sent.snr_db).abs() < 3.0, "{far:?} against {sent:?}");
+                assert_eq!(far.receive_rate, sent.receive_rate);
+            } else {
+                // No channel to send one on, and so none made.
+                assert_eq!(modem.v34_link_reports(), None);
+            }
+        }
     }
 }
 
