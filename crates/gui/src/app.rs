@@ -6205,6 +6205,46 @@ impl ScopeApp {
                     );
                 }
 
+                // A V.34 call between two of these modems: how each end
+                // receives the other, from the link reports on the
+                // auxiliary channel. Nothing for a far end that sends none.
+                if let Some(link) = f.v34_link
+                    && let Some(far) = link.far
+                {
+                    let ours = link.ours;
+                    let health = if far.margin_db < 0.0 || ours.margin_db < 0.0 || far.clipped > 0 {
+                        theme::bad()
+                    } else if far.margin_db < 2.0 || ours.margin_db < 2.0 {
+                        theme::warn()
+                    } else {
+                        theme::good()
+                    };
+                    let line = |who: &str, x: &telemetry::LinkFigures| {
+                        format!(
+                            "{who}: SNR {:.1} dB ({:.0}/{:.0}/{:.0}) · margin {:+.1} dB · {} of {} · {:+.1} dB level · {} frame errors",
+                            x.snr_db,
+                            x.band_snr_db[0],
+                            x.band_snr_db[1],
+                            x.band_snr_db[2],
+                            x.margin_db,
+                            x.receive_rate,
+                            x.best_rate,
+                            x.level_db,
+                            x.frame_errors
+                        )
+                    };
+                    let acted = match link.actions {
+                        0 => "no automatic action".to_owned(),
+                        n => format!("{n} automatic, last {} · sending {} dB down", link.last_action, link.reduction_db),
+                    };
+                    stage(
+                        ui,
+                        health,
+                        "Link reports",
+                        format!("{}\n{}\n{acted}", line("this end receives", &ours), line("far end receives", &far)),
+                    );
+                }
+
                 let (rx_rate, tx_rate) = self.byte_rates();
                 stage(
                     ui,

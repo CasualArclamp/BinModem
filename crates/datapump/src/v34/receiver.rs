@@ -674,6 +674,39 @@ impl Receiver {
     /// coefficients, takes off each symbol what that colouring adds, and the
     /// trellis decoder sees what is left -- white noise of less power -- with
     /// no decisions fed back (9.6.2).
+    /// Signal to noise at each of `frequencies`, in cycles a symbol from the
+    /// middle of the band (so -1/2 to 1/2), in dB: from the spectrum of the
+    /// noise the equaliser leaves, by its autocorrelation over three lags,
+    /// against a signal it has made flat at unit power. None until there are
+    /// [`NOISE_LEAST`] errors.
+    pub fn noise_spectrum(&self, frequencies: &[f64]) -> Option<Vec<f64>> {
+        let n = self.noise.len();
+        if n < NOISE_LEAST {
+            return None;
+        }
+        let e: Vec<Complex> = self.noise.iter().copied().collect();
+        let mut r = [Complex::ZERO; 4];
+        for (m, slot) in r.iter_mut().enumerate() {
+            let sum = (m..n).fold(Complex::ZERO, |sum, i| sum + e[i] * e[i - m].conj());
+            *slot = sum.scale(1.0 / n as f64);
+        }
+        Some(
+            frequencies
+                .iter()
+                .map(|&f| {
+                    // S(f) = r(0) + 2 Re sum r(m) e^{-j 2 pi f m}, with a
+                    // triangular taper on the lags.
+                    let mut density = r[0].re;
+                    for (m, rm) in r.iter().enumerate().skip(1) {
+                        let taper = 1.0 - m as f64 / 4.0;
+                        density += 2.0 * taper * (*rm * Complex::from_polar(1.0, -std::f64::consts::TAU * f * m as f64)).re;
+                    }
+                    -10.0 * density.max(1e-9).log10()
+                })
+                .collect(),
+        )
+    }
+
     /// The decisions' errors kept for [`Self::noise_prediction`].
     pub fn noise_kept(&self) -> usize {
         self.noise.len()

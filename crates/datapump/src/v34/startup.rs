@@ -131,6 +131,11 @@ pub struct Modem {
     cleaned: f64,
     /// What each phase 4's MP asks of the far end's transmitter.
     asks: training::Asks,
+    /// Error control's damaged frames since the call began, for the link
+    /// reports, and samples until they and the echo figures go to phases 3
+    /// and 4 again.
+    frame_errors: u64,
+    extras_due: u32,
 }
 
 impl Modem {
@@ -174,6 +179,8 @@ impl Modem {
             trace: (0.0, 0.0, 0.0, 0),
             cleaned: 0.0,
             asks: training::Asks::from_env(),
+            frame_errors: 0,
+            extras_due: 0,
         }
     }
 
@@ -471,7 +478,7 @@ impl Modem {
 
     /// Bytes for the 200 bit/s auxiliary channel, once data mode carries
     /// it: both MPs enabling it, which this end's does when its asks say so
-    /// (see [`training::AuxiliaryBytes`] for the framing). Bytes given before
+    /// (see [`super::link`] for the messages they go in). Bytes given before
     /// phases 3 and 4 have begun are dropped.
     pub fn send_auxiliary_bytes(&mut self, bytes: &[u8]) {
         if let Some(training) = self.training.as_mut() {
@@ -487,6 +494,28 @@ impl Modem {
     /// Whether data mode is carrying the auxiliary channel.
     pub fn has_auxiliary(&self) -> bool {
         self.training.as_ref().is_some_and(training::Modem::has_auxiliary)
+    }
+
+    /// Error control's damaged frames since the call began, for the link
+    /// reports.
+    pub fn set_link_frame_errors(&mut self, frame_errors: u64) {
+        self.frame_errors = frame_errors;
+    }
+
+    /// The last link report this end sent (see [`super::link`]).
+    pub fn link_report(&self) -> Option<super::link::LinkReport> {
+        self.training.as_ref().and_then(training::Modem::link_report)
+    }
+
+    /// The far end's last link report, while fresh: none from a far end that
+    /// does not send them.
+    pub fn far_report(&self) -> Option<super::link::LinkReport> {
+        self.training.as_ref().and_then(training::Modem::far_report)
+    }
+
+    /// The automatic actions the link reports have led to, and the last.
+    pub fn automatic_actions(&self) -> (u32, Option<training::Action>) {
+        self.training.as_ref().map_or((0, None), training::Modem::automatic_actions)
     }
 
     pub fn training(&self) -> Option<&training::Modem> {
@@ -641,6 +670,13 @@ impl Modem {
     /// The start-up itself, on a line with this end's echo taken out.
     fn step_cleaned(&mut self, line: f64) -> f64 {
         if let Some(training) = self.training.as_mut() {
+            // The link reports' figures from out here, a few times a second.
+            self.extras_due = self.extras_due.saturating_sub(1);
+            if self.extras_due == 0 {
+                self.extras_due = (0.25 * self.fs) as u32;
+                let echo = (self.trained_loss > 0.0).then_some(self.trained_loss);
+                training.set_link_extras(echo, self.frame_errors, self.retrains);
+            }
             let out = training.step(line);
             if training.take_retrain() {
                 // 11.5: go back to phase 2, keeping the capabilities the first

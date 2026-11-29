@@ -233,6 +233,12 @@ impl Transmitter {
         self.band
     }
 
+    /// Reduce the power by `reduction` decibels from the nominal from here
+    /// on, in place of what it was reduced by before.
+    pub fn set_reduction(&mut self, reduction: u8) {
+        self.gain = 10f64.powf(-f64::from(reduction) / 20.0);
+    }
+
     /// Symbols asked for so far.
     pub fn symbols(&self) -> u64 {
         self.symbols
