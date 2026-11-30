@@ -143,7 +143,8 @@ These items are not supported:
 - A call that starts as T.38. BinModem refuses an INVITE that has T.38 and no
   audio.
 - Super G3 over T.38 (the V.34 procedures of T.38 clause 10). A fax call that
-  offers V.34 stays on audio.
+  offers V.34 does not ask for T.38. If the far end asks for T.38 before
+  V.34 starts, BinModem accepts, and the fax goes on V.17 or slower.
 - T.38 over RTP or over TCP. Only UDPTL is supported.
 
 ### What is tested
@@ -157,7 +158,9 @@ These items are not supported:
 - A loop test runs two BinModem ends over the SIP stack. The call starts as
   audio and changes to T.38. Then three pages go across with ECM at 14 400,
   and each page arrives exactly as it left.
-- A second loop test turns T.38 off at the answering end. That end refuses
+- A loop test lets the answering end offer V.34, as the window does. The
+  calling end asks for T.38, and the answering end accepts.
+- A third loop test turns T.38 off at the answering end. That end refuses
   the re-INVITE, and the page goes across as audio on V.17.
 
 BinModem has not yet met a real T.38 gateway or ATA. The encodings come from
