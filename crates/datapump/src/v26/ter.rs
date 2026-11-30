@@ -61,6 +61,13 @@ mod timing {
     /// sending its zeros for 50 ms after the calling end starts (6.3.1.3.2
     /// c), and a little longer while it decides.
     pub const CALLER_ADAPT_AFTER: f64 = 0.150;
+    /// The answering end goes quiet only once it has heard the calling
+    /// end's echo cancellation sequence for 50 ms (6.3.1.3.2 c), a round
+    /// trip after that sequence starts. On a SIP line, behind two jitter
+    /// buffers, the round trip is 700 ms or more: as long as the whole
+    /// sequence. So the calling end trains its canceller only once the
+    /// answering end's zeros have stopped, and waits this long at most.
+    pub const FAR_QUIET_WAIT: f64 = 3.0;
     /// 6.3.1.3.1 b) and 6.3.1.3.2 b): "silent during 25 +/- 3 ms".
     pub const GAP: f64 = 0.025;
     /// 6.3.1.3.2 c): the calling end's signal "during a period of 50 +/- 5
@@ -202,6 +209,9 @@ enum State {
     SendRate,
     /// C a): quiet until the answering end's scrambled zeros.
     AwaitZeros,
+    /// C a): the echo cancellation sequence goes out, but the canceller
+    /// waits for the answering end's zeros to stop.
+    CallerAwaitQuiet,
     /// C a): training the canceller.
     CallerTrainEcho,
     /// C b): the gap, then synchronizing signals and zeros.
@@ -245,6 +255,8 @@ pub struct Modem {
     /// also waits for its own signal to go out.
     heard_run: bool,
     bits: Vec<bool>,
+    /// The round trip, as the echo cancellation sequence measured it.
+    round_trip: Option<f64>,
 }
 
 impl Modem {
@@ -291,6 +303,7 @@ impl Modem {
             invalid: 0,
             heard_run: false,
             bits: Vec::new(),
+            round_trip: None,
         }
     }
 
@@ -331,7 +344,10 @@ impl Modem {
         // sends is its own signal, and the receiver is not to judge it.
         let own = self.tx.is_sounding() || matches!(self.state, State::Tone | State::AnswerTone);
         // While it trains, the canceller is what is being listened to.
-        let training = matches!(self.state, State::TrainEcho | State::CallerTrainEcho);
+        // So is the line while the calling end waits for the answering end
+        // to go quiet: the end of the answering end's burst is what it
+        // waits for.
+        let training = matches!(self.state, State::TrainEcho | State::CallerAwaitQuiet | State::CallerTrainEcho);
         self.rx.mute(own && !self.cancelling && !training);
         self.rx.feed(residual);
         let invalid = self.rx.invalid_changes();
@@ -459,6 +475,9 @@ impl Modem {
             State::SendZeros => {
                 // 6.3.1.3.2 c): the calling end's echo cancellation sequence.
                 if self.hold(far) >= timing::HEARD_CALLER {
+                    // The zeros went out a round trip, the calling end's
+                    // detection of them and this end's of its reply ago.
+                    self.round_trip = Some((self.elapsed - timing::HEARD_CALLER).max(0.0));
                     self.tx.clear();
                     self.tx.set_fill(Fill::Silence);
                     self.zeros = 0;
@@ -515,6 +534,23 @@ impl Modem {
             }
             State::AwaitZeros => {
                 if self.zeros >= RUN {
+                    self.tx.clear();
+                    self.tx.set_gain(1.0);
+                    self.tx.set_fill(Fill::Bits(true));
+                    self.echo.set_adapting(false);
+                    self.enter(State::CallerAwaitQuiet);
+                }
+            }
+            State::CallerAwaitQuiet => {
+                // On a line with an echo, the receiver loses the burst as
+                // soon as this end's own echo comes back on top of it, and
+                // this takes no time at all.
+                if !far || self.elapsed >= timing::FAR_QUIET_WAIT {
+                    // The answering end went quiet a round trip and 50 ms
+                    // (6.3.1.3.2 c) after this end's sequence began. On a
+                    // line with an echo this is no measure at all, and it
+                    // reads near nothing.
+                    self.round_trip = Some(self.elapsed);
                     self.begin_training();
                     self.enter(State::CallerTrainEcho);
                 }
@@ -624,7 +660,7 @@ impl Modem {
             State::PauseBeforeTone | State::PauseBeforeRate => "pause",
             State::Tone => "echo suppressor tone",
             State::AfterTone => "after tone",
-            State::TrainEcho | State::CallerTrainEcho => "echo training",
+            State::TrainEcho | State::CallerAwaitQuiet | State::CallerTrainEcho => "echo training",
             State::Gap | State::CallerGap => "gap",
             State::SendZeros | State::DuplexZeros | State::CallerZeros => "scrambled zeros",
             State::Quiet => "quiet",
@@ -637,6 +673,14 @@ impl Modem {
             State::Connected => "connected",
             State::Failed => "failed",
         }
+    }
+
+    /// How long the line takes there and back, in seconds, and a little
+    /// over: each end measures it from a wait in the echo cancellation
+    /// sequence that also holds the far end's reaction time. V.42's T400
+    /// grows by it: on a SIP line it is 700 ms or more, nearly T400 itself.
+    pub fn round_trip(&self) -> Option<f64> {
+        self.round_trip
     }
 
     pub fn role(&self) -> Role {

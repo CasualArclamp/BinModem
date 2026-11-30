@@ -174,16 +174,21 @@ fn run(line: sip::Line, mut modem: Modem, typed: Vec<&'static str>, answer: bool
 /// calling end sending `sent`. What each came to, the calling end first,
 /// and both transcripts as one text.
 fn a_call(host_t38: bool, sent: &[Page]) -> (End, End, String) {
+    a_call_offering(host_t38, false, sent)
+}
+
+/// The same, with the answering end offering V.34 (Super G3) or not.
+fn a_call_offering(host_t38: bool, host_v34: bool, sent: &[Page]) -> (End, End, String) {
     let host_port = free_port();
     let caller_port = free_port();
 
     // Each modem is made in the thread that runs it: a modem is not `Send`.
-    let fax_modem = |pages: Vec<Page>| {
+    let fax_modem = move |pages: Vec<Page>, v34: bool| {
         let mut modem = Modem::new(FS);
         modem.fax_identification = "BINMODEM".to_owned();
         modem.fax_offer = vec![Modulation::V27ter, Modulation::V29, Modulation::V17];
         modem.fax_error_correction = true;
-        modem.fax_v34 = false;
+        modem.fax_v34 = v34;
         modem.fax_pages = pages;
         modem
     };
@@ -194,7 +199,7 @@ fn a_call(host_t38: bool, sent: &[Page]) -> (End, End, String) {
             let mut account = account("host", host_port, caller_port);
             account.t38 = host_t38;
             let line = sip::Line::open(account, FS).expect("the answering line");
-            tx.send(("host", run(line, fax_modem(Vec::new()), vec!["AT+FCLASS=1"], true)))
+            tx.send(("host", run(line, fax_modem(Vec::new(), host_v34), vec!["AT+FCLASS=1"], true)))
         })
     };
     let pages = sent.to_vec();
@@ -202,7 +207,7 @@ fn a_call(host_t38: bool, sent: &[Page]) -> (End, End, String) {
         let line = sip::Line::open(account("caller", caller_port, host_port), FS).expect("the calling line");
         // The answering end is listening before the INVITE goes.
         thread::sleep(Duration::from_millis(500));
-        tx.send(("caller", run(line, fax_modem(pages), vec!["AT+FCLASS=1", "ATD100"], false)))
+        tx.send(("caller", run(line, fax_modem(pages, false), vec!["AT+FCLASS=1", "ATD100"], false)))
     });
     let _ = host.join();
     let _ = caller.join();
@@ -254,6 +259,21 @@ fn a_far_end_that_refuses_t38_gets_the_fax_as_audio() {
         caller.transcript.iter().any(|l| l.contains("no T.38") && l.contains("goes on as audio")),
         "the calling end was not told no\n{both}"
     );
+    assert_eq!(caller.phase, Some(Phase::Done), "the calling end did not finish\n{both}");
+    assert_eq!(host.pages.len(), 1, "pages received\n{both}");
+    assert!(host.pages[0].lines == sent[0].lines, "the page is not the page that was sent\n{both}");
+}
+
+/// The window offers V.34 when it answers a fax, so its answer is ANSam and a
+/// call menu that a plain group 3 caller does not answer. A far end that asks
+/// for T.38 then is still a call that T.38 can carry: V.34 has not started,
+/// and it never will on T.38. The answering end used to refuse with 488, and
+/// the fax could only go as audio.
+#[test]
+fn an_end_that_offers_v34_still_takes_t38_when_the_far_end_asks() {
+    let sent = vec![a_page(200, 4)];
+    let (caller, host, both) = a_call_offering(true, true, &sent);
+    assert!(caller.on_t38 && host.on_t38, "the call never changed to T.38\n{both}");
     assert_eq!(caller.phase, Some(Phase::Done), "the calling end did not finish\n{both}");
     assert_eq!(host.pages.len(), 1, "pages received\n{both}");
     assert!(host.pages[0].lines == sent[0].lines, "the page is not the page that was sent\n{both}");

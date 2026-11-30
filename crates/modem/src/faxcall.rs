@@ -909,13 +909,20 @@ impl FaxCall {
     /// V.34 relay (T.38 clause 10), which is not done here, so such a call
     /// stays on audio, where V.34 works.
     pub fn t38_wanted(&self) -> bool {
-        self.ear.heard && self.t38_possible()
+        self.ear.heard && !self.v34_offered && self.t38_possible()
     }
 
-    /// Whether this call can go over T.38 now: not on T.38 already, not a
-    /// call that offers V.34, and not over.
+    /// Whether this call can go over T.38 now: not on T.38 already, not on
+    /// V.34, and not over.
+    ///
+    /// A call that offers V.34 is not refused T.38 when the far end asks for
+    /// it. Until V.34 starts, the call is clause 5 or nothing yet, and T.38
+    /// carries clause 5. A far end that asks for T.38 has no V.34 to give:
+    /// version 0 to 2 gateways do not relay V.8, so a V.34 offer never
+    /// reaches the terminal behind them. Refused, such a call could only go
+    /// as audio through the gateway.
     pub fn t38_possible(&self) -> bool {
-        self.t38.is_none() && !self.v34_offered && self.v34.is_none() && !self.call.phase().is_over()
+        self.t38.is_none() && self.v34.is_none() && !self.call.phase().is_over()
     }
 
     /// Whether the call is on T.38.
@@ -933,8 +940,15 @@ impl FaxCall {
             return;
         }
         // V.8 has nothing to do on T.38: it was listening for a call menu,
-        // and none comes as a packet here.
-        self.v8 = None;
+        // and none comes as a packet here. An answering end that was offering
+        // V.34 starts again from its DIS, as when ANSam runs out with no
+        // menu (6.1.3), but with bit 6 clear: no V.8 follows on T.38.
+        if self.v8.take().is_some() && self.v34_offered && self.call.role() == Role::Answerer {
+            self.call.set_v8_capable(false);
+            if matches!(self.call.phase(), Phase::Answering | Phase::Identifying) {
+                self.call.restart_identifying();
+            }
+        }
         self.line = Line::Quiet;
         self.t38 = Some(T38 { terminal: Terminal::new(self.fs), syntax: Syntax::of_version(version), out: Vec::new(), malformed: 0 });
     }
@@ -1939,7 +1953,9 @@ mod tests {
         for _ in 0..(FS * 0.45) as usize {
             call.step(cng.next_sample() * 0.1);
         }
-        assert!(!call.t38_wanted() && !call.t38_possible());
+        assert!(!call.t38_wanted(), "a call that offers V.34 asked for T.38");
+        // But it takes T.38 if the far end asks: V.34 has not started.
+        assert!(call.t38_possible());
     }
 
     #[test]

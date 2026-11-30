@@ -582,3 +582,31 @@ fn a_server_that_restarts_v8_after_a_failed_quick_connect_still_connects() {
     assert!(modem::memos::Memos::open(&file).get("5551234").is_some());
     let _ = std::fs::remove_file(&file);
 }
+
+/// A quick connect over the round trip of a SIP line: two jitter buffers put
+/// it at 700 ms. With no DIL, the server's R-bar-i answers the CPt and E1u
+/// comes back a round trip later. The server's TRN2d went on for its 2040T
+/// only, 255 ms, and it then started to read TRN2u from a symbol it guessed.
+/// It read nothing but damaged frames, and the call had no error control.
+#[test]
+fn a_quick_connect_over_a_sip_round_trip() {
+    for ms in [337usize, 500] {
+        let d = ms * FS as usize / 1000;
+        let mut pair = Pair::new(d, d);
+        pair.caller.set_pcm_upstream(true);
+        pair.host.set_pcm_upstream(true);
+        Pair::type_at(&mut pair.host, "AT+MS=V92");
+        Pair::type_at(&mut pair.caller, "AT+MS=V92");
+        pair.run(0.05);
+        timed_connect(&mut pair, "first call");
+        let memo = pair.caller.learned().expect("a memo");
+        hang_up(&mut pair);
+        pair.caller.set_quick_memo(Some(memo));
+        Pair::type_at(&mut pair.host, "ATA");
+        Pair::type_at(&mut pair.caller, "ATD5551234");
+        let notes = settle(&mut pair, 40);
+        assert_eq!(pair.caller.quick_connected(), Some(true), "{ms} ms:\n{notes}");
+        assert!(pair.caller.error_controlled() && pair.host.error_controlled(), "{ms} ms: no V.42\n{notes}");
+        carries_text(&mut pair, &format!("a quick connect at {ms} ms"), &notes);
+    }
+}
