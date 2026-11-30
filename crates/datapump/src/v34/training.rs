@@ -2858,7 +2858,7 @@ mod tests {
                 // symbol's error about them, precoded or not: how far each
                 // is from the nearest, in grid units squared, is the noise
                 // and not the two thirds that anywhere at all comes to.
-                let scale = Decoder::new(link.answerer.source.encoder.as_ref().expect("no encoder").params().clone()).grid_scale();
+                let scale = Decoder::new(*link.answerer.source.encoder.as_ref().expect("no encoder").params()).grid_scale();
                 let mut shown = Vec::new();
                 link.run_until(0.3, |l| {
                     shown.extend(l.caller.constellation_point());
