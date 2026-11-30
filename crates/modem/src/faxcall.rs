@@ -1084,6 +1084,10 @@ impl FaxCall {
     ///
     /// On V.34 it is whichever channel is up: see [`Self::v34_point`].
     pub fn constellation_point(&self) -> Option<(f64, f64)> {
+        // On T.38 the page comes as packets: no signal, so no points.
+        if self.t38.is_some() {
+            return None;
+        }
         if self.v34.is_some() {
             return self.v34_point();
         }
@@ -1141,13 +1145,13 @@ impl FaxCall {
 
     /// The control channel's discriminator, while that is the one in use.
     pub fn discriminator(&self) -> Option<f64> {
-        self.on_the_control_channel()
+        (self.t38.is_none() && self.on_the_control_channel())
             .then(|| self.control_rx.discriminator())
     }
 
     /// One reading per recovered bit of the control channel.
     pub fn take_symbol(&mut self) -> Option<f64> {
-        if !self.on_the_control_channel() {
+        if self.t38.is_some() || !self.on_the_control_channel() {
             return None;
         }
         self.control_rx.take_symbol()
@@ -1217,6 +1221,10 @@ impl FaxCall {
     /// on the line -- "1408TCM" at 33 600 on 3429 baud -- and its control
     /// channel by its four or sixteen.
     pub fn shape(&self) -> &'static str {
+        // No signal shape on T.38: the name of what carries the call.
+        if self.t38.is_some() {
+            return "T.38";
+        }
         if self.v34.is_some() {
             return match self.v34_channel() {
                 Some(V34Channel::Control(Size::Four)) => "4PSK",
@@ -1918,6 +1926,8 @@ mod tests {
         assert!(call.t38_wanted(), "half a second of CNG went unheard");
         call.start_t38(2);
         assert!(call.on_t38() && !call.t38_wanted());
+        // No signal on T.38, so no points, and the scope says what it is.
+        assert_eq!((call.shape(), call.constellation_point(), call.discriminator()), ("T.38", None, None));
     }
 
     #[test]

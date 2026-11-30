@@ -569,7 +569,11 @@ impl Pump {
             Self::V90(m) => m.v34().constellation_point(),
             // Upstream is V.34's, and that is what this end reads.
             Self::V90Server(m) => m.modem().constellation_point(),
-            Self::X2(m) => m.v34().and_then(|v| v.constellation_point()),
+            // Downstream is PCM, as V.90's: each sample against the next.
+            Self::X2(m) => match m.x2() {
+                Some(x) => x.pair(),
+                None => m.v34().and_then(|v| v.constellation_point()),
+            },
             Self::V91(_) => None,
             Self::Bell212(m) => m.constellation_point(),
             Self::V33(m) => Some(m.constellation_point()),
@@ -689,7 +693,10 @@ impl Pump {
             Self::V90(m) => m.v34().constellation_size().unwrap_or(2),
             Self::V90Server(m) => m.modem().constellation_size().unwrap_or(2),
             Self::V33(m) => m.constellation_size(),
-            Self::X2(m) => m.v34().and_then(|v| v.constellation_size()).unwrap_or(2),
+            Self::X2(m) => match m.x2() {
+                Some(x) => x.points(),
+                None => m.v34().and_then(|v| v.constellation_size()).unwrap_or(2),
+            },
             Self::V91(_) => 2,
         }
     }

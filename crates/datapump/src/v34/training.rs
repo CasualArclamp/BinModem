@@ -2854,6 +2854,22 @@ mod tests {
                 link.run_until(0.5 + 2.0 * one_way, |_| false);
                 assert!(contains(&link.at_answer, &from_call), "{case}: call to answer lost");
                 assert!(contains(&link.at_call, &from_answer), "{case}: answer to call lost");
+                // The scope's points are points of the grid with the
+                // symbol's error about them, precoded or not: how far each
+                // is from the nearest, in grid units squared, is the noise
+                // and not the two thirds that anywhere at all comes to.
+                let scale = Decoder::new(*link.answerer.source.encoder.as_ref().expect("no encoder").params()).grid_scale();
+                let mut shown = Vec::new();
+                link.run_until(0.3, |l| {
+                    shown.extend(l.caller.constellation_point());
+                    false
+                });
+                let off = |v: f64| {
+                    let v = v * scale;
+                    v - (2.0 * ((v - 1.0) / 2.0).round() + 1.0)
+                };
+                let out = shown.iter().map(|&(re, im)| off(re).powi(2) + off(im).powi(2)).sum::<f64>() / shown.len() as f64;
+                assert!(out < 0.4, "{case}: the scope's points are {out:.3} grid units squared from the grid");
                 for (m, far) in [(&link.caller, &link.answerer), (&link.answerer, &link.caller)] {
                     let role = m.settings().role;
                     let ours = m.our_mp().unwrap();
