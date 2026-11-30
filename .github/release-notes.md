@@ -37,6 +37,11 @@ Version 6.1 fixes three faults that the filming of the 6.0 video found, and adds
 - A calling end dials as an x2 client, and an answering end serves x2. A far end without x2 gets V.34.
 - The mode list of the window has **x2** below V.90. S70 works as before.
 
+### Symbol plots
+
+- V.34: when the far end precodes, the plot was a cloud at any signal quality. It now shows each decided point with the error of its symbol.
+- x2: the plot of the calling end was empty in data mode. It now shows the PCM samples in pairs, and the correct number of levels.
+
 ### Also tested
 
 - V.92 with PCM upstream against Netstalgia on its SIP line: 56 000 down, 42 666 up, V.42 and V.44.
