@@ -67,16 +67,36 @@ use dsp::Resampler;
 
 /// `BINMODEM_RTP_TRACE=1`: each packet sent late and each one the play-out
 /// had to do without, with seconds since the first packet of the call, to
-/// line up with a recording of it.
+/// line up with a recording of it. Anything but `1` is the name of a file
+/// the lines are added to instead: a window has nowhere to print them.
 pub(crate) fn rtp_trace(what: &str) {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    static TO: OnceLock<Option<Option<Mutex<std::fs::File>>>> = OnceLock::new();
     static START: OnceLock<Instant> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("BINMODEM_RTP_TRACE").is_some()) {
-        return;
-    }
+    let to = TO.get_or_init(|| {
+        let asked = std::env::var_os("BINMODEM_RTP_TRACE")?;
+        if asked == "1" {
+            return Some(None);
+        }
+        Some(std::fs::OpenOptions::new().create(true).append(true).open(asked).ok().map(Mutex::new))
+    });
+    let Some(file) = to else { return };
     let start = START.get_or_init(Instant::now);
-    eprintln!("RTPTRACE {:9.3} {what}", start.elapsed().as_secs_f64());
+    let line = format!("RTPTRACE {:9.3} {what}", start.elapsed().as_secs_f64());
+    match file {
+        Some(file) => {
+            if let Ok(mut file) = file.lock() {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        None => eprintln!("{line}"),
+    }
+}
+
+/// Whether [`rtp_trace`] is on: for what costs something to work out.
+fn rtp_tracing() -> bool {
+    std::env::var_os("BINMODEM_RTP_TRACE").is_some()
 }
 
 use crate::g711::{self, Law};
@@ -1010,6 +1030,27 @@ fn read(shared: Arc<Shared>, socket: UdpSocket) {
         }
 
         shared.packets_received.fetch_add(1, Ordering::Relaxed);
+        if rtp_tracing() {
+            // The far end's stream: a step in its timestamps that is not a
+            // packet's worth, and a packet that came late.
+            static LAST: Mutex<Option<(u16, u32, Instant, usize)>> = Mutex::new(None);
+            if let Ok(mut last) = LAST.lock() {
+                let now = Instant::now();
+                if let Some((sequence, timestamp, at, length)) = *last
+                    && packet.sequence == sequence.wrapping_add(1)
+                {
+                    let stepped = i64::from(packet.timestamp.wrapping_sub(timestamp)) - length as i64;
+                    if stepped != 0 && matches!(packet.payload_type, 0 | 8) {
+                        rtp_trace(&format!("far timestamp stepped by {stepped} past the packet before"));
+                    }
+                    let gap = now.duration_since(at).as_secs_f64() * 1000.0;
+                    if gap > 45.0 {
+                        rtp_trace(&format!("received {gap:.1} ms after the packet before"));
+                    }
+                }
+                *last = Some((packet.sequence, packet.timestamp, now, packet.payload.len()));
+            }
+        }
         let mut payload = packet.payload;
         if let Some(robbed) = robbed_bits()
             && matches!(packet.payload_type, 0 | 8)
@@ -1144,6 +1185,15 @@ fn pace(shared: Arc<Shared>, socket: UdpSocket) {
         let sender = stream.get_or_insert_with(|| rtp::Stream::new(payload_type));
         let samples = if linear { payload.len() / frame } else { payload.len() };
         sender.next_of(&payload, first, samples as u32, &mut datagram);
+        // How evenly the modem's audio leaves: a far jitter buffer steps
+        // when it does not, and this end's echo steps with it.
+        if silence.is_none() && !first && rtp_tracing() {
+            let gap = now.duration_since(last_sent).as_secs_f64() * 1000.0;
+            let packet = interval.as_secs_f64() * 1000.0;
+            if (gap - packet).abs() > 0.25 * packet {
+                rtp_trace(&format!("sent {gap:.1} ms after the last, a packet is {packet:.0} ms"));
+            }
+        }
         first = false;
         last_sent = now;
         if socket.send_to(&datagram, remote).is_ok() {

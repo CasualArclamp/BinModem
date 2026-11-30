@@ -419,8 +419,13 @@ pub const NETWORK_ECHO: f64 = 0.1;
 const PHASE3_TRN_PAST_ROUND_TRIP: f64 = 1.0;
 
 /// The longest TRN this end sends in phase 3, in seconds: the two real
-/// modems sent up to 1.9 s.
-const MOST_PHASE3_TRN: f64 = 2.0;
+/// modems sent up to 1.9 s, and one sent 2.6 s on a SIP trunk.
+///
+/// This was 2 s. A SIP trunk whose round trip went from 1.05 s to 1.17 s
+/// (live-1796039986) then left 0.83 s of TRN's echo where there had been
+/// 0.95 s, the canceller found no reflection in four calls of five, and the
+/// far end came in at 28 dB in phase 4 where the cancelled calls had 33.
+const MOST_PHASE3_TRN: f64 = 3.0;
 
 /// How long this end sends TRN for in phase 3, in seconds, on a line with
 /// this round trip.

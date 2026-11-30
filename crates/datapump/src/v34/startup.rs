@@ -31,6 +31,21 @@ const NOTHING_CANCELLED_DB: f64 = 1.0;
 /// a round trip, in seconds. See where it is used.
 const STILL_J: f64 = 0.02;
 
+/// On a network line, the least of this end's TRN that the search for a
+/// reflection and the far taps' learning are left, in seconds.
+const LEAST_ECHO: f64 = 0.4;
+
+/// How much further back than the round trip of phase 2 a reflection is
+/// looked for on a network line, in seconds.
+///
+/// On live-1796039986 phase 2 measured a round trip of 1.167 s and the
+/// reflection was 1.207 s back, 640 samples further: four of the steps of
+/// 160 samples that the echo makes in data on this trunk. The search ended
+/// 4 ms past the round trip and found nothing, in four calls of five, and
+/// the far end came in at 28 dB in phase 4 where the cancelled calls had
+/// 33.
+const NETWORK_STEPPED: f64 = 0.1;
+
 /// How long the two cancellers are compared for at a time, in seconds.
 const DRIFT_LOOK: f64 = 0.5;
 
@@ -263,6 +278,10 @@ impl Modem {
             heard.push(line);
         }
         self.echo.set_adapting(training);
+        // A renegotiation or a retrain is not data: sequences that repeat,
+        // which a search for a moved echo mistakes for one.
+        let retraining = self.status() == Status::Retraining;
+        self.echo.hold_network_search(retraining);
         let cleaned = self.echo.process(self.sent, line);
         if self.search_in > 0 {
             self.search_in -= 1;
@@ -395,8 +414,14 @@ impl Modem {
             // left; the other half is for the far taps to learn. The far
             // taps read what went out a round trip before they are placed,
             // so the canceller keeps that much.
+            //
+            // Not before the echo of TRN is back, as long as that leaves
+            // 0.4 s to search and learn in: with a round trip of over a
+            // second, half of a TRN is sooner than its echo, and the
+            // search then scored the echo of PP and of silence.
             self.echo.remember(last);
-            self.search_in = self.still_j().min(all / 2);
+            let least = (LEAST_ECHO * self.fs) as usize;
+            self.search_in = self.still_j().min(all.saturating_sub(least).max(all / 2));
             self.search_for = (all - self.search_in) / 2;
         } else {
             self.search_in = self.still_j().min(all / 4);
@@ -473,7 +498,11 @@ impl Modem {
     /// The furthest back a reflection is looked for, in samples.
     fn search_reach(&self) -> usize {
         let round_trip = self.phase2.round_trip().unwrap_or(0.0);
-        (round_trip.max(LEAST_SEARCH) * self.fs) as usize + self.far_taps()
+        // On a network line the echo is not always a round trip back: a
+        // jitter buffer on the way can have stepped since phase 2 measured
+        // it, as the echo steps in data.
+        let stepped = if round_trip >= training::NETWORK_ECHO { NETWORK_STEPPED } else { 0.0 };
+        ((round_trip.max(LEAST_SEARCH) + stepped) * self.fs) as usize + self.far_taps()
     }
 
     fn far_taps(&self) -> usize {

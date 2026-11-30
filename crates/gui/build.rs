@@ -18,4 +18,13 @@ fn main() {
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
     let when = git(&["log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M"]).unwrap_or_default();
     println!("cargo:rustc-env=BINMODEM_BUILD={commit}{} {when}", if dirty { "+" } else { "" });
+    // Made again whenever the commit or what is staged changes. Without
+    // this, cargo runs the script again only when a file of this crate
+    // changes, and a build after a commit to another crate said it was the
+    // commit before.
+    for path in ["HEAD", "index"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", path]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
 }
