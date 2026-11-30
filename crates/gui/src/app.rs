@@ -12,6 +12,7 @@ use crate::engine::{Control, FFT_SIZE, SCOPE_LEN, SPECTRUM_BINS};
 use crate::live;
 use crate::net;
 use crate::scopes::{self, Waterfall};
+use crate::grade;
 use crate::theme;
 use crate::speed;
 use proxy::Route;
@@ -6643,6 +6644,7 @@ impl ScopeApp {
             );
             return;
         }
+        let font = egui::FontId::monospace(egui::TextStyle::Small.resolve(ui.style()).size);
         egui::Grid::new("distant-rows")
             .num_columns(2)
             .spacing([10.0, 4.0])
@@ -6651,12 +6653,13 @@ impl ScopeApp {
                     ui.label(RichText::new(*key).monospace().small().color(dim));
                     // Wrapped, because a list of modulations is longer than the
                     // panel and truncating it would hide the interesting end.
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(value).monospace().small().color(bright),
-                        )
-                        .wrap(),
-                    );
+                    // A figure that has a grade is a badge in the grade's
+                    // colour, as on the Fax tab: blue, green, yellow, red.
+                    let job = grade::job(key, value, font.clone(), bright);
+                    let label = ui.add(egui::Label::new(job).wrap());
+                    if grade::graded(key, value) {
+                        label.on_hover_text(grade::LEGEND);
+                    }
                     ui.end_row();
                 }
             });
