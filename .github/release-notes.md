@@ -42,6 +42,8 @@ Version 6.1 fixes three faults that the filming of the 6.0 video found, and adds
 - V.34: when the far end precodes, the plot was a cloud at any signal quality. It now shows each decided point with the error of its symbol.
 - x2: the plot of the calling end was empty in data mode. It now shows the PCM samples in pairs, and the correct number of levels.
 
+- T.38: a fax on T.38 has no line signal, so the plot is empty. The call card and the plot now say that the fax is on T.38.
+
 ### Also tested
 
 - V.92 with PCM upstream against Netstalgia on its SIP line: 56 000 down, 42 666 up, V.42 and V.44.
