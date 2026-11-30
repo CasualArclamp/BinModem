@@ -1305,7 +1305,16 @@ impl Receiver {
         }
         self.rotation = self.rotation.rem_euclid(std::f64::consts::TAU);
         self.error += 0.01 * (squared - self.error);
-        self.last = z;
+        // For a scope. A precoded symbol is no point of the grid as it
+        // arrives, and a plot of it is a cloud at any signal to noise. So
+        // show the point decided, with the channel put back, and this
+        // symbol's own error about it.
+        self.last = match (self.precoded.is_some(), self.slicer) {
+            (true, Slicer::Grid { scale, .. } | Slicer::BentGrid { scale, .. }) => {
+                Complex::new(f64::from(decided.0), f64::from(decided.1)).scale(1.0 / scale) + e
+            }
+            _ => z,
+        };
         Symbol { point: z, decided, error: squared }
     }
 

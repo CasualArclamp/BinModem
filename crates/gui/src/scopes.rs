@@ -956,6 +956,8 @@ pub fn symbol_scope(
             format!("{label}  {} points", constellation.len()),
             Color32::from_rgb(150, 160, 175),
         ),
+        // T.38 is packets: an empty scope is correct, and it says why.
+        None if label == "T.38" => ("T.38  packets, no signal".to_owned(), Color32::from_rgb(150, 160, 175)),
         None => (format!("{label}  no symbols"), Color32::from_rgb(120, 100, 100)),
     };
     painter.text(

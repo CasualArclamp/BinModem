@@ -219,4 +219,18 @@ fn x2_call(host_typed: &[&str], caller_typed: &[&str], standard: &str) {
     let c = String::from_utf8_lossy(&caller_said).into_owned();
     assert!(h.contains("up through x2"), "the host saw {h:?}");
     assert!(c.contains("down through x2"), "the caller saw {c:?}");
+    if standard == "x2" {
+        // The scope of the client: PCM samples in pairs, in the data levels.
+        assert!(caller.states() > 16, "{} levels", caller.states());
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            run(0.002, &mut caller, &mut host, &mut caller_said, &mut host_said);
+            let (x, y) = caller.constellation_point().expect("a pair of samples");
+            assert!(x.abs() < 1.2 && y.abs() < 1.2, "({x}, {y}) is off the scope");
+            if !seen.iter().any(|&(a, b): &(f64, f64)| (a - x).abs() < 1e-3 && (b - y).abs() < 1e-3) {
+                seen.push((x, y));
+            }
+        }
+        assert!(seen.len() > 100, "{} different points of 200", seen.len());
+    }
 }

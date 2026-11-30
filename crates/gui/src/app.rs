@@ -5973,7 +5973,7 @@ impl ScopeApp {
                     text.push_str(" · hot");
                     theme::warn()
                 } else if level < -70.0 {
-                    text.push_str(" · silent");
+                    text.push_str(if f.symbol_label == "T.38" { " · silent, as T.38 is" } else { " · silent" });
                     grey
                 } else {
                     theme::good()
@@ -6019,7 +6019,10 @@ impl ScopeApp {
 
                 // The demodulator: what it slices and how well.
                 let shown = f.symbols.len() + f.constellation.len();
-                if has_symbols {
+                if f.symbol_label == "T.38" {
+                    stage(ui, theme::good(), "Demodulator", "none: the fax is on T.38
+the page comes as packets, with no line signal".into());
+                } else if has_symbols {
                     // PCM's are levels and samples: there is no plane for
                     // them to be points on.
                     let pcm = f.symbol_label == "PCM";

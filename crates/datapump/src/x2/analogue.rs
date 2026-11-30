@@ -112,6 +112,9 @@ pub struct Modem {
     received: Vec<bool>,
     /// The highest rate index this end will ask for.
     most: u8,
+    /// The last two downstream symbols, for a scope.
+    last: [f64; 2],
+    heard_any: bool,
     /// Server records read.
     pub records_heard: usize,
     /// Frames that could not be read in the levels they were expected in.
@@ -145,6 +148,8 @@ impl Modem {
             window: VecDeque::new(),
             received: Vec::new(),
             most: 15,
+            last: [0.0; 2],
+            heard_any: false,
             records_heard: 0,
             bad_frames: 0,
         }
@@ -157,6 +162,34 @@ impl Modem {
 
     pub fn status(&self) -> Status {
         self.status
+    }
+
+    /// The levels the downstream is read against now.
+    fn levels_now(&self) -> &Bank {
+        match self.down {
+            Down::Data(_) | Down::Change(_) => self.bank,
+            Down::Script | Down::LevelsA => &Bank::LEVELS_A,
+        }
+    }
+
+    /// The last two downstream symbols, each against the one after it, for a
+    /// scope, as V.90's `pair`. Scaled so the loudest level in use is one.
+    pub fn pair(&self) -> Option<(f64, f64)> {
+        let bank = self.levels_now();
+        let loudest = [&bank.first, &bank.rest]
+            .iter()
+            .flat_map(|list| list.recv.iter())
+            .map(|&o| level_of(o | 0x80))
+            .fold(0.0, f64::max)
+            .max(1e-6);
+        self.heard_any.then(|| (self.last[0] / loudest, self.last[1] / loudest))
+    }
+
+    /// Signed levels in the larger of the lists being read, for a scope's
+    /// legend.
+    pub fn points(&self) -> usize {
+        let bank = self.levels_now();
+        2 * bank.first.len().max(bank.rest.len())
     }
 
     pub fn phase(&self) -> &'static str {
@@ -265,6 +298,8 @@ impl Modem {
     }
 
     fn symbol(&mut self, symbol: pcm::Symbol) {
+        self.last = [self.last[1], symbol.value];
+        self.heard_any = true;
         let Some(n) = self.place(&symbol) else { return };
         if n < ALIGN_FROM {
             self.script_symbol(n, &symbol);
