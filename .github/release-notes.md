@@ -11,41 +11,29 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.1.0
+## What's new in 6.1.1
 
-Version 6.1 fixes three faults that the filming of the 6.0 video found, and adds x2 as a mode of its own (PR 130).
+Version 6.1.1 adds colour grades to the **distant modem and call** panel (PR 132).
 
-### V.26 ter over a SIP line
+### Colour grades in the distant panel
 
-- The calling end now finds the zeros of the answering end after the 25 ms gap.
-- The calling end trains its echo canceller only after those zeros stop. Over SIP the round trip is about 700 ms.
-- V.42 waits one round trip longer before it stops.
-- **Tested** with two BinModems over SIP: 3 of 3 calls connect at 2400 with V.42 and compression.
+- Each row with graded figures has an edge stripe and a dot in one colour.
+- Blue is the best grade. Green, yellow and red follow.
+- A row takes the colour of its worst figure. The modulations row takes the colour of its best item.
+- The grades apply to V.8, V.42, V.34, V.90, V.92, Super G3 fax and V.ARC rows. A row without graded figures stays plain.
+- Put the pointer on a dot to see the legend.
 
-### V.92 quick connect with no error control
+| Figure | Blue | Green | Yellow | Red |
+|---|---|---|---|---|
+| Data rate, bit/s | 31200 or more | 19200 or more | 9600 or more | less |
+| V.90 and V.92 downstream, bit/s | 48000 or more | 40000 or more | 32000 or more | less |
+| Symbol rate | 3429 | 3200 | 2743 to 3000 | 2400 |
+| SNR, dB | 38 or more | 33 or more | 28 or more | less |
+| Round trip, ms | 100 or less | 300 or less | 800 or less | more |
+| Frequency offset, Hz | 0.5 or less | 2 or less | 5 or less | more |
+| Far clock, ppm | 10 or less | 50 or less | 100 or less | more |
+| Slips | 0 | 1 | 2 to 5 | more |
 
-- After a quick connect, the server now waits for E1u before it reads the upstream. Before, every upstream frame arrived damaged, and V.42 stopped.
-- **Tested** with two BinModems over SIP: 3 of 3 quick-connect calls have V.42 and V.44, with text in both directions.
+- **Tested** with unit tests for the grader and with sample rows in the window. No live call was made with this version.
 
-### T.38 when the window offers V.34
-
-- A fax call that offers V.34 now accepts T.38 when the far end asks for it, until V.34 starts. It still does not ask for T.38 itself.
-
-### x2 as a mode
-
-- `AT+MS=X2` selects x2 only. You do not set S70.
-- A calling end dials as an x2 client, and an answering end serves x2. A far end without x2 gets V.34.
-- The mode list of the window has **x2** below V.90. S70 works as before.
-
-### Symbol plots
-
-- V.34: when the far end precodes, the plot was a cloud at any signal quality. It now shows each decided point with the error of its symbol.
-- x2: the plot of the calling end was empty in data mode. It now shows the PCM samples in pairs, and the correct number of levels.
-
-- T.38: a fax on T.38 has no line signal, so the plot is empty. The call card and the plot now say that the fax is on T.38.
-
-### Also tested
-
-- V.92 with PCM upstream against Netstalgia on its SIP line: 56 000 down, 42 666 up, V.42 and V.44.
-
-The [6.0.0 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.0.0) lists the earlier changes.
+The [6.1.0 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.1.0) lists the earlier changes.
