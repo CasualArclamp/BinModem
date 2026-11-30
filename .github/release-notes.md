@@ -11,49 +11,30 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.1.1
+## What's new in 6.1.2
 
-Version 6.1.1 corrects three V.34 faults of versions 6.0.0 and 6.1.0, and adds colour grades to the **distant modem and call** panel (PR 132).
+Version 6.1.2 corrects the V.34 echo canceller on a SIP trunk where the echo of this end moves (PR 133).
 
-### V.34: the modem stays in step with the line
+### V.34: the echo is found in training when it is past the round trip
 
-- **Fault:** some seconds after a V.34 call connected, the window became very slow and then the call ended. The total processor load stayed low, because one thread only was at its limit.
-- **Cause:** when the signal was lost, the receiver tried a resync 107 times each second. One try takes 15 ms with a far end that uses precoding. The search for the data frames near their last position also started again without end, and with the 64-state trellis code it used a third of a processor.
-- **Correction:** the receiver tries a resync less frequently after the signal has been lost for 0.15 s, and one try now uses up to eight threads. The search near the last position stops after two superframes, and the full search continues alone. The trellis step of the two searches is also faster.
-- **Tested** with a replay of the call that showed the fault. In data mode the modem needed up to 1.58 s for 0.5 s of audio. It now needs 0.07 to 0.30 s. A live call had no lag.
+- **Fault:** on four calls of five, the status showed "reflection not found". No far echo was cancelled, and phase 4 trained to 28 dB where a cancelled call gets 33 dB.
+- **Cause:** the reflection was up to 40 ms further back than the round trip that phase 2 measured. The finder searched only to 4 ms past the round trip. With a round trip of more than 1 s, the finder also started before the echo of our TRN was back.
+- **Correction:** on a network line the finder searches to 100 ms past the round trip, and it starts when the echo is back. Our TRN of phase 3 can now be 3 s long, where the limit was 2 s.
+- **Tested** with replays of four failed calls: the reflection is found in three, and the fourth stopped in phase 3. Two live calls after the correction found the reflection, with 13.7 and 14.0 dB removed.
 
-### V.34: the auxiliary channel is off unless you set `ATS75=1`
+### V.34: a weak echo that moved is found again in data mode
 
-- **Fault:** a server modem did not answer our V.42 frames in three calls. It sent idle ones and then cleared the call down. Version 5.10.0 connected to the same number.
-- **Cause, probable:** from 6.0.0 our MP set the auxiliary channel bit by default, for the link reports between two BinModems. The far MP had the bit off. With our bit off, the same modem answered the XID in 1.3 s in two calls, and the second call held for 2 minutes with LAPM.
-- **Correction:** the default of S75 is now 0. Set `ATS75=1` on the two ends for link reports between two BinModems.
+- **Fault:** when the far modem asks for a lower transmit level, our echo is weaker. After the echo moved, a search over one second did not find it, and the far signal stayed at 28 dB.
+- **Correction:** with a weak echo the search continues to four seconds, and it compares the new position with the old position. It takes a shift near whole packets as whole packets. It stops during a rate renegotiation and a retrain, where the repeated MP sequences gave wrong shifts.
+- **Tested** with three new tests on a line model and with replays: the 10 ms moves of two live calls are found after 3 to 5 s. Calls with a strong echo give the same jumps as before, in 0.6 s.
 
-### V.34: the rate goes down when the far signal cannot be read
+### Other changes
 
-- **Fault:** a network echo moved and the canceller did not find it. The far signal came in at 28 dB, where 31 200 bit/s needs 33 dB, and nothing was read for 12 s.
-- **Correction:** this end now examines its own reception each 2 s on all V.34 calls. When the margin stays short, it starts a rate renegotiation to a rate that the line can carry. Before, it did this only with a BinModem at the far end. `ATS76=0` sets it off.
-- **Tested** with a two-end test on a line where the noise goes up by 16 dB. No live call has started this action yet.
-- **Known problem:** the echo search is not changed. When a network echo moves and the canceller does not find it, the call continues at a lower rate. On the test line the rate went from 28 800 to 24 000 bit/s.
+- `BINMODEM_RTP_TRACE=<file>` writes the RTP trace to a file. New lines show each packet of ours that leaves early or late, each far packet that comes late, and each step in the far timestamps.
+- The build number in the title bar now follows each commit. It showed an old commit when only another crate changed.
 
-### Colour grades in the distant panel
+### Known problem
 
-- Each row with graded figures has an edge stripe and a dot in one colour.
-- Blue is the best grade. Green, yellow and red follow.
-- A row takes the colour of its worst figure. The modulations row takes the colour of its best item.
-- The grades apply to V.8, V.42, V.34, V.90, V.92, Super G3 fax and V.ARC rows. A row without graded figures stays plain.
-- Put the pointer on a dot to see the legend.
+On a path with jitter, the delay of our send direction changes in steps of 10 ms to 90 ms during a call. The echo moves with each step. The canceller needs 0.6 s or more to follow a step, so the rate can go down, or the call can retrain. On the test line, far packets came up to 85 ms late.
 
-| Figure | Blue | Green | Yellow | Red |
-|---|---|---|---|---|
-| Data rate, bit/s | 31200 or more | 19200 or more | 9600 or more | less |
-| V.90 and V.92 downstream, bit/s | 48000 or more | 40000 or more | 32000 or more | less |
-| Symbol rate | 3429 | 3200 | 2743 to 3000 | 2400 |
-| SNR, dB | 38 or more | 33 or more | 28 or more | less |
-| Round trip, ms | 100 or less | 300 or less | 800 or less | more |
-| Frequency offset, Hz | 0.5 or less | 2 or less | 5 or less | more |
-| Far clock, ppm | 10 or less | 50 or less | 100 or less | more |
-| Slips | 0 | 1 | 2 to 5 | more |
-
-- **Tested** with unit tests for the grader and with sample rows in the window.
-
-The [6.1.0 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.1.0) lists the earlier changes.
+The [6.1.1 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.1.1) lists the earlier changes.
