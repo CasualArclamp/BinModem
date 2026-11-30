@@ -63,6 +63,15 @@ const HISS_MISS: f64 = 0.42;
 /// automode is answering, one offer's tone gives way to the next offer's
 /// signal at the same level, with no quiet between them to start a burst on.
 const RETRY_SECONDS: f64 = 0.1;
+/// A burst that ends can be followed at once by the next from the same far
+/// end, at the same level: V.26 ter's scrambled zeros come 25 ms after its
+/// echo cancellation sequence (6.3.1.3.1 b). In 25 ms the level does not fall
+/// far, and the quiet line can be anywhere -- a burst put aside at its start
+/// leaves it at the burst's own level -- so the next burst need not stand 12
+/// dB clear of it. For this long after a burst ends, a line that comes back
+/// to within 3 dB of that burst's loudest is a burst again.
+const RETURN_SECONDS: f64 = 0.5;
+const RETURN_LEVEL: f64 = 0.7;
 /// A burst that fails its judgement with its level this far above where it
 /// began -- 6 dB -- started under it, and is judged again at once.
 const RISEN: f64 = 2.0;
@@ -137,6 +146,10 @@ pub struct Receiver {
     /// Whether something loud was put aside as no burst, and is still on
     /// the line: see [`RETRY_SECONDS`].
     retrying: bool,
+    /// The loudest of the burst that ended last, and the time since, in
+    /// samples, while [`RETURN_SECONDS`] lasts.
+    returning: Option<(f64, f64)>,
+    return_for: f64,
     since_retry: f64,
     retry_after: f64,
     /// The level a burst was believed at.
@@ -179,6 +192,8 @@ impl Receiver {
             learning: false,
             invalid: 0,
             retrying: false,
+            returning: None,
+            return_for: RETURN_SECONDS * fs,
             since_retry: 0.0,
             retry_after: RETRY_SECONDS * fs,
             started_at: 0.0,
@@ -273,11 +288,21 @@ impl Receiver {
             let off = (self.loudest * self.quiet).sqrt().min(0.5 * self.loudest).max(BELOW_LOUDEST * self.loudest);
             if level < off.max(CARRIER_FLOOR * 0.56) {
                 self.lose();
+                // Remembered for a while: see `RETURN_SECONDS`.
+                self.returning = Some((self.loudest, 0.0));
             }
         } else {
             let rate = if level < self.quiet { self.quiet_fall } else { self.quiet_rise };
             self.quiet += rate * (level - self.quiet);
             let mut start = level > (ABOVE_QUIET * self.quiet).max(CARRIER_FLOOR);
+            if let Some((loudest, since)) = self.returning {
+                if since >= self.return_for {
+                    self.returning = None;
+                } else {
+                    self.returning = Some((loudest, since + 1.0));
+                    start |= level > RETURN_LEVEL * loudest;
+                }
+            }
             if self.retrying {
                 self.since_retry += 1.0;
                 if level < 0.5 * self.quiet || level < CARRIER_FLOOR {
@@ -289,6 +314,7 @@ impl Receiver {
                 }
             }
             if start {
+                self.returning = None;
                 self.present = true;
                 self.since_present = 0;
                 self.since_retry = 0.0;

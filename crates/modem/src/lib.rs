@@ -402,7 +402,8 @@ impl Pump {
     /// How long the line takes there and back, where the start-up measured it.
     ///
     /// V.32 does in 5.4's counter/timer and V.34 in phase 2's ranging, both
-    /// before a bit of data has crossed. V.22bis and Bell 103 have nothing to
+    /// before a bit of data has crossed, and V.26 ter in its echo
+    /// cancellation sequence. V.22bis and Bell 103 have nothing to
     /// measure it with.
     fn round_trip_ms(&self) -> Option<u32> {
         match self {
@@ -415,7 +416,8 @@ impl Pump {
             Self::V22bis(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
             // A leased circuit has no round trip that anything measures.
             Self::Bell103(_) | Self::Bell212(_) | Self::Bell202(_) | Self::V33(_) => None,
-            Self::V23(_) | Self::V26(_) | Self::V26ter(_) => None,
+            Self::V26ter(m) => m.round_trip().map(|s| (s * 1000.0).round() as u32),
+            Self::V23(_) | Self::V26(_) => None,
         }
     }
 

@@ -197,3 +197,44 @@ fn an_automode_answerer_offers_v23_and_v26_ter() {
     assert_eq!(p.host.standard(), "V.26 ter");
     p.converse(2.0, 1.0);
 }
+
+#[test]
+fn v26t_over_g711_with_delay() {
+    // A SIP line: G.711 mu-law at 8 kHz, a one-way delay, and the window's
+    // drive of a tenth. The calling end used to lose the answering end in
+    // the 25 ms gap before its scrambled zeros (6.3.1.3.1 b) and never find
+    // it again: it stayed at "awaiting zeros", and the answering end at
+    // "scrambled zeros". 15 and 20 ms were the delays that did it. Behind
+    // two jitter buffers the delay is 350 ms, and the round trip is then as
+    // long as the calling end's echo cancellation sequence: it trained while
+    // the answering end's zeros were still arriving.
+    fn g711(x: f64) -> f64 {
+        let v = (x * 32767.0).clamp(-32768.0, 32767.0) as i16;
+        f64::from(sip::g711::ulaw_decode(sip::g711::ulaw_encode(v))) / 32767.0
+    }
+    const FS: f64 = 8000.0;
+    for delay_ms in [15.0, 20.0, 60.0, 200.0, 350.0, 500.0] {
+        let mut caller = Modem::new(FS);
+        let mut host = Modem::new(FS);
+        Pair::type_at(&mut caller, "AT+MS=V26T");
+        Pair::type_at(&mut host, "AT+MS=V26T");
+        Pair::type_at(&mut host, "ATA");
+        Pair::type_at(&mut caller, "ATD5551234");
+        let delay = (delay_ms * FS / 1000.0) as usize;
+        let mut to_host = std::collections::VecDeque::from(vec![0.0; delay]);
+        let mut to_caller = std::collections::VecDeque::from(vec![0.0; delay]);
+        let (mut from_caller, mut from_host) = (0.0, 0.0);
+        for _ in 0..(30.0 * FS) as usize {
+            to_host.push_back(g711(0.1 * from_caller));
+            to_caller.push_back(g711(0.1 * from_host));
+            from_caller = caller.step(to_caller.pop_front().unwrap_or(0.0));
+            from_host = host.step(to_host.pop_front().unwrap_or(0.0));
+            caller.take_dte();
+            host.take_dte();
+        }
+        assert_eq!(caller.state(), State::Data, "{delay_ms} ms: caller at {}", caller.line_phase());
+        assert_eq!(host.state(), State::Data, "{delay_ms} ms: host at {}", host.line_phase());
+        // And V.42 is on: the detection phase waits a round trip longer.
+        assert!(caller.error_controlled() && host.error_controlled(), "{delay_ms} ms: no error control");
+    }
+}
