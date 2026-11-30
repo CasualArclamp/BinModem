@@ -1057,6 +1057,9 @@ pub struct V34Training {
     /// Rate renegotiations and cleardowns from data mode, either end's, and
     /// whether the last was a cleardown that ended the call.
     pub renegotiations: u32,
+    /// What this end's transmitter is down by now, in dB: what the far end's
+    /// INFO1 asked for, or what a link report has since led to.
+    pub reduction: u8,
     /// Full retrains from data mode, all the way back through phase 2 (11.5).
     pub retrains: u32,
     pub cleared_down: bool,
@@ -1107,6 +1110,7 @@ impl V34Report {
                 far_mp: t.far_mp(),
                 rates: t.rates(),
                 renegotiations: t.renegotiations(),
+                reduction: t.transmit_reduction(),
                 retrains: startup.retrains(),
                 cleared_down: t.status() == v34::training::Status::ClearedDown,
                 found_again: t.found_again(),
@@ -1118,7 +1122,7 @@ impl V34Report {
     fn mp(mp: &v34::mp::Mp) -> String {
         let enabled = (1..=14).filter(|r| mp.rates >> (r - 1) & 1 == 1).count();
         format!(
-            "up to {} call to answer and {} answer to call, {}-state trellis{}{}, {} rates{}, {}",
+            "up to {} call to answer and {} answer to call, {}-state trellis{}{}, {} rates{}, {}{}",
             u32::from(mp.call_to_answer) * 2400,
             u32::from(mp.answer_to_call) * 2400,
             match mp.trellis {
@@ -1130,21 +1134,48 @@ impl V34Report {
             if mp.expanded_shaping { ", expanded shaping" } else { "" },
             enabled,
             if mp.asymmetric { " either way" } else { ", the same both ways" },
-            if mp.precoding.is_some() { "precoding coefficients" } else { "no precoding" }
+            match mp.precoding {
+                None => "no precoding (Type 0)".to_owned(),
+                Some(h) if h.iter().all(|&c| c == (0, 0)) => "precoding coefficients of zero".to_owned(),
+                // 14 bits after the point (Table 21).
+                Some(h) => format!(
+                    "precoding coefficients {}",
+                    h.map(|(re, im)| format!("{:+.2}{:+.2}j", f64::from(re) / 16384.0, f64::from(im) / 16384.0)).join(" ")
+                ),
+            },
+            if mp.auxiliary { ", auxiliary channel" } else { "" }
         )
     }
 
-    /// One direction's settlement, as the panel says it.
-    fn direction(rate: v34::info::SymbolRate, probed: v34::info::Probed) -> String {
+    /// One direction's settlement, as the panel says it: with the power
+    /// reduction its receiver asked its transmitter for in INFO1, and how
+    /// much more that receiver said it could take (Tables 15 and 16).
+    fn direction(rate: v34::info::SymbolRate, probed: v34::info::Probed, power: (u8, u8)) -> String {
         if probed.max_rate == 0 {
             return format!("{} symbols/s, unusable", rate.nominal());
         }
         format!(
-            "{} symbols/s, {} bit/s, {} carrier, pre-emphasis {}",
+            "{} symbols/s, {} bit/s, {} carrier, pre-emphasis {}, power down {} dB asked, {} more tolerated",
             rate.nominal(),
             u32::from(probed.max_rate) * 2400,
             if probed.high_carrier { "high" } else { "low" },
-            probed.pre_emphasis
+            probed.pre_emphasis,
+            power.0,
+            power.1
+        )
+    }
+
+    /// The rest of an INFO1, as the panel says it: the MD its sender will
+    /// send in phase 3, in steps of 35 ms, and how far off 1050 Hz it heard
+    /// the other end's probing tone.
+    fn info1_rest(md_length: u8, offset: Option<f64>) -> String {
+        format!(
+            "{}, heard the 1050 Hz tone {}",
+            match md_length {
+                0 => "no MD".to_owned(),
+                n => format!("MD of {} ms", u32::from(n) * 35),
+            },
+            offset.map_or("with an offset it could not measure".to_owned(), |hz| format!("{hz:+.2} Hz off"))
         )
     }
 
@@ -1176,6 +1207,31 @@ impl V34Report {
                     if far.transmit_3429 { "" } else { ", 3429 not allowed" }
                 ),
             ));
+            // The rest of INFO0 (Table 14).
+            let carriers = |low: bool, high: bool| match (low, high) {
+                (true, true) => "low and high",
+                (true, false) => "low",
+                (false, true) => "high",
+                (false, false) => "none",
+            };
+            rows.push((
+                "V.34 far INFO0",
+                format!(
+                    "{}, carriers at 3000 {} and at 3200 {}, the two symbol rates up to {} step{} apart, {} clock{}",
+                    if far.can_reduce_power { "can reduce its power" } else { "cannot reduce its power" },
+                    carriers(far.low_carrier_3000, far.high_carrier_3000),
+                    carriers(far.low_carrier_3200, far.high_carrier_3200),
+                    far.asymmetry,
+                    if far.asymmetry == 1 { "" } else { "s" },
+                    match far.clock & 3 {
+                        0 => "internal",
+                        1 => "receive-timed",
+                        2 => "external",
+                        _ => "reserved",
+                    },
+                    if far.cme { ", a CME modem" } else { "" }
+                ),
+            ));
         }
         if let Some(rtd) = self.round_trip {
             rows.push(("round trip", format!("{:.0} ms", rtd * 1000.0)));
@@ -1200,17 +1256,36 @@ impl V34Report {
             ));
         }
         if let (Some(info1c), Some(info1a)) = (self.info1c, self.info1a) {
+            // Each end's INFO1 asks the other end's transmitter: INFO1c
+            // the answer modem's, INFO1a the call modem's.
             let answer_to_call = Self::direction(
                 info1a.answer_to_call,
                 info1c.probed[info1a.answer_to_call.index() as usize],
+                (info1c.min_power_reduction, info1c.additional_power_reduction),
             );
-            let call_to_answer = Self::direction(info1a.call_to_answer, info1a.probed);
+            let call_to_answer = Self::direction(
+                info1a.call_to_answer,
+                info1a.probed,
+                (info1a.min_power_reduction, info1a.additional_power_reduction),
+            );
             let (towards_us, towards_them) = match self.role {
                 v34::phase2::Role::Call => (answer_to_call, call_to_answer),
                 v34::phase2::Role::Answer => (call_to_answer, answer_to_call),
             };
             rows.push(("V.34 to this end", towards_us));
             rows.push(("V.34 from this end", towards_them));
+            let (far_info1, our_info1) = match self.role {
+                v34::phase2::Role::Call => (
+                    Self::info1_rest(info1a.md_length, info1a.frequency_offset),
+                    Self::info1_rest(info1c.md_length, info1c.frequency_offset),
+                ),
+                v34::phase2::Role::Answer => (
+                    Self::info1_rest(info1c.md_length, info1c.frequency_offset),
+                    Self::info1_rest(info1a.md_length, info1a.frequency_offset),
+                ),
+            };
+            rows.push(("V.34 far INFO1", far_info1));
+            rows.push(("V.34 our INFO1", our_info1));
         }
         if let Some(t) = self.training.as_ref() {
             let points = |size: v34::signals::Size| match size {
@@ -1283,6 +1358,18 @@ impl V34Report {
             if let Some(mp) = t.our_mp.as_ref() {
                 rows.push(("V.34 our MP", Self::mp(mp)));
             }
+            if let (Some(ours), Some(far)) = (t.our_mp.as_ref(), t.far_mp.as_ref()) {
+                rows.push((
+                    "V.34 auxiliary",
+                    match (ours.auxiliary, far.auxiliary) {
+                        (true, true) => "on: both MPs enable it".to_owned(),
+                        (true, false) => "off: only this end's MP enables it".to_owned(),
+                        (false, true) => "off: only the far end's MP enables it".to_owned(),
+                        (false, false) => "off: neither MP enables it".to_owned(),
+                    },
+                ));
+            }
+            rows.push(("V.34 power", format!("this end sends {} dB under its nominal level", t.reduction)));
             if let Some((transmit, receive)) = t.rates {
                 rows.push((
                     "V.34 rates",
