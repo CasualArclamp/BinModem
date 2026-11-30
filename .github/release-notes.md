@@ -25,14 +25,15 @@ Version 6.1.1 corrects three V.34 faults of versions 6.0.0 and 6.1.0, and adds c
 ### V.34: the auxiliary channel is off unless you set `ATS75=1`
 
 - **Fault:** a server modem did not answer our V.42 frames in three calls. It sent idle ones and then cleared the call down. Version 5.10.0 connected to the same number.
-- **Cause, probable:** from 6.0.0 our MP set the auxiliary channel bit by default, for the link reports between two BinModems. The far MP had the bit off. With our bit off, the same modem answered the XID in 1.3 s. This is the result of one call.
+- **Cause, probable:** from 6.0.0 our MP set the auxiliary channel bit by default, for the link reports between two BinModems. The far MP had the bit off. With our bit off, the same modem answered the XID in 1.3 s in two calls, and the second call held for 2 minutes with LAPM.
 - **Correction:** the default of S75 is now 0. Set `ATS75=1` on the two ends for link reports between two BinModems.
 
 ### V.34: the rate goes down when the far signal cannot be read
 
 - **Fault:** a network echo moved and the canceller did not find it. The far signal came in at 28 dB, where 31 200 bit/s needs 33 dB, and nothing was read for 12 s.
 - **Correction:** this end now examines its own reception each 2 s on all V.34 calls. When the margin stays short, it starts a rate renegotiation to a rate that the line can carry. Before, it did this only with a BinModem at the far end. `ATS76=0` sets it off.
-- **Tested** with a two-end test on a line where the noise goes up by 16 dB. No live call was made with this correction. The echo search itself is not changed.
+- **Tested** with a two-end test on a line where the noise goes up by 16 dB. No live call has started this action yet.
+- **Known problem:** the echo search is not changed. When a network echo moves and the canceller does not find it, the call continues at a lower rate. On the test line the rate went from 28 800 to 24 000 bit/s.
 
 ### Colour grades in the distant panel
 
