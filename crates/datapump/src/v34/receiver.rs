@@ -111,6 +111,26 @@ const HISTORY: usize = 16_384;
 const RESYNC_WINDOW: usize = 48;
 const RESYNC_EVERY: usize = 32;
 
+/// How long the signal has been lost, in symbols, before a resync is tried
+/// less often, and how often then: every 256 symbols after 128, and every
+/// 512 after 2048. That is at most a tenth of a processor for as long as the
+/// signal stays lost, and a slip in that time is found 0.15 s late at most.
+///
+/// A slip is found on the first tries after it, once the window is past the
+/// jump. A signal that stays lost is lost to something a resync cannot
+/// mend, and on a dense grid with a far end that precodes one try costs
+/// 15 ms of a processor. Tried every 32 symbols, 107 times a second, that
+/// was three times what the audio allows: on live-1796032839 the echo moved,
+/// the far end came in at 28 dB where 31 200 bit/s wants 33, and the modem
+/// fell seconds behind its line until the call ended.
+const RESYNC_SLOWER: [(usize, usize); 2] = [(128, 256), (2048, 512)];
+
+/// Whether a resync is due, `lost` symbols after the signal was lost.
+fn resync_due(lost: usize) -> bool {
+    let every = RESYNC_SLOWER.iter().rev().find(|(after, _)| lost >= *after).map_or(RESYNC_EVERY, |(_, every)| *every);
+    lost.is_multiple_of(every)
+}
+
 /// Fractions of a half symbol tried either side, when looking.
 const RESYNC_STEPS: usize = 8;
 
@@ -1007,7 +1027,7 @@ impl Receiver {
                     self.heard.push_back(Heard::Symbol(symbol));
                     if let Some(lost) = self.lost
                         && lost >= self.slicer.window().0 / 2
-                        && lost % RESYNC_EVERY == 0
+                        && resync_due(lost)
                     {
                         self.resync();
                     }

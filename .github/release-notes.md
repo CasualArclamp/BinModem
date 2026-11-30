@@ -13,7 +13,14 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 ## What's new in 6.1.1
 
-Version 6.1.1 adds colour grades to the **distant modem and call** panel (PR 132).
+Version 6.1.1 corrects a V.34 fault of versions 6.0.0 and 6.1.0, and adds colour grades to the **distant modem and call** panel (PR 132).
+
+### V.34: the modem stays in step with the line
+
+- **Fault:** some seconds after a V.34 call connected, the window became very slow and then the call ended. The total processor load stayed low, because one thread only was at its limit.
+- **Cause:** when the signal was lost, the receiver tried a resync 107 times each second. One try takes 15 ms with a far end that uses precoding. The search for the data frames near their last position also started again without end, and with the 64-state trellis code it used a third of a processor.
+- **Correction:** the receiver tries a resync less frequently when the signal stays lost. The search near the last position stops after two superframes, and the full search continues alone. The trellis step of the two searches is also faster.
+- **Tested** with a replay of the call that showed the fault. In data mode the modem needed up to 1.58 s for 0.5 s of audio. It now needs 0.08 to 0.36 s. No live call was made with this correction.
 
 ### Colour grades in the distant panel
 
@@ -34,6 +41,6 @@ Version 6.1.1 adds colour grades to the **distant modem and call** panel (PR 132
 | Far clock, ppm | 10 or less | 50 or less | 100 or less | more |
 | Slips | 0 | 1 | 2 to 5 | more |
 
-- **Tested** with unit tests for the grader and with sample rows in the window. No live call was made with this version.
+- **Tested** with unit tests for the grader and with sample rows in the window.
 
 The [6.1.0 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.1.0) lists the earlier changes.

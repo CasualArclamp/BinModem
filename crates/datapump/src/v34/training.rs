@@ -506,6 +506,17 @@ const STRAYED_COST: f64 = 1.0;
 /// second or so.
 const STRAYED_SYMBOLS: usize = 1000;
 
+/// Superframes in a row a refinder may find nothing near where the frames
+/// were before the acquirer is left to look alone.
+///
+/// A refinder steps a trellis for each of 241 places at every symbol. With
+/// 64 states that is a third of a processor, and a signal too poor to
+/// decode kept one going without end. The second superframe is for a slip
+/// that came after the search began. After that the frames are not near
+/// where they were, or cannot be read at all, and the acquirer looks
+/// everywhere for a fifth of the work.
+const REFINDS: u32 = 2;
+
 /// The far end's 2D symbols, while this end listens for its E, whose average
 /// distance from sixteen points is past this -- or which the receiver cannot
 /// lock on to as sixteen points at all -- for longer than a slip takes to find
@@ -1097,6 +1108,8 @@ pub struct Modem {
     /// Beside the acquirer after a slip: looks for the frames near where
     /// they were, and is usually sure of them long before the acquirer.
     refinder: Option<Refinder>,
+    /// Superframes in a row the refinder has found nothing in.
+    refinds: u32,
     /// Times the refinder found the frames before the acquirer did.
     refound: u32,
     slips_seen: u32,
@@ -1190,6 +1203,7 @@ impl Modem {
             precoding: [(0, 0); 3],
             acquirer: None,
             refinder: None,
+            refinds: 0,
             refound: 0,
             slips_seen: 0,
             strayed: 0,
@@ -1726,6 +1740,7 @@ impl Modem {
                         Acquired::Searching => {}
                         Acquired::Found(decoder) => {
                             self.refinder = None;
+                            self.refinds = 0;
                             self.acquirer = None;
                             self.found_again += 1;
                             self.refound += 1;
@@ -1737,10 +1752,14 @@ impl Modem {
                         // there again: the slip that moved the frames may
                         // still be to come, as when the decoder strayed
                         // before the receiver found the slip that made it.
+                        //
+                        // Only [`REFINDS`] times: after that the acquirer,
+                        // which looks everywhere, goes on alone.
                         Acquired::Nothing => {
                             let at = refinder.expected_now();
                             let params = *refinder.params();
-                            self.refinder = Some(Refinder::new(params, at));
+                            self.refinds += 1;
+                            self.refinder = (self.refinds < REFINDS).then(|| Refinder::new(params, at));
                         }
                     }
                 }
@@ -1750,6 +1769,7 @@ impl Modem {
                         Acquired::Found(decoder) => {
                             self.acquirer = None;
                             self.refinder = None;
+                            self.refinds = 0;
                             self.found_again += 1;
                             // An E that never came was sent all the same: its
                             // data is here. Where its B1 was is not known, and
