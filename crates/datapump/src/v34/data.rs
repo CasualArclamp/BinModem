@@ -1288,25 +1288,27 @@ enum Y0 {
 /// (see [`Y0`]). The cheapest path's cost is taken out
 /// of every metric and returned; `back`, if given, keeps where each state came
 /// from and whether Y0 went out inverted to get there.
-fn step(metrics: &mut Vec<f64>, table: &[f64], code: Code, y0: Y0, mut back: Option<&mut Vec<(u8, bool)>>) -> f64 {
-    let mut next = vec![f64::MAX; code.states()];
+fn step(metrics: &mut [f64], table: &[f64], code: Code, y0: Y0, mut back: Option<&mut Vec<(u8, bool)>>) -> f64 {
+    let moves = transitions(code);
+    let mut next = [f64::MAX; 64];
+    let next = &mut next[..code.states()];
     for (state, &from) in metrics.iter().enumerate() {
         if from == f64::MAX {
             continue;
         }
         let out = usize::from(code.output(state as u8));
-        for y in (0..16u8).filter(|y| y & !code.inputs() == 0) {
-            let plain = table[out * 16 + y as usize];
-            let turned = table[(1 - out) * 16 + y as usize];
+        let plain = &table[out * 16..out * 16 + 16];
+        let turned = &table[(1 - out) * 16..(1 - out) * 16 + 16];
+        for &(y, to) in &moves[state] {
+            let (y, to) = (usize::from(y), usize::from(to));
             let (d, flipped) = match y0 {
-                Y0::Free if turned < plain => (turned, true),
-                Y0::Inverted => (turned, true),
-                _ => (plain, false),
+                Y0::Free if turned[y] < plain[y] => (turned[y], true),
+                Y0::Inverted => (turned[y], true),
+                _ => (plain[y], false),
             };
             if d == f64::MAX {
                 continue;
             }
-            let to = code.next(state as u8, y) as usize;
             if from + d < next[to] {
                 next[to] = from + d;
                 if let Some(back) = back.as_deref_mut() {
@@ -1316,13 +1318,38 @@ fn step(metrics: &mut Vec<f64>, table: &[f64], code: Code, y0: Y0, mut back: Opt
         }
     }
     let floor = next.iter().copied().fold(f64::MAX, f64::min);
-    for m in &mut next {
+    for m in next.iter_mut() {
         if *m != f64::MAX {
             *m -= floor;
         }
     }
-    *metrics = next;
+    metrics.copy_from_slice(next);
     floor
+}
+
+/// One state's moves: each input the code takes, and the state it leads to.
+type Moves = Vec<(u8, u8)>;
+
+/// For each state of a code, the inputs it takes and the state each leads
+/// to, inputs in rising order. Worked out once: a search steps hundreds of
+/// trial paths for each symbol, and with 64 states and 16 inputs the
+/// encoder's logic for each branch was most of what a search cost.
+fn transitions(code: Code) -> &'static [Moves] {
+    static TABLES: std::sync::OnceLock<[Vec<Moves>; 3]> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        [Code::States16, Code::States32, Code::States64].map(|code| {
+            (0..code.states() as u8)
+                .map(|state| {
+                    (0..16u8).filter(|y| y & !code.inputs() == 0).map(|y| (y, code.next(state, y))).collect()
+                })
+                .collect()
+        })
+    });
+    match code {
+        Code::States16 => &tables[0],
+        Code::States32 => &tables[1],
+        Code::States64 => &tables[2],
+    }
 }
 
 #[cfg(test)]

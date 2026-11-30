@@ -12,6 +12,7 @@ use crate::engine::{Control, FFT_SIZE, SCOPE_LEN, SPECTRUM_BINS};
 use crate::live;
 use crate::net;
 use crate::scopes::{self, Waterfall};
+use crate::grade;
 use crate::theme;
 use crate::speed;
 use proxy::Route;
@@ -6646,23 +6647,10 @@ the page comes as packets, with no line signal".into());
             );
             return;
         }
-        egui::Grid::new("distant-rows")
-            .num_columns(2)
-            .spacing([10.0, 4.0])
-            .show(ui, |ui| {
-                for (key, value) in &self.frame.distant {
-                    ui.label(RichText::new(*key).monospace().small().color(dim));
-                    // Wrapped, because a list of modulations is longer than the
-                    // panel and truncating it would hide the interesting end.
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(value).monospace().small().color(bright),
-                        )
-                        .wrap(),
-                    );
-                    ui.end_row();
-                }
-            });
+        let font = egui::FontId::monospace(egui::TextStyle::Small.resolve(ui.style()).size);
+        // A row with graded figures has an edge stripe and a dot in the
+        // colour of its worst grade: blue, green, yellow, red.
+        grade::rows(ui, &self.frame.distant[..], &font, dim, bright);
     }
 
     /// Label for the symbol scope, as the modem itself reports it.

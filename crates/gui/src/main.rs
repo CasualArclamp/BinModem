@@ -45,6 +45,7 @@ mod crashlog;
 mod dialin;
 mod document;
 mod faxwin;
+mod grade;
 mod console;
 mod contacts;
 mod engine;

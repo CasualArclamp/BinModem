@@ -119,8 +119,9 @@ steps higher. To send Type 0 MPs with no coefficients, set
 
 The 200 bit/s auxiliary channel (V.34 8.3) works. Each data frame carries W
 auxiliary bits in the place of I1 of the first group, as AMP gives. The
-auxiliary bits are not scrambled. Our MP enables the channel by default
-(`ATS75=1`). The channel is on only when the MPs of both ends enable it. The
+auxiliary bits are not scrambled. Our MP enables the channel only with
+`ATS75=1`: the default is off, because one server modem did not answer V.42
+with the bit on. The channel is on only when the MPs of both ends enable it. The
 modem control of V.34 Annex A is not done.
 
 Two BinModems use the channel for link reports. Each end tells the other end

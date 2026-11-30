@@ -111,6 +111,34 @@ const HISTORY: usize = 16_384;
 const RESYNC_WINDOW: usize = 48;
 const RESYNC_EVERY: usize = 32;
 
+/// How long the signal has been lost, in symbols, before a resync is tried
+/// less often, and how often then: every 128 symbols after 512, and every
+/// 512 after 2048.
+///
+/// A slip is found on the first tries after it, once the window is past the
+/// jump, and an echo that drifts under the canceller on one of the first
+/// fifty: with two sound card clocks 21 ppm apart, tries up to 1632 symbols
+/// after the loss found the signal again, and the data was lost without
+/// them. A signal that stays lost longer is lost to something a resync
+/// cannot mend, and on a dense grid with a far end that precodes one try
+/// costs 15 ms of a processor. Tried every 32 symbols without end, 107
+/// times a second, that was three times what the audio allows: on
+/// live-1796032839 the echo moved, the far end came in at 28 dB where
+/// 31 200 bit/s wants 33, and the modem fell seconds behind its line until
+/// the call ended. Every 512 symbols is a tenth of a processor.
+const RESYNC_SLOWER: [(usize, usize); 2] = [(512, 128), (2048, 512)];
+
+/// Threads a resync on a dense grid reads its timings on, at most. The
+/// timings are independent, and a try on one thread holds the audio up for
+/// 15 ms, with the first tries after a loss 9 ms apart.
+const RESYNC_THREADS: usize = 8;
+
+/// Whether a resync is due, `lost` symbols after the signal was lost.
+fn resync_due(lost: usize) -> bool {
+    let every = RESYNC_SLOWER.iter().rev().find(|(after, _)| lost >= *after).map_or(RESYNC_EVERY, |(_, every)| *every);
+    lost.is_multiple_of(every)
+}
+
 /// Fractions of a half symbol tried either side, when looking.
 const RESYNC_STEPS: usize = 8;
 
@@ -1007,7 +1035,7 @@ impl Receiver {
                     self.heard.push_back(Heard::Symbol(symbol));
                     if let Some(lost) = self.lost
                         && lost >= self.slicer.window().0 / 2
-                        && lost % RESYNC_EVERY == 0
+                        && resync_due(lost)
                     {
                         self.resync();
                     }
@@ -1402,12 +1430,31 @@ impl Receiver {
                 .map_or(Complex::ONE, |(_, c)| c);
             fit(outputs, coarse)
         };
+        // Each timing on its own, so several at once: in the order of the
+        // steps all the same, so that the result is what one thread makes.
+        let try_step = |step: usize| {
+            let moved = (step as f64 / DENSE_STEPS as f64 - 1.0) * half;
+            let outputs = outputs_at(self, moved)?;
+            let (found, c) = settle(&outputs);
+            Some((found, moved, c))
+        };
+        let steps: Vec<usize> = (0..2 * DENSE_STEPS).collect();
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(RESYNC_THREADS);
+        let tried: Vec<Option<(f64, f64, Complex)>> = if threads < 2 {
+            steps.iter().map(|&step| try_step(step)).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let share = steps.len().div_ceil(threads);
+                let running: Vec<_> = steps
+                    .chunks(share)
+                    .map(|chunk| scope.spawn(|| chunk.iter().map(|&step| try_step(step)).collect::<Vec<_>>()))
+                    .collect();
+                running.into_iter().flat_map(|thread| thread.join().expect("a resync thread panicked")).collect()
+            })
+        };
         let mut readings = Vec::new();
         let mut best: Option<(f64, f64, Complex)> = None;
-        for step in 0..2 * DENSE_STEPS {
-            let moved = (step as f64 / DENSE_STEPS as f64 - 1.0) * half;
-            let Some(outputs) = outputs_at(self, moved) else { continue };
-            let (found, c) = settle(&outputs);
+        for (found, moved, c) in tried.into_iter().flatten() {
             readings.push(found);
             if best.is_none_or(|b| found < b.0) {
                 best = Some((found, moved, c));
