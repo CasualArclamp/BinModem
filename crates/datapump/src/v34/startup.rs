@@ -263,6 +263,10 @@ impl Modem {
             heard.push(line);
         }
         self.echo.set_adapting(training);
+        // A renegotiation or a retrain is not data: sequences that repeat,
+        // which a search for a moved echo mistakes for one.
+        let retraining = self.status() == Status::Retraining;
+        self.echo.hold_network_search(retraining);
         let cleaned = self.echo.process(self.sent, line);
         if self.search_in > 0 {
             self.search_in -= 1;

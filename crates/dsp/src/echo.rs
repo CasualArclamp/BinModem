@@ -315,6 +315,12 @@ fn network_fft() -> &'static Fft {
     FFT.get_or_init(|| Fft::new(NETWORK_FFT))
 }
 
+/// The same for a search over more than a second (see [`NETWORK_LONG`]).
+fn network_long_fft() -> &'static Fft {
+    static FFT: OnceLock<Fft> = OnceLock::new();
+    FFT.get_or_init(|| Fft::new(NETWORK_LONG_FFT))
+}
+
 fn kaiser_sinc(fraction: f64) -> [f64; 2 * HALF] {
     let mut row = [0.0; 2 * HALF];
     if fraction == 0.0 {
@@ -478,7 +484,7 @@ impl Drift {
     /// Reference to keep beyond the taps and the delay, for a search.
     fn spare(&self) -> usize {
         if self.network.is_some() {
-            HISTORY_SPARE.max(NETWORK_SEARCH + 2 * NETWORK_REACH + 2)
+            HISTORY_SPARE.max(NETWORK_LONG + 2 * NETWORK_REACH + 2)
         } else {
             HISTORY_SPARE
         }
@@ -702,6 +708,53 @@ const NETWORK_SNAP: f64 = 0.25;
 /// 300 times the median shift.
 const NETWORK_SEARCH: usize = 16_000;
 
+/// The longest a search looks at when the echo is too weak for a second to
+/// tell where it is: four seconds.
+///
+/// What the right shift explains over the others grows with the window and
+/// with the echo's power against the far end's. A second is enough with the
+/// echo 21 dB under the far end. On two V.34 calls over a SIP trunk
+/// (live-1796034486 and live-1796037102) this end sent 10 dB lower, the echo
+/// was that much weaker, and a reading had noise of 2.6 where the other
+/// calls had 0.8. The echo moved by 160 samples, the searches saw the new
+/// place stand 23 to 30 times over the median, among chance shifts that
+/// stood as far, and the far end came in at 28 dB where it had been at 33
+/// until the call retrained or slowed down. Four times the window gives the
+/// right shift four times the standing, and chance none.
+const NETWORK_LONG: usize = 64_000;
+
+/// Past a second, a search every half second.
+const NETWORK_LONG_STEP: usize = 8_000;
+
+/// The noise of one reading (see [`NetworkGain`]) past which a second cannot
+/// tell, and the search goes on to [`NETWORK_LONG`]. Then no window under a
+/// second is believed: at that noise such a window measures the echo's gain
+/// to no better than one either way, and a wrong shift passes as often as
+/// the right one. With the echo 18 to 25 dB under the far end a reading had
+/// noise of 0.15 to 0.8.
+const NETWORK_NOISY: f64 = 1.2;
+
+/// With an echo that weak, the shortest window believed, how many times
+/// more than the median shift the best must explain, and how many times
+/// more than the shift the taps read the echo at now.
+///
+/// Chance stands higher over a long window of a band-limited signal than
+/// [`NETWORK_STANDS`] allows for, and on the live calls the right shift
+/// stood no higher than the best of chance: 30 to 47 times over the median
+/// from two seconds on, with chance shifts at 25 to 36. What told them apart
+/// was the place the echo had left. The right shift explained 17 to 50
+/// times what that place did, and more when it explained nothing. On a line
+/// model with the echo 31 dB under the far end and still, two searches in a
+/// row found the same wrong whole packet standing 24 times over the median,
+/// and the canceller went there: it explained 5 and 8 times what the echo's
+/// own place did.
+const NETWORK_LONG_LEAST: usize = 32_000;
+const NETWORK_LONG_STANDS: f64 = 25.0;
+const NETWORK_LONG_OVER: f64 = 12.0;
+
+/// The transform a search over [`NETWORK_LONG`] correlates with.
+const NETWORK_LONG_FFT: usize = 131_072;
+
 /// The shortest window searched: 0.3 s. V.32bis renegotiates down after
 /// about a second of errors, so the search may not wait for a whole second.
 /// A search that finds nothing is made again every tenth of a second over a
@@ -777,11 +830,14 @@ struct Verdict {
 impl Verdict {
     /// Whether this could be where the echo went: a move, clear by `clear`
     /// of the others, and an echo about as loud as the taps expect.
-    fn possible(&self, clear: f64) -> bool {
+    ///
+    /// `spread` is how far the gain's own noise may put it over that: none
+    /// with an echo a second can tell.
+    fn possible(&self, clear: f64, spread: f64) -> bool {
         self.shift.abs() > NETWORK_SLACK
             && self.stands > NETWORK_STANDS
             && self.clear > clear
-            && (0.5..=1.5).contains(&self.gain)
+            && (0.5..=1.5 + spread).contains(&self.gain)
     }
 }
 
@@ -844,8 +900,13 @@ struct NetworkGain {
     /// Samples with the gain at nothing since the echo was last looked for.
     idle: usize,
     /// What the network echo's taps have had to explain: what arrived, less
-    /// what the near taps took out. Newest first, a search's worth.
+    /// what the near taps took out. Newest first, the longest search's worth.
     heard: VecDeque<f64>,
+    /// The noise of the last reading: the far end against the estimate.
+    noise: f64,
+    /// Neither read nor searched for now (see
+    /// [`EchoCanceller::hold_network_search`]).
+    held: bool,
 }
 
 impl NetworkGain {
@@ -863,8 +924,16 @@ impl NetworkGain {
             candidate: None,
             restarted: false,
             idle: 0,
-            heard: VecDeque::from(vec![0.0; NETWORK_SEARCH]),
+            heard: VecDeque::from(vec![0.0; NETWORK_LONG]),
+            noise: 0.0,
+            held: false,
         }
+    }
+
+    /// Whether the echo is too weak for a second's search to tell where it
+    /// is (see [`NETWORK_NOISY`]).
+    fn noisy(&self) -> bool {
+        self.noise > NETWORK_NOISY
     }
 
     /// A gain read from the line, as the gain to use: the echo is on or
@@ -885,16 +954,34 @@ impl NetworkGain {
     fn feed(&mut self, left: f64, estimate: f64, heard: f64) -> Option<usize> {
         self.heard.pop_back();
         self.heard.push_front(heard);
+        if self.held {
+            // Nothing gathered, and no reading: both begin again after.
+            self.gathering = None;
+            self.candidate = None;
+            self.idle = 0;
+            (self.score, self.power, self.left_power, self.count) = (0.0, 0.0, 0.0, 0);
+            return None;
+        }
         let look = match self.gathering.as_mut() {
             Some(gathered) => {
                 *gathered += 1;
                 let window = *gathered;
-                if window >= NETWORK_SEARCH {
+                let longest = if self.noise > NETWORK_NOISY { NETWORK_LONG } else { NETWORK_SEARCH };
+                // A long search that ends with somewhere the echo could be
+                // looks twice more, over the newest of what arrived: a
+                // shift is believed only when two searches find it, and the
+                // next long search is four seconds away. One that ends with
+                // nowhere stops there (see `search_network`).
+                let last = if longest == NETWORK_LONG { longest + 2 * NETWORK_LONG_STEP } else { longest };
+                if window >= last {
                     self.gathering = None;
                 }
-                (window >= NETWORK_FIRST && (window - NETWORK_FIRST).is_multiple_of(NETWORK_WINDOW)
-                    || window >= NETWORK_SEARCH)
-                    .then_some(window.min(NETWORK_SEARCH))
+                let due = if window <= NETWORK_SEARCH {
+                    window >= NETWORK_FIRST && (window - NETWORK_FIRST).is_multiple_of(NETWORK_WINDOW)
+                } else {
+                    (window - NETWORK_SEARCH).is_multiple_of(NETWORK_LONG_STEP)
+                };
+                (due || window >= last).then_some(window.min(longest))
             }
             None if self.gain == 0.0 => {
                 self.idle += 1;
@@ -955,8 +1042,9 @@ impl NetworkGain {
         self.recent.push_back((self.score, self.power, self.left_power));
         if self.power > 1e-12 {
             let off = self.score / self.power;
+            let noise = NETWORK_COLOUR * (self.left_power / NETWORK_WINDOW as f64 / self.power).sqrt();
+            self.noise = noise;
             if std::env::var_os("ECHO_NET_TRACE").is_some() {
-                let noise = NETWORK_COLOUR * (self.left_power / NETWORK_WINDOW as f64 / self.power).sqrt();
                 eprintln!(
                     "echo net: reading off {off:+.2}, gain {:.2}, noise {noise:.2}, agree {}, gathering {:?}",
                     self.gain, self.agree, self.gathering
@@ -1763,9 +1851,14 @@ impl EchoCanceller {
         let (Some(far), Some(network)) = (self.far.as_ref(), drift.network.as_mut()) else {
             return;
         };
-        let window = window.min(NETWORK_SEARCH);
+        let window = window.min(NETWORK_LONG);
         let reach = NETWORK_REACH as i64;
         let length = window + 2 * NETWORK_REACH;
+        // An echo too weak for a second to tell: a shorter window is not
+        // believed, and the gain read over a longer one has noise of its
+        // own, a reading's over the root of the readings in the window.
+        let noisy = network.noisy();
+        let spread = if noisy { network.noise * (NETWORK_WINDOW as f64 / window as f64).sqrt() } else { 0.0 };
         // The far taps' output with the echo `k - reach` samples later than
         // it is held now. The estimate `n` samples ago at shift `s` is entry
         // `n + s + reach`.
@@ -1785,16 +1878,17 @@ impl EchoCanceller {
 
         // The correlation at each shift: the inverse transform of the
         // product of one transform and the conjugate of the other.
-        let fft = network_fft();
-        let (mut hr, mut hi) = (vec![0.0; NETWORK_FFT], vec![0.0; NETWORK_FFT]);
+        let (fft, size) =
+            if length <= NETWORK_FFT { (network_fft(), NETWORK_FFT) } else { (network_long_fft(), NETWORK_LONG_FFT) };
+        let (mut hr, mut hi) = (vec![0.0; size], vec![0.0; size]);
         for (slot, &x) in hr.iter_mut().zip(&network.heard).take(window) {
             *slot = x;
         }
-        let (mut or, mut oi) = (vec![0.0; NETWORK_FFT], vec![0.0; NETWORK_FFT]);
+        let (mut or, mut oi) = (vec![0.0; size], vec![0.0; size]);
         or[..length].copy_from_slice(&output);
         fft.process(&mut hr, &mut hi);
         fft.process(&mut or, &mut oi);
-        for k in 0..NETWORK_FFT {
+        for k in 0..size {
             let (re, im) = (hr[k] * or[k] + hi[k] * oi[k], hr[k] * oi[k] - hi[k] * or[k]);
             // Conjugated, so that the forward transform does the inverse.
             hr[k] = re;
@@ -1810,7 +1904,7 @@ impl EchoCanceller {
         let shifts = 2 * NETWORK_REACH + 1;
         let (explained, gains): (Vec<f64>, Vec<f64>) = (0..shifts)
             .map(|j| {
-                let correlation = hr[j] / NETWORK_FFT as f64;
+                let correlation = hr[j] / size as f64;
                 let power = sums[j + window] - sums[j];
                 if power > 1e-12 { (correlation * correlation / power, correlation / power) } else { (0.0, 0.0) }
             })
@@ -1863,17 +1957,33 @@ impl EchoCanceller {
         });
         let possible: Vec<Verdict> = [(Some(any), NETWORK_CLEAR), (packets, NETWORK_CLEAR_PACKET)]
             .into_iter()
-            .filter_map(|(verdict, clear)| verdict.filter(|v| v.possible(clear)))
+            .filter_map(|(verdict, clear)| verdict.filter(|v| v.possible(clear, spread)))
             .filter(|_| explained[NETWORK_REACH] < NETWORK_GONE * median)
+            .filter(|v| {
+                !noisy
+                    || (window >= NETWORK_LONG_LEAST
+                        && v.stands > NETWORK_LONG_STANDS
+                        && v.stands * median > NETWORK_LONG_OVER * explained[NETWORK_REACH])
+            })
             .collect();
         let same = |v: &&Verdict| network.candidate.is_some_and(|c| (c - v.shift).abs() <= NETWORK_SLACK);
         let confirmed = possible.iter().find(same).copied();
         if let Some(first) = possible.first() {
             network.candidate = Some(first.shift);
         }
+        // The longest window, and nowhere the echo could be: no more of
+        // this search.
+        if window >= NETWORK_LONG && network.candidate.is_none() {
+            network.gathering = None;
+        }
         let Some(Verdict { shift, .. }) = confirmed else {
             return;
         };
+        // A weak echo's peak is read to a sample or two, and a sample off
+        // leaves most of the echo. What moves an echo by packets moves it
+        // by whole ones: a shift within the slack of one is taken as it.
+        let packets = (shift as f64 / NETWORK_PACKET as f64).round() as i64 * NETWORK_PACKET as i64;
+        let shift = if noisy && (shift - packets).abs() <= NETWORK_SLACK { packets } else { shift };
         if std::env::var_os("ECHO_NET_TRACE").is_some() {
             eprintln!("echo net: JUMP by {shift} to whole {}", drift.whole + shift);
         }
@@ -1891,6 +2001,23 @@ impl EchoCanceller {
         drift.held = None;
         drift.quick = drift.steady;
         drift.remember();
+    }
+
+    /// Stop reading the network echo's gain and looking for where it went,
+    /// or start again.
+    ///
+    /// For the stretches of a call that are not data: a rate renegotiation
+    /// or a retrain. Both ends then send sequences that repeat, MP most of
+    /// all, and what this end sent lines up with what the far end sends at
+    /// shifts that have nothing to do with an echo. On live-1796037102 two
+    /// searches over windows with a renegotiation in them each took such a
+    /// shift, 643 and 1119 samples off, and the echo came back until the
+    /// next search put it right. A search after the hold looks only at what
+    /// arrived after it.
+    pub fn hold_network_search(&mut self, hold: bool) {
+        if let Some(network) = self.drift.as_mut().and_then(|d| d.network.as_mut()) {
+            network.held = hold;
+        }
     }
 
     /// How much of what arrives is being removed, in decibels.

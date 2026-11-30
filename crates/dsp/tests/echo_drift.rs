@@ -782,6 +782,80 @@ fn a_network_echo_that_stays_put_is_not_moved() {
 }
 
 #[test]
+fn a_weak_network_echo_that_steps_is_found_again_over_a_longer_search() {
+    // Two V.34 calls over a SIP trunk (live-1796034486, live-1796037102):
+    // this end sent 10 dB lower than on the calls before, so the echo was
+    // 31 dB under the far end, and it came back 10 ms later in data. A
+    // second of it did not stand clear of chance, and it was not found
+    // until the call retrained.
+    let mut trunk = Trunk::new();
+    trunk.level = 0.028;
+    let mut ec = trunk.trained();
+    let (mut jumps, mut found) = (0, Vec::new());
+    let (mut wrong, mut echo) = (0.0, 0.0);
+    for n in 0..(30.0 * FS) as usize {
+        if n == (8.0 * FS) as usize {
+            trunk.delay += 160;
+        }
+        let (x, far, e) = trunk.step(true);
+        let left = ec.process(x, far + e);
+        if ec.jumps() != jumps {
+            jumps = ec.jumps();
+            found.push(n as f64 / FS);
+        }
+        if n >= (24.0 * FS) as usize {
+            wrong += (left - far) * (left - far);
+            echo += e * e;
+        }
+    }
+    println!("jumps at {found:?} s; {:.1} dB of the echo left", 10.0 * (wrong / echo).log10());
+    assert_eq!(found.len(), 1, "jumps at {found:?} s");
+    assert!(found[0] > 8.0 && found[0] < 18.0, "the 10 ms step found at {:.2} s", found[0]);
+    assert!(wrong < 0.2 * echo, "{:.1} dB of the echo left", 10.0 * (wrong / echo).log10());
+}
+
+#[test]
+fn a_weak_network_echo_that_stays_put_is_not_moved() {
+    // The same echo where it was, for a minute: the longer searches run
+    // one after another at this level, and none of them may move it.
+    let mut trunk = Trunk::new();
+    trunk.level = 0.028;
+    let mut ec = trunk.trained();
+    for _ in 0..(60.0 * FS) as usize {
+        let (x, far, e) = trunk.step(true);
+        ec.process(x, far + e);
+    }
+    assert_eq!(ec.jumps(), 0);
+}
+
+#[test]
+fn a_held_network_search_moves_nothing_and_starts_again_after() {
+    // A rate renegotiation: the search is held, so an echo that steps
+    // during it is found only after it, from what arrived after it.
+    let mut trunk = Trunk::new();
+    let mut ec = trunk.trained();
+    let mut found = Vec::new();
+    let mut jumps = 0;
+    for n in 0..(10.0 * FS) as usize {
+        if n == (2.0 * FS) as usize {
+            ec.hold_network_search(true);
+            trunk.delay += 160;
+        }
+        if n == (5.0 * FS) as usize {
+            ec.hold_network_search(false);
+        }
+        let (x, far, e) = trunk.step(true);
+        ec.process(x, far + e);
+        if ec.jumps() != jumps {
+            jumps = ec.jumps();
+            found.push(n as f64 / FS);
+        }
+    }
+    assert_eq!(found.len(), 1, "jumps at {found:?} s");
+    assert!(found[0] > 5.0 && found[0] < 6.5, "the step found at {:.2} s", found[0]);
+}
+
+#[test]
 fn a_network_echo_that_goes_is_not_looked_for_anywhere_else() {
     // NIST's line: a canceller in the network takes the echo out once the
     // far end talks. The gain goes to nothing, and a search every four
