@@ -71,6 +71,25 @@ multiplexer of clause 10 is not done. See
 V.34 works on real calls. Through a VoIP trunk to real modems it has connected
 at 28 800 to 33 600. It carried login banners and PPP without an error.
 
+This table gives the state of each item. The last column says what a call to
+a real modem has shown (2026-11-30, a server modem through a SIP trunk).
+
+| Item | State | Shown with a real modem |
+|---|---|---|
+| Symbol rates 2400 to 3429, data rates 2400 to 33 600 bit/s | Done | 3429 symbols/s, 16 800 to 33 600 bit/s |
+| Constellations to 1664 points | Done | Yes |
+| Rate renegotiation from each end, retrain, cleardown | Done | Yes |
+| Trellis code with 16, 32 and 64 states | Done, in both directions | 64 states, in both directions |
+| Non-linear encoding and expanded shaping | Done, in both directions | Yes, in both directions |
+| Precoding | Done, in both directions | Only with coefficients of zero |
+| Power reduction | Done, in both directions | Our transmitter applied 1 dB and 10 dB |
+| Auxiliary channel, 200 bit/s | Done; off unless `ATS75=1` | No |
+| Modem control of Annex A | Not done | - |
+| Far echo on a SIP trunk, round trip to 1.2 s | Done | 13 to 14 dB removed in training |
+| Echo that moves in data mode | Followed in 0.6 s (strong echo), 3 to 5 s (weak echo) | Yes |
+| Rate down when reception is poor | Done, on all calls; `ATS76=0` sets it off | Not yet started by a live call |
+| Rate up again | Only between two BinModems, with link reports | - |
+
 The recordings of those calls replay through the modem and give the same
 banners. In the replays the modem answers the rate renegotiation of the far
 end. It also follows the slips of the jitter buffer. It does both in the
@@ -135,13 +154,23 @@ channel also carries side channel bytes for the modem layer
 
 Two of these modems connect with each trellis code, with non-linear encoding
 on and off, with expanded shaping, with precoding on and off, and with the
-auxiliary channel on and off. The data is correct in both directions. A real
-modem has not yet received from us a request for these items:
+auxiliary channel on and off. The data is correct in both directions.
 
-- The 64-state code, non-linear encoding or expanded shaping.
-- A power reduction.
-- Precoding coefficients.
-- The auxiliary channel.
+A real modem has done these items with us (2026-11-30):
+
+- It sent with the 64-state code, non-linear encoding and expanded shaping,
+  as our MP asked. Our receiver read the data at 33 dB.
+- It asked us for the same three items, and it read our data.
+- It asked us for a power reduction of 1 dB on one call and 10 dB on
+  another, and our transmitter applied it.
+
+A real modem has not yet done these items with us:
+
+- Precoding with coefficients that are not zero. On the test line our
+  receiver found less than 0.5 dB of gain, so our MP sent zero. The far MP
+  also sent zero.
+- The auxiliary channel. One server modem did not answer V.42 when only our
+  MP had the bit on, so the default is now off.
 
 Two BinModems in a loop test exchange link reports. When the noise increases,
 the rate goes down before a retrain, and it goes up again later. When the far
@@ -151,6 +180,28 @@ V.34 has an echo canceller for one pair of wires. Two of these modems on one
 shared virtual cable, with an echo 182 ms away, connect at 33 600. Phase 2
 can still fail on that cable. See
 [docs/design/v34-echo.md](../design/v34-echo.md).
+
+On a SIP trunk the echo of this end comes back from the far hybrid, a round
+trip later. The canceller finds that reflection in the TRN of phase 3. It
+searches to 100 ms past the round trip that phase 2 measured, because the
+reflection was 40 ms past it on one call.
+
+That echo can move in data mode, in steps of 10 ms to 90 ms. The far signal
+does not move with it: a shift of the canceller alone brought a replay back
+to 33 dB with no slip. So the delay changes in our send direction, most
+probably in a jitter buffer that receives our packets. The canceller
+searches for the new position:
+
+- With a strong echo it finds the position in approximately 0.6 s.
+- With a weak echo it searches for up to four seconds, and finds the
+  position in 3 to 5 s. The echo is weak when the far modem asks for a large
+  power reduction.
+- It does not search during a rate renegotiation or a retrain.
+
+Known problem: on a path with jitter the echo can step each second. The
+canceller cannot follow that. The rate then goes down, or the call retrains.
+`BINMODEM_RTP_TRACE=<file>` writes the times of late packets to a file, to
+show if a path has this jitter.
 
 ## V.90
 
