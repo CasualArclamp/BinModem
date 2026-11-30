@@ -6,10 +6,15 @@ figures next to its own figures. Each end also uses the figures to change its
 own receive rate and transmit level.
 
 The reports use the 200 bit/s auxiliary channel of V.34 (clause 8.3). Our MP
-sets the auxiliary bit by default (`ATS75=1`). The channel is on only when
-the MPs of both ends set the bit. A real modem that is not a BinModem does
-not set it, or does not send reports. Then nothing in this document applies,
-and the call operates as before.
+sets the auxiliary bit only with `ATS75=1`. Set it on the two BinModems. The
+channel is on only when the MPs of both ends set the bit. A real modem that
+is not a BinModem does not set it, or does not send reports. Then nothing in
+this document applies, and the call operates as before.
+
+The default is `ATS75=0` from version 6.1.1. With the bit on, one server
+modem did not answer our V.42 frames in three calls (2026-11-30,
+`live-1796033906`). Its own MP had the bit off. With our bit off, it answered
+the XID in 1.3 s.
 
 The code is in `crates/datapump/src/v34/link.rs` and
 `crates/datapump/src/v34/training.rs`.
@@ -97,6 +102,12 @@ The automatic actions operate only when these conditions are true:
   the far end is a BinModem.
 - The switch is on: `ATS76=1` (the default) or `BINMODEM_V34_AUTOMATIC=1`.
   To stop all actions, set `ATS76=0`. The reports continue.
+
+One action has no need of the first two conditions: the rate goes down on
+all V.34 calls, with or without the auxiliary channel. Each end examines its
+own reception every 2 s and uses the same limits as below. A rate
+renegotiation is part of V.34, so each far modem answers it. Without the
+reports, no action takes the rate up again and no action changes the level.
 
 Each end looks at the figures each time that it sends a report. Each end
 changes only its own receive rate and its own transmit level. The answer end

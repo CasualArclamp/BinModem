@@ -146,7 +146,9 @@ pub struct Asks {
     /// Whether this end's MP enables the 200 bit/s auxiliary channel (8.3,
     /// Table 20 bit 50). None is yes: the two ends' link reports ride on it
     /// (see [`link`]). "Auxiliary channel is used only if both modems set
-    /// this bit to 1."
+    /// this bit to 1." The modem layer always says, from S75, which is off
+    /// unless set: one server modem stopped answering V.42 with the bit on
+    /// in this end's MP alone.
     pub auxiliary: Option<bool>,
     /// Whether this end changes its own receive rate and transmit level by
     /// what the link reports say, when the far end sends them. None is yes.
@@ -2101,11 +2103,31 @@ impl Modem {
 
     /// Every [`REPORT_EVERY`] in data mode with the auxiliary channel: send
     /// a report, and look at whether anything is to be done.
+    ///
+    /// Without the channel there is no report to send, and nothing from the
+    /// far end to act on. This end's own reception is looked at all the
+    /// same, and a rate it cannot read is taken down: a rate renegotiation
+    /// is V.34's own, and any far end answers one. On live-1796034486 a
+    /// network echo moved where the canceller did not find it, the far end
+    /// came in at 28 dB where 31 200 bit/s wants 33, and nothing was read
+    /// for the twelve seconds until the far end retrained.
     fn link_step(&mut self) {
-        if self.stage != Stage::Data || !self.has_auxiliary() || self.now < self.linking.report_due {
+        if self.stage != Stage::Data || self.now < self.linking.report_due {
             return;
         }
         self.linking.report_due = self.samples(self.linking.timing.report_every);
+        if !self.has_auxiliary() {
+            if self.asks.automatic != Some(false) {
+                let report = self.make_report();
+                // Not a report anyone was sent: none to show.
+                self.linking.ours = None;
+                // Only down: the rest wants the far end's fresh report.
+                if let Some(Action::Down) = self.decide(&report, &report, false) {
+                    self.act(Action::Down, &report);
+                }
+            }
+            return;
+        }
         self.read_auxiliary();
         // A report whose last is still going out would only queue behind it
         // and arrive old: this one waits for the next turn.
@@ -3041,6 +3063,42 @@ mod tests {
             assert_eq!(m.link_report(), None, "a report with nowhere to go");
         }
         assert!(data_crosses(&mut link));
+    }
+
+    /// The same rise in noise with no auxiliary channel, as with a far end
+    /// that is not one of these modems: there are no reports, and an end
+    /// still sees its own margin go and renegotiates down. Nothing takes the
+    /// rate up again, which wants the far end's reports. With the automatic
+    /// actions off, nothing is done.
+    #[test]
+    fn the_rate_follows_noise_down_without_the_auxiliary_channel() {
+        for automatic in [true, false] {
+            let mut link = Link::new(0.030, 45.0, 60.0);
+            for m in [&mut link.caller, &mut link.answerer] {
+                m.set_asks(Asks { automatic: Some(automatic), auxiliary: Some(false), ..Asks::default() });
+                m.set_timing(quick());
+            }
+            assert!(link.run_until(16.0, Link::both_connected), "stuck at {} and {}", link.caller.phase(), link.answerer.phase());
+            let before = (link.caller.rates().unwrap(), link.answerer.rates().unwrap());
+            link.run_until(7.0, |_| false);
+            for m in [&link.caller, &link.answerer] {
+                assert!(!m.has_auxiliary());
+                assert_eq!(m.automatic_actions().0, 0, "an action on a quiet line");
+                assert_eq!(m.link_report(), None, "a report with no channel to send it on");
+            }
+            link.noise *= 10f64.powf(16.0 / 20.0);
+            let down = |l: &Link| [&l.caller, &l.answerer].iter().any(|m| matches!(m.automatic_actions().1, Some(Action::Down)));
+            if !automatic {
+                assert!(!link.run_until(12.0, down), "an action with the automatic actions off");
+                continue;
+            }
+            assert!(link.run_until(12.0, down), "no renegotiation down: {:?} {:?}", link.caller.automatic_actions(), link.answerer.automatic_actions());
+            assert!(link.run_until(6.0, Link::both_connected), "stuck after going down: {} {}", link.caller.phase(), link.answerer.phase());
+            let lowered = (link.caller.rates().unwrap(), link.answerer.rates().unwrap());
+            assert!(lowered.0.1 < before.0.1 && lowered.1.1 < before.1.1, "{before:?} to {lowered:?}");
+            link.run_until(2.0, |_| false);
+            assert!(data_crosses(&mut link), "the data at the lower rates");
+        }
     }
 
     /// Noise that rises by 16 dB and falls again. An end sees its own margin
