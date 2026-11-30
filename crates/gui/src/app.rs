@@ -6645,24 +6645,9 @@ impl ScopeApp {
             return;
         }
         let font = egui::FontId::monospace(egui::TextStyle::Small.resolve(ui.style()).size);
-        egui::Grid::new("distant-rows")
-            .num_columns(2)
-            .spacing([10.0, 4.0])
-            .show(ui, |ui| {
-                for (key, value) in &self.frame.distant {
-                    ui.label(RichText::new(*key).monospace().small().color(dim));
-                    // Wrapped, because a list of modulations is longer than the
-                    // panel and truncating it would hide the interesting end.
-                    // A figure that has a grade is a badge in the grade's
-                    // colour, as on the Fax tab: blue, green, yellow, red.
-                    let job = grade::job(key, value, font.clone(), bright);
-                    let label = ui.add(egui::Label::new(job).wrap());
-                    if grade::graded(key, value) {
-                        label.on_hover_text(grade::LEGEND);
-                    }
-                    ui.end_row();
-                }
-            });
+        // A row with graded figures has an edge stripe and a dot in the
+        // colour of its worst grade: blue, green, yellow, red.
+        grade::rows(ui, &self.frame.distant[..], &font, dim, bright);
     }
 
     /// Label for the symbol scope, as the modem itself reports it.

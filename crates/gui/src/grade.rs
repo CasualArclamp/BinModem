@@ -2,18 +2,19 @@
 //!
 //! The panel shows rows of text from the modem. This module finds the figures
 //! in a row and gives each one a grade: blue for the best, then green, yellow
-//! and red. The panel draws a graded figure as a badge, as the Fax tab does.
+//! and red. The panel marks a row with the colour of its worst figure.
 //!
 //! The rows are text, so the grader reads text. Each rule names the row it
 //! applies to. A row that no rule knows gets no badge.
 
 use std::ops::Range;
 
-use eframe::egui::{text::LayoutJob, Color32, FontId, TextFormat};
+use eframe::egui::{self, Color32, FontId, RichText};
 
 /// How good a figure is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grade {
+    // In order, so that the worst of a row is its largest.
     Best,
     Good,
     Fair,
@@ -21,7 +22,7 @@ pub enum Grade {
 }
 
 impl Grade {
-    /// The ground of the badge: blue, green, yellow or red.
+    /// Blue, green, yellow or red.
     pub fn colour(self) -> Color32 {
         match self {
             Self::Best => Color32::from_rgb(90, 170, 240),
@@ -31,9 +32,6 @@ impl Grade {
         }
     }
 }
-
-/// The ink on a badge's coloured ground.
-const BADGE_INK: Color32 = Color32::from_rgb(18, 20, 24);
 
 /// What the colours mean, for a hover text.
 pub const LEGEND: &str = "blue: best    green: good    yellow: fair    red: poor";
@@ -369,7 +367,8 @@ fn spans(key: &str, value: &str) -> Vec<Span> {
 }
 
 /// A row's text in parts: each part, and its grade if it has one.
-pub fn pieces<'a>(key: &str, value: &'a str) -> Vec<(&'a str, Option<Grade>)> {
+#[cfg(test)]
+fn pieces<'a>(key: &str, value: &'a str) -> Vec<(&'a str, Option<Grade>)> {
     let mut parts = Vec::new();
     let mut at = 0;
     for (r, grade) in spans(key, value) {
@@ -385,32 +384,61 @@ pub fn pieces<'a>(key: &str, value: &'a str) -> Vec<(&'a str, Option<Grade>)> {
     parts
 }
 
-/// A row's text laid out for a label: plain text in `ink`, each graded figure
-/// as a badge.
-pub fn job(key: &str, value: &str, font: FontId, ink: Color32) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    for (text, grade) in pieces(key, value) {
-        let format = match grade {
-            Some(grade) => TextFormat {
-                font_id: font.clone(),
-                color: BADGE_INK,
-                background: grade.colour(),
-                ..Default::default()
-            },
-            None => TextFormat { font_id: font.clone(), color: ink, ..Default::default() },
-        };
-        // No-break spaces in a badge, so that a badge stays on one line.
-        match grade {
-            Some(_) => job.append(&text.replace(' ', "\u{a0}"), 0.0, format),
-            None => job.append(text, 0.0, format),
-        }
+/// A row's own grade: the worst grade of the figures in it.
+///
+/// The menu of modulations is the exception. It is a list of what the far end
+/// can do, so its grade is that of the best one.
+pub fn worst(key: &str, value: &str) -> Option<Grade> {
+    let grades = spans(key, value).into_iter().map(|(_, grade)| grade);
+    if key == "modulations" {
+        grades.min_by_key(|grade| *grade as u8)
+    } else {
+        grades.max_by_key(|grade| *grade as u8)
     }
-    job
 }
 
-/// Whether any part of the row has a grade.
-pub fn graded(key: &str, value: &str) -> bool {
-    !spans(key, value).is_empty()
+/// Draw the panel's rows: a column of names in `dim`, and beside each name its
+/// text in `ink`. A row with graded figures has a stripe down its left edge
+/// and a dot before its text, in the colour of its worst grade.
+///
+/// Not an `egui::Grid`: the stripe is as tall as the row, and a grid does not
+/// say how tall a row came out.
+pub fn rows(ui: &mut egui::Ui, rows: &[(&'static str, String)], font: &FontId, dim: Color32, ink: Color32) {
+    const STRIPE: f32 = 3.0;
+    // The names in the small proportional font, as they were in the grid.
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let names: Vec<_> =
+        rows.iter().map(|(key, _)| ui.painter().layout_no_wrap((*key).to_owned(), small.clone(), dim)).collect();
+    let name_width = names.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    for ((key, value), name) in rows.iter().zip(names) {
+        let grade = worst(key, value);
+        let row = ui
+            .horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(STRIPE + 6.0);
+                let line = name.size().y;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(name_width + 10.0, line), egui::Sense::hover());
+                ui.painter().galley(rect.min, name, dim);
+                let (dot, response) = ui.allocate_exact_size(egui::vec2(13.0, line), egui::Sense::hover());
+                if let Some(grade) = grade {
+                    ui.painter().circle_filled(egui::pos2(dot.left() + 4.0, dot.center().y), 3.5, grade.colour());
+                    response.on_hover_text(LEGEND);
+                }
+                let width = ui.available_width();
+                ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
+                    // Wrapped, because a list of modulations is longer than
+                    // the panel and to cut it would hide the interesting end.
+                    ui.add(egui::Label::new(RichText::new(value).font(font.clone()).color(ink)).wrap());
+                });
+            })
+            .response
+            .rect;
+        if let Some(grade) = grade {
+            let stripe = egui::Rect::from_min_max(row.left_top(), egui::pos2(row.left() + STRIPE, row.bottom()));
+            ui.painter().rect_filled(stripe, 0.0, grade.colour());
+        }
+        ui.add_space(4.0);
+    }
 }
 
 #[cfg(test)]
@@ -527,8 +555,18 @@ mod tests {
     }
 
     #[test]
-    fn a_row_no_rule_knows_has_no_badge() {
-        assert!(!graded("line", "analogue network"));
-        assert!(!graded("call function", "data"));
+    fn a_row_has_the_grade_of_its_worst_figure() {
+        assert_eq!(worst("V.34 rates", "4800 bit/s to this end, 33600 from it"), Some(Grade::Poor));
+        assert_eq!(worst("V.34 rates", "33600 bit/s to this end, 33600 from it"), Some(Grade::Best));
+        assert_eq!(worst("probed line", "SNR 60 dB median (60 to 60), +2.00 Hz offset"), Some(Grade::Good));
+        assert_eq!(worst("call function", "data"), None);
+        assert_eq!(worst("modulations", "V.34, V.32bis/V.32, V.22bis/V.22"), Some(Grade::Best));
+        assert_eq!(worst("modulations", "V.22bis/V.22, V.21"), Some(Grade::Poor));
+    }
+
+    #[test]
+    fn a_row_no_rule_knows_has_no_grade() {
+        assert!(graded_parts("line", "analogue network").is_empty());
+        assert!(graded_parts("call function", "data").is_empty());
     }
 }
