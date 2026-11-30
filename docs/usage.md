@@ -137,6 +137,12 @@ All three use four-phase DPSK at 1200 baud on 1800 Hz.
 V.26 and V.26 ter carry V.42 error control. V.26 bis has none, because it is
 half duplex.
 
+### x2
+
+`AT+MS=X2` is U.S. Robotics x2. A calling end dials as an x2 client, and an
+answering end serves x2. A far end without x2 gets V.34. See
+[docs/manual/x2.md](manual/x2.md).
+
 ### Negotiation and `AT+MS`
 
 An ordinary `ATD` now negotiates before it starts. V.250 6.4.1 names the

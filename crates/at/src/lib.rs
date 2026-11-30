@@ -508,7 +508,11 @@ impl Interpreter {
             // no answer tone, no V.8 and no echo canceller, so it is for a
             // line whose two directions are two pairs.
             //
-            // The last six are no Recommendation's: V.ARC, this modem's
+            // X2 is U.S. Robotics x2 and nothing else: a calling end dials
+            // as an x2 client, and an answering end serves x2, whatever S70
+            // says. A far end without x2 gets V.34.
+            //
+            // The six before it are no Recommendation's either: V.ARC, this modem's
             // own mode for a sound card wired to another one, as its
             // multicarrier, QAM and baseband modulations. The three that
             // end in 2W said the line was one pair of wires. Every V.ARC
@@ -517,6 +521,7 @@ impl Interpreter {
             modulations: [
                 "V92", "V91", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
                 "V26ALTB", "V26B", "V26T", "HST", "HST96", "V33", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W",
+                "X2",
             ]
                 .iter()
                 .map(|s| (*s).to_owned())

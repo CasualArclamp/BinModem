@@ -4,7 +4,8 @@
 //! the same codec.
 //!
 //! - x2: one end dials with `ATS70=2` and `+MS=V34`, as a Courier without
-//!   V.90 does; the other answers as a V.90 server with `ATS70=1`.
+//!   V.90 does; the other answers as a V.90 server with `ATS70=1`. And the
+//!   same with `+MS=X2` at both ends.
 //! - V.91: both ends with `+MS=V91`, both digital.
 
 use std::collections::VecDeque;
@@ -144,14 +145,33 @@ fn a_v91_caller_meets_a_v34_answerer_as_v34() {
 /// network's side handing over its codewords.
 #[test]
 fn an_x2_client_dials_the_x2_server_and_carries_text() {
+    x2_call(&["AT+MS=V90", "ATS70=1"], &["AT+MS=V34", "ATS70=2"], "x2");
+}
+
+/// The same call with x2 as a modulation of its own: `+MS=X2` at both ends,
+/// and S70 left at nought.
+#[test]
+fn ms_x2_is_x2_at_both_ends_with_s70_clear() {
+    x2_call(&["AT+MS=X2"], &["AT+MS=X2"], "x2");
+}
+
+/// An x2 server called by a modem with no x2 gives it V.34.
+#[test]
+fn an_ms_x2_server_gives_a_v34_caller_v34() {
+    x2_call(&["AT+MS=X2"], &["AT+MS=V34"], "V.34");
+}
+
+fn x2_call(host_typed: &[&str], caller_typed: &[&str], standard: &str) {
     const LINE: f64 = 16_000.0;
     let mut net = Network::new(Ucodes::Mu, LINE).with_delay(0.015, LINE).with_noise(1e-5);
     let mut caller = Modem::new(LINE);
     let mut host = Modem::new(FS);
-    type_at(&mut host, "AT+MS=V90");
-    type_at(&mut host, "ATS70=1");
-    type_at(&mut caller, "AT+MS=V34");
-    type_at(&mut caller, "ATS70=2");
+    for line in host_typed {
+        type_at(&mut host, line);
+    }
+    for line in caller_typed {
+        type_at(&mut caller, line);
+    }
     type_at(&mut host, "ATA");
     type_at(&mut caller, "ATD100");
     let (mut caller_said, mut host_said) = (Vec::new(), Vec::new());
@@ -182,10 +202,10 @@ fn an_x2_client_dials_the_x2_server_and_carries_text() {
     let said = String::from_utf8_lossy(&caller_said).into_owned();
     assert_eq!(caller.state(), State::Data, "the caller saw {said:?} at {}", caller.line_phase());
     assert_eq!(host.state(), State::Data, "the host is at {}", host.line_phase());
-    assert_eq!(caller.standard(), "x2");
-    assert_eq!(host.standard(), "x2");
+    assert_eq!(caller.standard(), standard);
+    assert_eq!(host.standard(), standard);
     let down = caller.rate().expect("a rate");
-    assert!(down > 32_000, "{down}");
+    assert!(down > if standard == "x2" { 32_000 } else { 20_000 }, "{down}");
     assert!(said.contains(&format!("CONNECT {down}")), "{said:?}");
     run(2.0, &mut caller, &mut host, &mut caller_said, &mut host_said);
     for b in b"up through x2" {
