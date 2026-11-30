@@ -89,6 +89,14 @@ const TRN2D_LEAST: usize = 4800;
 
 /// Symbols of TRN2u the Phase 4 fit waits for before it is taken.
 const TRN2U_FIT_AFTER: u64 = 2400;
+/// How long TRN2d goes on past its 2040T while a start-up with no DIL waits
+/// for E1u, in seconds. With no DIL, R-bar-i answers the CPt (9.5.1.1.13),
+/// and E1u comes back a round trip later (9.5.2.1.10). TRN2u begins on the
+/// symbol after E1u (8.7.6), so the upstream cannot be read from anywhere
+/// else. Over a SIP line the round trip is 700 ms or more, and 2040T is only
+/// 255 ms. A quick connect measures no round trip, so this is a bound and not
+/// a measure.
+const E1U_WAIT: f64 = 3.0;
 
 /// Symbols of TRN2u dropped after the fit is in, before the finder sees any
 /// bits.
@@ -1465,6 +1473,8 @@ pub struct Modem {
     /// The symbol by which B1u has to have been found, so that an E2u this end
     /// failed to read costs the call nothing rather than everything.
     b1u_deadline: Option<u64>,
+    /// When a start-up with no DIL stops waiting for E1u: see [`E1U_WAIT`].
+    e1u_deadline: Option<u64>,
     /// The downstream data encoder, once CPu has said what to encode (V.90
     /// 8.6.1).
     downstream: Option<crate::v90::encoder::Encoder>,
@@ -1571,6 +1581,7 @@ impl Modem {
             b1d_queued: false,
             b1u_pending: false,
             b1u_deadline: None,
+            e1u_deadline: None,
             upstream_bits: 0,
             outbound: VecDeque::new(),
             recovered: Vec::new(),
@@ -2126,6 +2137,15 @@ impl Modem {
         if self.exchange.is_none() {
             if !self.source.trn2d_done() {
                 return;
+            }
+            // TRN2d is "at least 2040T": it goes on until E1u says where
+            // TRN2u starts.
+            if self.no_dil() && self.upstream.is_none() {
+                let until = *self.e1u_deadline.get_or_insert(self.now + (E1U_WAIT * FS) as u64);
+                if self.now < until {
+                    return;
+                }
+                self.note("V.92: no E1u, phase 4 goes on without it".into());
             }
             self.begin_exchange();
         }
