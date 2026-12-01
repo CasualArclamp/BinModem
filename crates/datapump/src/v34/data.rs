@@ -490,7 +490,7 @@ fn quarter_label(point: Point) -> Option<usize> {
 /// For each label, the nearest odd-grid point carrying it and how far away.
 fn nearest_by_label(r: Complex) -> [(Point, f64); 8] {
     let mut best = [((0, 0), f64::MAX); 8];
-    let odd = |v: f64| 2 * ((v - 1.0) / 2.0).round() as i32 + 1;
+    let odd = |v: f64| 2 * ((v - 1.0) / 2.0).round().clamp(-1e6, 1e6) as i32 + 1;
     let (cx, cy) = (odd(r.re), odd(r.im));
     for dx in (-4..=4).step_by(2) {
         for dy in (-4..=4).step_by(2) {

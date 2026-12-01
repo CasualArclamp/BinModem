@@ -139,12 +139,32 @@ D-Modem's client do in reply.
   (`J_SIXTEEN` and octet `00`) until TRN2A, J', TRN at 16 points, MP until
   the server's MP, MP' until the server's MP', E, and V.34 data as the
   server's MP asks.
-- **The rate** is the fastest whose levels are six standard deviations of
-  the noise apart, by the signal to noise at the end of Js.
+- **The rate** is the fastest whose expected symbol errors are below 1e-5,
+  each signed level as likely as the next, by the signal to noise at the
+  end of Js. At 60 dB on TRN1A's level that is 56000.
+- **In data mode** the noise is measured for each mu-law chord of the level
+  decided. On the recording of a call to Netstalgia the loudest chord had
+  five times the quietest one's noise when the modem ran at 8000 Hz; at
+  16000 Hz, as a SIP call runs it, the noise was flat at about 1.5e-4, as
+  D-Modem measured on the same call. Errors above 1e-3 at the rate in use
+  for three half seconds start a renegotiation down; a faster rate below
+  1e-5 for eight starts one up, straight to that rate; errors above 1e-2
+  for three start a retrain. The gap between 1e-5 and 1e-3 keeps a rate
+  chosen at the start from being left at the first look.
+- **Renegotiation.** The client sends S, S-bar, TRN at 4 points and MP
+  asking for the new rate. The server's R2 comes at a frame boundary, so a
+  data frame that is R's level with signs `+ + - - + + - -` is R2. Then
+  TRN2A of 2048, MARK, TRN2B, and MP, MP' and E at one bit a symbol (PAD1
+  magnitudes); data starts 1432 symbols after MP's first, on the grid of 24,
+  with a new decoder. An R2 that the client did not ask for gets S, as
+  SM56 answers it.
+- **Retrain.** The client keeps V.34's modem from phase 2. Its own retrain,
+  or the server's tone A (V.34's `RetrainWatch`), restarts that modem's
+  phase 2: tone B, INFO, probing, and a new K56flex run from silence 1.
+  Past three retrains in a row the call ends.
 
 What the client does not do: measure a digital pad or robbed bits (TRN1B
-has what it needs), start a renegotiation or a retrain, or join one that
-the server starts.
+has what it needs).
 
 Results on 2026-12-01:
 
@@ -153,6 +173,11 @@ Results on 2026-12-01:
 | The client against BinModem's server, simulated line | connects, data whole both ways |
 | A recording of D-Modem's call to Netstalgia, downstream only | trains at 50 dB, reads the MP, 29806 frames at 56000, none bad |
 | A call over SIP to Netstalgia Online | CONNECT 54000/K56flex/LAPMV44, and the BBS screen |
+| The same, with the rate rule by symbol errors | CONNECT 56000/K56flex/LAPMV44 |
+| Full calls against BinModem's server, simulated line | the client's renegotiation, the server's, the client's retrain, and rising noise that moves the client down |
+| The client's renegotiation on Netstalgia | 56000, then 44000, then the client's own steps up |
+| The client's retrain on Netstalgia | 4 calls of 6 back in data at 56000; one failed in phase 2 (a phase reversal taken 0.2 s into tone A), one in phase 4 (no MP from the server); not explained yet |
+| The recording, at 16000 Hz | 56000; 54 V.42 frames pass their CRC, 2 fail (one cut by the start) |
 
 The recording test is `a_real_servers_downstream_decodes`, ignored unless
 `K56_RECORDING` and `K56_FROM` name a recording. Recordings stay out of the

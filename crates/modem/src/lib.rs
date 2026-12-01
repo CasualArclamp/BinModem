@@ -4180,6 +4180,9 @@ impl Modem {
                 m.modem_mut().retrain();
             }
             Some(Pump::V32(m)) => m.ask_for_retrain(),
+            Some(Pump::K56(m)) => {
+                m.retrain();
+            }
             _ => {}
         }
     }
@@ -4195,7 +4198,7 @@ impl Modem {
             Some(Pump::V90(m)) => m.renegotiations() + m.retrains(),
             Some(Pump::V90Server(m)) => m.modem().renegotiations() + m.modem().retrains(),
             Some(Pump::X2(m)) => m.v34().map_or(0, |v| v.renegotiations() + v.retrains()),
-            Some(Pump::K56(m)) => m.v34().map_or(0, |v| v.renegotiations() + v.retrains()),
+            Some(Pump::K56(m)) => m.renegotiations() + m.retrains() + m.v34().map_or(0, |v| v.renegotiations()),
             _ => 0,
         }
     }

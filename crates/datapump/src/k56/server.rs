@@ -414,6 +414,19 @@ impl Modem {
         })
     }
 
+    /// For the client's tests: a renegotiation this end starts, R2 at the
+    /// next frame boundary, as the facts say a server may and this one never
+    /// does (decision 13).
+    #[cfg(test)]
+    pub(crate) fn renegotiate_for_test(&mut self) {
+        self.decoder = None;
+        self.ours = None;
+        self.client_mp = None;
+        self.renegotiations += 1;
+        self.renegotiate = true;
+        self.stage = Stage::RenegotiationS;
+    }
+
     fn start_renegotiation(&mut self) {
         self.note("the client's renegotiation: R2".to_owned());
         self.in_training = true;
