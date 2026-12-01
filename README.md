@@ -126,7 +126,7 @@ These items are not complete:
 - **T.38** works between two BinModem ends. It has not met a real T.38
   gateway or ATA yet.
 - **V.33** has not met a real V.33 modem or a real leased circuit yet.
-- **V.32terbo** is not there: no published document gives its signal.
+- **V.32terbo** has met D-Modem, but not a real V.32terbo modem yet.
 
 [docs/manual/roadmap.md](docs/manual/roadmap.md) has the detail.
 
@@ -139,6 +139,10 @@ numbers of D-Modem.
 
 The K56flex design note cites the K56flex facts of libv90modem, the study of
 D-Modem and a recording that Gough Lui published. No code of them is used.
+
+The V.32terbo constellations and its non-linear encoder are from D-Modem
+(AGPL-3.0-only), which read them from the Agere soft modem. See
+[docs/design/v32terbo.md](docs/design/v32terbo.md).
 
 ## Licence
 

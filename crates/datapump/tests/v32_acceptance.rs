@@ -107,16 +107,21 @@ enum Speed {
     At9600T,
     At12000T,
     At14400T,
+    /// V.32terbo.
+    At16800T,
+    At19200T,
 }
 
 impl Speed {
-    const ALL: [Speed; 6] = [
+    const ALL: [Speed; 8] = [
         Speed::At4800,
         Speed::At9600U,
         Speed::At7200T,
         Speed::At9600T,
         Speed::At12000T,
         Speed::At14400T,
+        Speed::At16800T,
+        Speed::At19200T,
     ];
 
     fn bits_per_second(self) -> u32 {
@@ -126,6 +131,8 @@ impl Speed {
             Self::At9600U | Self::At9600T => 9600,
             Self::At12000T => 12_000,
             Self::At14400T => 14_400,
+            Self::At16800T => 16_800,
+            Self::At19200T => 19_200,
         }
     }
 
@@ -157,6 +164,10 @@ impl Speed {
             Self::At9600T => 21.0,
             Self::At12000T => 24.0,
             Self::At14400T => 27.0,
+            // V.32terbo has no §9.1 figure. The closest two points are 3.7 dB
+            // and 6.8 dB nearer than at 14 400, and the code is the same.
+            Self::At16800T => 31.0,
+            Self::At19200T => 34.0,
         }
     }
 
@@ -168,6 +179,8 @@ impl Speed {
             Self::At9600T => "9600T",
             Self::At12000T => "12000T",
             Self::At14400T => "14400T",
+            Self::At16800T => "16800T",
+            Self::At19200T => "19200T",
         }
     }
 }
@@ -180,7 +193,7 @@ impl Speed {
 /// whatever the transmitter makes of that, the noise has to be set against the
 /// power that actually arrives.
 fn transmitted_power(speed: Speed) -> f64 {
-    static POWERS: [OnceLock<f64>; 6] = [const { OnceLock::new() }; 6];
+    static POWERS: [OnceLock<f64>; 8] = [const { OnceLock::new() }; 8];
     *POWERS[speed as usize].get_or_init(|| {
         let offer = speed.offer();
         let mut calling = Modem::new(Role::Calling, offer, FS);

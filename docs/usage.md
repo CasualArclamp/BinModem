@@ -58,6 +58,7 @@ The terminal in the window is the DTE of the modem.
 
 - Type `AT` and it answers `OK`.
 - `AT+MS=B103`, `V21`, `V22B` or `V32` selects the modulation.
+- `AT+MS=V32T` selects V.32terbo: V.32bis with 16 800 and 19 200 added.
 - `ATD` originates.
 - `ATA` answers.
 - `+++` escapes back to command state.

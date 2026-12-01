@@ -203,9 +203,20 @@ struct Tables {
     /// the quadrant's state times four and the point within it.
     sixteen: Slicer,
     /// The trellis codings, labelled by their code (Figures 2-1 to 2-4/V.32bis),
-    /// in order of the bits a symbol carries: 7200, 9600, 12 000, 14 400.
-    coded: [Slicer; 4],
+    /// in order of the bits a symbol carries: 7200, 9600, 12 000, 14 400, and
+    /// the 16 800 and 19 200 of V.32terbo.
+    coded: [Slicer; 6],
 }
+
+/// Every trellis coding, in the order of [`Tables::coded`].
+const CODINGS: [trellis::Coded; 6] = [
+    trellis::AT_7200,
+    trellis::AT_9600,
+    trellis::AT_12000,
+    trellis::AT_14400,
+    trellis::TERBO_16800,
+    trellis::TERBO_19200,
+];
 
 /// The tables, made once: a constellation works out its lattice and what
 /// garbage reads against it when it is made, and every receiver shares them.
@@ -217,7 +228,7 @@ fn tables() -> &'static Tables {
         let sixteen = Constellation::new(
             (0..16).map(|label| unit(signal_point(label / 4, label % 4))).collect(),
         );
-        let coded = [trellis::AT_7200, trellis::AT_9600, trellis::AT_12000, trellis::AT_14400]
+        let coded = CODINGS
             .map(|coded| Slicer::table(Constellation::new((0..coded.size()).map(|code| unit(coded.point(code))).collect())));
         Tables { four: Slicer::table(four), sixteen: Slicer::table(sixteen), coded }
     })
@@ -777,7 +788,7 @@ mod tests {
                 assert_eq!(sixteen.nearest(Complex::new(x, y).scale(1.0 / CONSTELLATION_RMS)), 4 * state + within);
             }
         }
-        for (k, coded) in [trellis::AT_7200, trellis::AT_9600, trellis::AT_12000, trellis::AT_14400].into_iter().enumerate() {
+        for (k, coded) in CODINGS.into_iter().enumerate() {
             let Slicer::Table(table) = &tables.coded[k] else { unreachable!() };
             for code in 0..coded.size() {
                 let (x, y) = coded.point(code);

@@ -764,6 +764,7 @@ impl Pump {
             // them a connected call is depends on where it ended up rather
             // than on what was asked for.
             Self::V32(m) => match m.status() {
+                v32::startup::Status::Connected(rate) if rate > 14_400 => "V.32terbo",
                 v32::startup::Status::Connected(rate) if rate > 9600 => "V.32bis",
                 _ => "V.32",
             },
@@ -2151,6 +2152,7 @@ impl Modem {
                 "V34" => "V.34",
                 "V91" => "V.91",
                 "X2" => "x2",
+                "V32T" => "V.32terbo",
                 "V32B" => "V.32bis",
                 "V32" => "V.32",
                 "B103" => "Bell 103",
@@ -4525,7 +4527,10 @@ impl Modem {
             // One bit in V.8's menu covers both (Table 4: "V.32 bis/V.32
             // availability"), so the two carriers offer the same thing and
             // differ only in what they will then agree to.
-            "V32" | "V32B" => Some(Modulation::V32bis),
+            // V.32terbo has no bit of its own. It is offered as V.32bis, and
+            // its rate signal then offers 16 800 and 19 200 to a far end that
+            // can read them.
+            "V32" | "V32B" | "V32T" => Some(Modulation::V32bis),
             // Offered first, and V.32bis and V.22bis beside it below: a far end
             // without V.34 picks one of those, and the call goes ahead on it.
             // V.90 rides on V.34's bit, with the PCM category beside it, and
@@ -4700,9 +4705,9 @@ impl Modem {
             v42: self.want_error_control && !self.mnp_only(),
             v42bis: self.want_error_control && !self.mnp_only() && self.at.compression.wanted(),
             v34: at_least(&["V34", "V90", "V92", "V91", "X2"]),
-            v32bis: at_least(&["V32B", "V34", "V90", "V92", "X2"]),
-            v32: at_least(&["V32", "V32B", "V34", "V90", "V92", "X2"]),
-            v22bis: at_least(&["V22B", "V32", "V32B", "V34", "V90", "V92", "X2"]),
+            v32bis: at_least(&["V32B", "V32T", "V34", "V90", "V92", "X2"]),
+            v32: at_least(&["V32", "V32B", "V32T", "V34", "V90", "V92", "X2"]),
+            v22bis: at_least(&["V22B", "V32", "V32B", "V32T", "V34", "V90", "V92", "X2"]),
             v90_analogue: pcm("V90") && !server,
             v90_digital: pcm("V90") && server,
             v92_analogue: pcm("V92") && !server,
@@ -4925,7 +4930,7 @@ impl Modem {
                 // has the answerer offer each in turn.
                 if self.role == Role::Answering && self.at.modulation.automode {
                     self.offering = Some((0, self.call_samples));
-                    self.forced_carrier = Some(automode::OFFERS[0]);
+                    self.forced_carrier = Some(self.automode_offer(0));
                     self.line_notes.push("automode: no CM; offering V.32bis, V.22bis, Bell and V.21 in turn".to_owned());
                 }
                 self.start_pump(None);
@@ -4991,7 +4996,7 @@ impl Modem {
             // that offered it when this end had chosen V.22bis, say -- takes
             // the faster carrier, since there is no reason to hold back.
             Some(Modulation::V32bis) => match self.ordinary_carrier() {
-                chosen @ ("V32" | "V32B") => chosen.to_owned(),
+                chosen @ ("V32" | "V32B" | "V32T") => chosen.to_owned(),
                 _ => "V32B".to_owned(),
             },
             Some(Modulation::V22bis) => "V22B".to_owned(),
@@ -5092,7 +5097,7 @@ impl Modem {
                 modem.set_asks(asks);
                 Pump::V34(Box::new(modem))
             }
-            "V32" | "V32B" => {
+            "V32" | "V32B" | "V32T" => {
                 let hs_role = match role {
                     Role::Calling => v32::startup::Role::Calling,
                     Role::Answering => v32::startup::Role::Answering,
@@ -5116,7 +5121,12 @@ impl Modem {
                 // asked for the first is not to be given the second -- which
                 // is also how to make this modem interwork with a far end that
                 // says V.32bis and cannot hold it.
-                let ceiling = if carrier == "V32" { 9600 } else { 14_400 };
+                // V.32terbo goes to 19 200 (B13 and B14 of the rate signal).
+                let ceiling = match carrier.as_str() {
+                    "V32" => 9600,
+                    "V32T" => 19_200,
+                    _ => 14_400,
+                };
                 let offer = v32::startup::rate_signal(
                     v32::startup::Rates::between(lowest, highest.min(ceiling)),
                 );
@@ -5278,6 +5288,17 @@ impl Modem {
         self.pre_v8_ear.as_mut()?.feed_for(line, blocks)
     }
 
+    /// The carrier of the answering automode's offer `index`.
+    ///
+    /// The V.32bis offer is V.32terbo when `+MS` asked for V.32terbo. A V.32bis
+    /// caller ignores the two extra rate bits, so this costs nothing.
+    fn automode_offer(&self, index: usize) -> &'static str {
+        match automode::OFFERS[index] {
+            "V32B" if self.ordinary_carrier() == "V32T" => "V32T",
+            other => other,
+        }
+    }
+
     /// The answering modem's automode: keep the offer the caller answered,
     /// or move on to the next once it has had [`automode::OFFER_FOR`].
     /// True when the pump was replaced on this sample.
@@ -5298,7 +5319,7 @@ impl Modem {
                 return false;
             }
             self.offering = Some((next, self.call_samples));
-            self.forced_carrier = Some(automode::OFFERS[next]);
+            self.forced_carrier = Some(self.automode_offer(next));
             self.pump = None;
             self.start_pump(None);
             return true;
