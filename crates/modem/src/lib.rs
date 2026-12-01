@@ -738,6 +738,8 @@ impl Pump {
                 // A trellis code carries one bit fewer than its alphabet
                 // suggests; the extra one is the encoder's, so the name says
                 // coded rather than a larger alphabet.
+                512 => "512TCM",
+                256 => "256TCM",
                 128 => "128TCM",
                 64 => "64TCM",
                 32 => "32TCM",
@@ -801,6 +803,7 @@ impl Pump {
             // them a connected call is depends on where it ended up rather
             // than on what was asked for.
             Self::V32(m) => match m.status() {
+                v32::startup::Status::Connected(rate) if rate > 14_400 => "V.32terbo",
                 v32::startup::Status::Connected(rate) if rate > 9600 => "V.32bis",
                 _ => "V.32",
             },
@@ -1544,6 +1547,14 @@ pub struct Modem {
     /// [`Self::choose_upstream`]); None for the server's own choice. Kept
     /// from call to call.
     pinned_upstream: Option<u8>,
+    /// The highest V.34 data rate this end's MP allows, as a multiple of
+    /// 2400, from the window's V.34 rate menu (see [`Self::choose_v34_rate`]);
+    /// None for the line's own. Kept from call to call.
+    v34_rate: Option<u8>,
+    /// The one V.34 symbol rate phase 2 is to use (see
+    /// [`Self::choose_v34_symbol_rate`]); None for phase 2's own choice. Kept
+    /// from call to call.
+    v34_symbol_rate: Option<v34::info::SymbolRate>,
     /// The calling modem's ear for a far end with no V.8 (see `automode`):
     /// armed at dialling, put away once a V.8 answer or V.32's own is heard.
     pre_v8_ear: Option<automode::Ear>,
@@ -1746,6 +1757,8 @@ impl Modem {
             pinned_rate: None,
             pcm_upstream: v92_pcm_upstream_wanted(),
             pinned_upstream: None,
+            v34_rate: None,
+            v34_symbol_rate: None,
             pre_v8_ear: None,
             forced_carrier: None,
             offering: None,
@@ -2199,6 +2212,7 @@ impl Modem {
                 "V34" => "V.34",
                 "V91" => "V.91",
                 "X2" => "x2",
+                "V32T" => "V.32terbo",
                 "K56" => "K56flex",
                 "V32B" => "V.32bis",
                 "V32" => "V.32",
@@ -3994,6 +4008,54 @@ impl Modem {
         }
     }
 
+    /// A choice from the window's V.34 rate menu: the highest data rate in
+    /// either direction as a multiple of 2400 (1 is 2400 bit/s, 14 is 33 600),
+    /// or None for what the line allows. It is a ceiling in this end's MP,
+    /// and the data rate each way is the lower of the two ends' MPs. In data
+    /// mode a V.34 call renegotiates to it at once (11.6); otherwise V.34
+    /// start-ups from now on ask for it.
+    pub fn choose_v34_rate(&mut self, rate: Option<u8>) -> RateChosen {
+        self.v34_rate = rate.filter(|r| (1..=14).contains(r));
+        let pinned = self.v34_rate;
+        if let Some(Pump::V34(m)) = self.pump.as_mut() {
+            m.set_asks(v34::training::Asks { max_rate: pinned, ..m.asks() });
+            if matches!(self.state, State::Data | State::OnlineCommand) {
+                return if m.renegotiate(pinned.unwrap_or(14)) { RateChosen::Renegotiating } else { RateChosen::NotNow };
+            }
+        }
+        RateChosen::Pinned(pinned)
+    }
+
+    /// See [`Self::choose_v34_rate`].
+    pub fn v34_rate(&self) -> Option<u8> {
+        self.v34_rate
+    }
+
+    /// A choice from the window's V.34 symbol rate menu: the one symbol rate
+    /// phase 2 is to use in both directions, or None for its own choice from
+    /// the line probe. A symbol rate is settled only in phase 2, so a V.34
+    /// call in data mode retrains (11.5) to take it; otherwise V.34
+    /// start-ups from now on use it. True if a retrain began. A retrain does
+    /// not send INFO0 again, so on a call that started with no pin the far
+    /// end can still choose another symbol rate for one direction when this
+    /// end called.
+    pub fn choose_v34_symbol_rate(&mut self, rate: Option<v34::info::SymbolRate>) -> bool {
+        self.v34_symbol_rate = rate;
+        let up = matches!(self.state, State::Data | State::OnlineCommand);
+        match self.pump.as_mut() {
+            Some(Pump::V34(m)) => {
+                m.phase2_mut().pin_symbol_rate(rate);
+                up && m.retrain()
+            }
+            _ => false,
+        }
+    }
+
+    /// See [`Self::choose_v34_symbol_rate`].
+    pub fn v34_symbol_rate(&self) -> Option<v34::info::SymbolRate> {
+        self.v34_symbol_rate
+    }
+
     /// See [`Self::choose_upstream`].
     pub fn pinned_upstream(&self) -> Option<u8> {
         self.pinned_upstream
@@ -4659,7 +4721,10 @@ impl Modem {
             // One bit in V.8's menu covers both (Table 4: "V.32 bis/V.32
             // availability"), so the two carriers offer the same thing and
             // differ only in what they will then agree to.
-            "V32" | "V32B" => Some(Modulation::V32bis),
+            // V.32terbo has no bit of its own. It is offered as V.32bis, and
+            // its rate signal then offers 16 800 and 19 200 to a far end that
+            // can read them.
+            "V32" | "V32B" | "V32T" => Some(Modulation::V32bis),
             // Offered first, and V.32bis and V.22bis beside it below: a far end
             // without V.34 picks one of those, and the call goes ahead on it.
             // V.90 rides on V.34's bit, with the PCM category beside it, and
@@ -4839,9 +4904,9 @@ impl Modem {
             v42: self.want_error_control && !self.mnp_only(),
             v42bis: self.want_error_control && !self.mnp_only() && self.at.compression.wanted(),
             v34: at_least(&["V34", "V90", "V92", "V91", "X2", "K56"]),
-            v32bis: at_least(&["V32B", "V34", "V90", "V92", "X2", "K56"]),
-            v32: at_least(&["V32", "V32B", "V34", "V90", "V92", "X2", "K56"]),
-            v22bis: at_least(&["V22B", "V32", "V32B", "V34", "V90", "V92", "X2", "K56"]),
+            v32bis: at_least(&["V32B", "V32T", "V34", "V90", "V92", "X2", "K56"]),
+            v32: at_least(&["V32", "V32B", "V32T", "V34", "V90", "V92", "X2", "K56"]),
+            v22bis: at_least(&["V22B", "V32", "V32B", "V32T", "V34", "V90", "V92", "X2", "K56"]),
             v90_analogue: pcm("V90") && !server,
             v90_digital: pcm("V90") && server,
             v92_analogue: pcm("V92") && !server,
@@ -5072,7 +5137,7 @@ impl Modem {
                 // has the answerer offer each in turn.
                 if self.role == Role::Answering && self.at.modulation.automode {
                     self.offering = Some((0, self.call_samples));
-                    self.forced_carrier = Some(automode::OFFERS[0]);
+                    self.forced_carrier = Some(self.automode_offer(0));
                     self.line_notes.push("automode: no CM; offering V.32bis, V.22bis, Bell and V.21 in turn".to_owned());
                 }
                 self.start_pump(None);
@@ -5144,7 +5209,7 @@ impl Modem {
             // that offered it when this end had chosen V.22bis, say -- takes
             // the faster carrier, since there is no reason to hold back.
             Some(Modulation::V32bis) => match self.ordinary_carrier() {
-                chosen @ ("V32" | "V32B") => chosen.to_owned(),
+                chosen @ ("V32" | "V32B" | "V32T") => chosen.to_owned(),
                 _ => "V32B".to_owned(),
             },
             Some(Modulation::V22bis) => "V22B".to_owned(),
@@ -5238,16 +5303,18 @@ impl Modem {
                     Role::Calling => v34::phase2::Role::Call,
                     Role::Answering => v34::phase2::Role::Answer,
                 };
-                let mut modem = v34::startup::Modem::new(role, self.fs);
+                let phase2 = v34::phase2::Modem::with_symbol_rate(role, self.fs, self.v34_symbol_rate);
+                let mut modem = v34::startup::Modem::with_phase2(phase2, self.fs);
                 let asks = v34::training::Asks {
                     auxiliary: Some(self.v34_auxiliary_enabled()),
                     automatic: Some(self.at.regs.get(V34_AUTOMATIC_REGISTER) == Ok(1)),
+                    max_rate: self.v34_rate,
                     ..modem.asks()
                 };
                 modem.set_asks(asks);
                 Pump::V34(Box::new(modem))
             }
-            "V32" | "V32B" => {
+            "V32" | "V32B" | "V32T" => {
                 let hs_role = match role {
                     Role::Calling => v32::startup::Role::Calling,
                     Role::Answering => v32::startup::Role::Answering,
@@ -5271,7 +5338,12 @@ impl Modem {
                 // asked for the first is not to be given the second -- which
                 // is also how to make this modem interwork with a far end that
                 // says V.32bis and cannot hold it.
-                let ceiling = if carrier == "V32" { 9600 } else { 14_400 };
+                // V.32terbo goes to 19 200 (B13 and B14 of the rate signal).
+                let ceiling = match carrier.as_str() {
+                    "V32" => 9600,
+                    "V32T" => 19_200,
+                    _ => 14_400,
+                };
                 let offer = v32::startup::rate_signal(
                     v32::startup::Rates::between(lowest, highest.min(ceiling)),
                 );
@@ -5433,6 +5505,17 @@ impl Modem {
         self.pre_v8_ear.as_mut()?.feed_for(line, blocks)
     }
 
+    /// The carrier of the answering automode's offer `index`.
+    ///
+    /// The V.32bis offer is V.32terbo when `+MS` asked for V.32terbo. A V.32bis
+    /// caller ignores the two extra rate bits, so this costs nothing.
+    fn automode_offer(&self, index: usize) -> &'static str {
+        match automode::OFFERS[index] {
+            "V32B" if self.ordinary_carrier() == "V32T" => "V32T",
+            other => other,
+        }
+    }
+
     /// The answering modem's automode: keep the offer the caller answered,
     /// or move on to the next once it has had [`automode::OFFER_FOR`].
     /// True when the pump was replaced on this sample.
@@ -5453,7 +5536,7 @@ impl Modem {
                 return false;
             }
             self.offering = Some((next, self.call_samples));
-            self.forced_carrier = Some(automode::OFFERS[next]);
+            self.forced_carrier = Some(self.automode_offer(next));
             self.pump = None;
             self.start_pump(None);
             return true;

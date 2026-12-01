@@ -484,7 +484,9 @@ impl Interpreter {
             // V.32 and V.32bis are separate names because V.250 makes them
             // separate carriers, and the difference is real: V32 tops out at
             // 9600 and V32B at 14 400. A far end that will not hold the faster
-            // rates is asked for the slower carrier and gets exactly it. V90 is
+            // rates is asked for the slower carrier and gets exactly it. V32T
+            // is V.32terbo: V.32bis with 16 800 and 19 200 added. It is no
+            // Recommendation, and V.8 has no code for it. V90 is
             // the analogue half of V.90 only: this modem dials a server, and
             // is not one. V91 is V.91, a digital modem at both ends of a
             // digital path, which over a sound card is a G.711 SIP call. V92
@@ -520,7 +522,7 @@ impl Interpreter {
             // call finds that out for itself now, and they are the first
             // three under names that old settings still use.
             modulations: [
-                "V92", "V91", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
+                "V92", "V91", "V90", "V34", "V32T", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
                 "V26ALTB", "V26B", "V26T", "HST", "HST96", "V33", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W",
                 "X2", "K56",
             ]

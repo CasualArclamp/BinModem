@@ -386,6 +386,39 @@ fn the_two_v32_carriers_are_two_ceilings() {
     assert_eq!(p.caller.states(), 128);
 }
 
+/// Two modems set to V.32terbo connect at 19 200 on 512 points.
+#[test]
+fn two_v32terbo_modems_connect_at_19200() {
+    let mut p = Pair::new();
+    Pair::type_at(&mut p.host, "AT+MS=V32T");
+    Pair::type_at(&mut p.caller, "AT+MS=V32T");
+    Pair::type_at(&mut p.host, "ATA");
+    Pair::type_at(&mut p.caller, "ATD5551234");
+    p.run(14.0);
+    assert_eq!(p.caller.rate(), Some(19_200), "{}", p.caller_saw());
+    assert_eq!(p.host.rate(), Some(19_200), "{}", p.host_saw());
+    assert_eq!(p.caller.standard(), "V.32terbo");
+    assert_eq!(p.caller.states(), 512);
+    assert_eq!(p.caller.shape(), "512TCM");
+    assert!(p.caller_saw().contains("CONNECT 19200"), "{}", p.caller_saw());
+}
+
+/// A V.32terbo modem and a V.32bis modem connect at 14 400, in each direction.
+#[test]
+fn a_v32terbo_modem_and_a_v32bis_modem_connect_at_14400() {
+    for (caller, host) in [("V32T", "V32B"), ("V32B", "V32T")] {
+        let mut p = Pair::new();
+        Pair::type_at(&mut p.host, &format!("AT+MS={host}"));
+        Pair::type_at(&mut p.caller, &format!("AT+MS={caller}"));
+        Pair::type_at(&mut p.host, "ATA");
+        Pair::type_at(&mut p.caller, "ATD5551234");
+        p.run(14.0);
+        assert_eq!(p.caller.rate(), Some(14_400), "{caller} calls {host}");
+        assert_eq!(p.host.rate(), Some(14_400), "{caller} calls {host}");
+        assert_eq!(p.caller.standard(), "V.32bis");
+    }
+}
+
 /// Two modems asked for V.34 agree on it in V.8 and go through its start-up:
 /// capabilities, ranging, probing and the settlement in phase 2, training and
 /// the MP exchange in phases 3 and 4 -- and then connect at 33 600 both ways,

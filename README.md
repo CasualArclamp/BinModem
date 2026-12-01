@@ -4,7 +4,9 @@
 
 If this project was worth your time, please consider a [donation via PayPal](https://www.paypal.me/Arclamp).
 
-![BinModem on a V.34 call at 33 600: the faceplate, the call card and the scopes](docs/images/releases/v3.0.0/scopes-v34.png)
+![BinModem on a V.34 call at 33 600: the faceplate, the call card, the scopes and the distant panel](docs/images/releases/v6.2.0/v34.png)
+
+[docs/pictures.md](docs/pictures.md) has pictures of the other modes.
 
 BinModem is a dial-up softmodem in Rust. Everything that a modem does is code:
 the tones, the handshakes, the error control and the compression. The line is
@@ -130,7 +132,7 @@ These items are not complete:
 - **T.38** works between two BinModem ends. It has not met a real T.38
   gateway or ATA yet.
 - **V.33** has not met a real V.33 modem or a real leased circuit yet.
-- **V.32terbo** is not there: no published document gives its signal.
+- **V.32terbo** has met D-Modem, but not a real V.32terbo modem yet.
 
 [docs/manual/roadmap.md](docs/manual/roadmap.md) has the detail.
 
@@ -145,6 +147,10 @@ K56flex comes from the K56flex facts of libv90modem, the study of D-Modem
 and a recording that Gough Lui published. The ring orders and levels of its
 data mapper are data from the published numbers of D-Modem. No code of them
 is used.
+
+The V.32terbo constellations and its non-linear encoder are from D-Modem
+(AGPL-3.0-only), which read them from the Agere soft modem. See
+[docs/design/v32terbo.md](docs/design/v32terbo.md).
 
 ## Licence
 

@@ -236,6 +236,9 @@ fn a_real_far_ends_offer_reads_as_every_rate_there_is() {
             at_9600: true,
             at_12000: true,
             at_14400: true,
+            // A V.32bis modem sends B13 and B14 as 0: no V.32terbo.
+            at_16800: false,
+            at_19200: false,
         }
     );
     assert_eq!(rates.highest(), 14_400);
