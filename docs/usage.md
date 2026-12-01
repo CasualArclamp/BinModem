@@ -143,6 +143,13 @@ half duplex.
 answering end serves x2. A far end without x2 gets V.34. See
 [docs/manual/x2.md](manual/x2.md).
 
+### K56flex
+
+`ATS71=1` with `AT+MS=V90` or `V92` offers K56flex when answering, as an
+experimental option. A K56flex caller gets 32000 to 56000 down and V.34 up.
+Every other caller gets what it gets without. See
+[docs/manual/k56flex.md](manual/k56flex.md).
+
 ### Negotiation and `AT+MS`
 
 An ordinary `ATD` now negotiates before it starts. V.250 6.4.1 names the

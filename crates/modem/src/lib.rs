@@ -67,6 +67,10 @@ use ec::{Params, Role as EcRole, Stack};
 /// on, at either end; both have to have it for PCM to go up.
 /// The S-parameter that offers U.S. Robotics x2 (`at::registers`).
 const X2_REGISTER: u8 = 70;
+/// The S-parameter that offers K56flex (`at::registers`).
+const K56_REGISTER: u8 = 71;
+/// Seconds a K56flex server waits for CRd from the start of its CRe.
+const K56_PATIENCE: f64 = 2.0;
 
 /// The S-register that enables the V.34 auxiliary channel in this end's MP.
 const V34_AUXILIARY_REGISTER: u8 = 75;
@@ -780,6 +784,9 @@ impl Pump {
             Self::V90(m) if m.is_v90() || m.v34().training().is_none() => "V.90",
             Self::V90(_) => "V.34",
             Self::V90Server(m) if m.modem().is_x2() => "x2",
+            Self::V90Server(m) if m.modem().is_k56() => "K56flex",
+            Self::V90Server(m) if m.modem().offers_k56() && m.modem().v34().training().is_none() => "K56flex",
+            Self::V90Server(m) if m.modem().offers_k56() => "V.34",
             Self::V90Server(m) if m.modem().offers_x2() => "V.34",
             Self::V90Server(m) if m.modem().is_v92() => "V.92",
             Self::V90Server(m) if m.modem().is_v90() || m.modem().v34().training().is_none() => "V.90",
@@ -1538,6 +1545,9 @@ pub struct Modem {
     bis: Option<Box<v8bis::Station>>,
     /// What the far end's V.8 bis list said, for the panel.
     bis_far: Option<v8::bis::Message>,
+    /// Whether this call's V.8 bis agreed K56flex: V.34 after V.8 is then
+    /// K56flex's server.
+    k56_agreed: bool,
     /// Which half of a PCM pair this end is: the one that goes with how the
     /// call was placed, whichever end V.8 bis then made the answering modem.
     pcm_end: Role,
@@ -1710,6 +1720,7 @@ impl Modem {
             negotiation: None,
             bis: None,
             bis_far: None,
+            k56_agreed: false,
             pcm_end: Role::Calling,
             fax: None,
             fax_result: None,
@@ -2736,6 +2747,42 @@ impl Modem {
         let carrier = self.ordinary_carrier();
         let by_s70 = self.x2() && self.pcm_end == Role::Answering && matches!(carrier, "V90" | "V92");
         (carrier == "X2" || by_s70) && self.role == Role::Answering && !self.network_a_law
+    }
+
+    /// Whether this end offers K56flex: S71 set, answering as a V.90 or V.92
+    /// server, on a mu-law line (K56flex here has no A-law).
+    fn serves_k56(&self) -> bool {
+        let carrier = self.ordinary_carrier();
+        self.k56() && self.pcm_end == Role::Answering && matches!(carrier, "V90" | "V92") && !self.network_a_law
+    }
+
+    /// Offer K56flex from the next call on, or not: S71 (see
+    /// [`Self::serves_k56`]).
+    pub fn set_k56(&mut self, on: bool) {
+        let bits = (self.k56_bits() & !1) | u32::from(on);
+        let _ = self.at.regs.set(K56_REGISTER, bits);
+    }
+
+    /// S71 as a number: bit 0 offers K56flex, bit 1 accepts version 1.
+    fn k56_bits(&self) -> u32 {
+        u32::from(self.at.regs.get(K56_REGISTER).unwrap_or(0))
+    }
+
+    /// Whether S71 offers K56flex as a server.
+    pub fn k56(&self) -> bool {
+        self.k56_bits() & 1 != 0
+    }
+
+    /// Whether S71 accepts a caller that selects K56flex version 1 alone.
+    pub fn k56_version_1(&self) -> bool {
+        self.k56_bits() & 2 != 0
+    }
+
+    /// Whether S71 sends the 7-octet CL that SM56 and D-Modem use, in place
+    /// of the real server's (see `datapump::k56::ns::capabilities`). That
+    /// one offers version 1 alone, and accepts it.
+    pub fn k56_short_cl(&self) -> bool {
+        self.k56_bits() & 4 != 0
     }
 
     /// Whether this end dials as a U.S. Robotics x2 client: calling with
@@ -4382,6 +4429,7 @@ impl Modem {
         // used and there is nothing to negotiate.
         self.bis = None;
         self.bis_far = None;
+        self.k56_agreed = false;
         self.varc_wait = 0;
         self.pcm_end = role;
         self.forced_carrier = None;
@@ -4389,7 +4437,10 @@ impl Modem {
         self.pre_v8_ear = (role == Role::Calling && self.negotiates()).then(|| automode::Ear::new(self.fs));
         self.pump = None;
         self.negotiation = None;
-        if self.at.v8bis && self.negotiates() {
+        // K56flex is selected by V.8 bis alone, so a server offering it
+        // opens with CRe whatever +A8E says.
+        let k56 = role == Role::Answering && self.serves_k56();
+        if (self.at.v8bis || k56) && self.negotiates() {
             // V.8 bis first (10.2). The answering station asks what the
             // caller can do, with CRe; the calling one answers with CRd, to
             // be told what the answerer can do and choose itself -- which is
@@ -4399,8 +4450,18 @@ impl Modem {
             self.bis = Some(Box::new(match role {
                 Role::Calling => v8bis::Station::calling(ours, self.fs).replying(v8bis::OnMr::Ms, v8bis::OnCr::Crd),
                 // Three times, three seconds apart (10.2.2): a caller is not
-                // always on the line the moment a call is answered.
-                Role::Answering => v8bis::Station::answering(ours, v8::bis::Signal::CRe, self.fs).attempts(3),
+                // always on the line the moment a call is answered. For
+                // K56flex alone, once and two seconds: every caller without
+                // V.8 bis waits that long for its answer tone.
+                Role::Answering if self.at.v8bis => v8bis::Station::answering(ours, v8::bis::Signal::CRe, self.fs)
+                    .attempts(3)
+                    .accepting_k56_version_1(self.k56_version_1() || self.k56_short_cl())
+                    .loud_opening(k56),
+                Role::Answering => v8bis::Station::answering(ours, v8::bis::Signal::CRe, self.fs)
+                    .attempts(1)
+                    .patience(K56_PATIENCE)
+                    .accepting_k56_version_1(self.k56_version_1() || self.k56_short_cl())
+                    .loud_opening(true),
             }));
             // The answering end's V.8 waits for the transaction: ANSam is
             // what follows the ACK (9.9.1). The calling end's starts now and
@@ -4688,6 +4749,11 @@ impl Modem {
     /// modulations `+MS` allows, and V.42 if error control is wanted.
     fn bis_capabilities(&self) -> v8::bis::Message {
         use v8::bis::{Data, Identification, Kind, Message, Network};
+        // A K56flex server sends the CL a real one sent: data with V.42, and
+        // the K56flex block. V.8 says the rest, as it does after any MS.
+        if self.pcm_end == Role::Answering && self.serves_k56() {
+            return datapump::k56::ns::capabilities(self.k56_short_cl());
+        }
         let carrier = self.ordinary_carrier();
         let server = self.pcm_end == Role::Answering;
         let pcm = |name: &str| carrier == name || (name == "V90" && carrier == "V92");
@@ -4809,6 +4875,10 @@ impl Modem {
                 // 9.9: "the station which receives the MS message shall
                 // configure its modem as the answer modem irrespective of
                 // which station originated the call."
+                if selection.k56() {
+                    self.k56_agreed = true;
+                    self.line_notes.push("V.8 bis: K56flex selected; V.8 next, then K56flex".to_owned());
+                }
                 let answering = if selection.answer { Role::Answering } else { Role::Calling };
                 if answering != self.role || self.negotiation.is_none() {
                     self.role = answering;
@@ -4979,6 +5049,9 @@ impl Modem {
             }
             // A caller that offered V.34 and no PCM to a server offering x2:
             // V.34's answer modem, which an x2 client's marker turns into x2.
+            // V.8 bis agreed K56flex: V.34's answer modem, whose INFO1a
+            // says K56flex where the caller's INFO1c accepts it.
+            Some(Modulation::V34Duplex) if self.k56_agreed && self.serves_k56() => "K56S".to_owned(),
             Some(Modulation::V34Duplex) if self.serves_x2() => "X2S".to_owned(),
             // An x2 client calling: V.8 agreed V.34, and phase 2 says the rest.
             Some(Modulation::V34Duplex) if self.dials_x2() => "X2".to_owned(),
@@ -5010,6 +5083,7 @@ impl Modem {
             }
             "V90S" => Pump::V90Server(Box::new(v90::server::Line::new(self.fs, self.server_info0d(), lead_in))),
             "X2S" => Pump::V90Server(Box::new(v90::server::Line::x2(self.fs, lead_in))),
+            "K56S" => Pump::V90Server(Box::new(v90::server::Line::k56(self.fs, lead_in))),
             // U.S. Robotics x2's client: V.34's call modem until the server shows
             // x2, its marker, and x2 from there; V.34 to the end if it does not.
             "X2" => Pump::X2(Box::new(x2::analogue::Line::new(self.fs))),

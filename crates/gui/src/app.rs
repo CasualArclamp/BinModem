@@ -573,6 +573,8 @@ pub struct ScopeApp {
     quick_connect: bool,
     /// Offer U.S. Robotics x2 as a V.90 or V.92 server (S70).
     x2: bool,
+    /// Offer K56flex as a V.90 or V.92 server (S71), experimental.
+    k56: bool,
     blank_seq: Option<u64>,
     last_row: Option<std::time::Instant>,
     /// When the call reached data, for how long it has been there.
@@ -828,6 +830,7 @@ impl ScopeApp {
             sip_call_was_up: false,
             pcm_up: true,
             x2: false,
+            k56: false,
             quick_connect: !matches!(
                 std::env::var("BINMODEM_V92_QC").as_deref().map(str::trim),
                 Ok("0" | "off" | "no" | "false")
@@ -3923,6 +3926,7 @@ impl ScopeApp {
         out.extend(self.protection.commands());
         // After AT&F, which puts S70 back to 0.
         out.push(format!("ATS70={}", u8::from(self.x2)));
+        out.push(format!("ATS71={}", u8::from(self.k56)));
         out
     }
 
@@ -5572,6 +5576,20 @@ impl ScopeApp {
             {
                 self.x2 = x2;
                 session.set_x2(x2);
+            }
+            // Rockwell's and Lucent's 56k of 1997, before V.90. Experimental:
+            // tested against simulated clients only.
+            let mut k56 = self.k56;
+            if ui
+                .add_enabled(server, egui::Checkbox::new(&mut k56, "K56flex"))
+                .on_hover_text(
+                    "Experimental. Answering as a V.90 or V.92 server: open the call with V.8 bis and offer K56flex, to a Rockwell or Lucent modem from before its V.90 upgrade. Up to 56000 down, V.34 up. A caller without K56flex hears the answer tone about 2 s later and connects as it would. Mu-law lines only. Same as ATS71=1. Takes effect from the next call.",
+                )
+                .on_disabled_hover_text("Choose V.90 or V.92 above to offer K56flex as a server")
+                .clicked()
+            {
+                self.k56 = k56;
+                session.set_k56(k56);
             }
 
             ui.separator();

@@ -640,6 +640,8 @@ pub struct Session {
     /// Whether to offer U.S. Robotics x2, as `quick_connect` is kept: 0 not
     /// said, 1 off, 2 on.
     x2: std::sync::atomic::AtomicU8,
+    /// Whether to offer K56flex, kept as `x2` is.
+    k56: std::sync::atomic::AtomicU8,
     /// Set when the window asks for a retrain: V.34 goes back through phase 2
     /// on the same call. The line thread asks the modem and clears it.
     retrain: AtomicBool,
@@ -778,6 +780,7 @@ impl Default for Session {
             pcm_upstream: std::sync::atomic::AtomicU8::new(0),
             quick_connect: std::sync::atomic::AtomicU8::new(0),
             x2: std::sync::atomic::AtomicU8::new(0),
+            k56: std::sync::atomic::AtomicU8::new(0),
             retrain: AtomicBool::new(false),
             rate_request: Mutex::default(),
             rate_pinned: Mutex::default(),
@@ -983,6 +986,19 @@ impl Session {
 
     fn take_x2(&self) -> Option<bool> {
         match self.x2.swap(0, Ordering::Relaxed) {
+            0 => None,
+            said => Some(said == 2),
+        }
+    }
+
+    /// Whether a V.90 or V.92 server offers K56flex from the next call on
+    /// (see `Modem::set_k56`, S71).
+    pub fn set_k56(&self, on: bool) {
+        self.k56.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    fn take_k56(&self) -> Option<bool> {
+        match self.k56.swap(0, Ordering::Relaxed) {
             0 => None,
             said => Some(said == 2),
         }
@@ -1852,6 +1868,9 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
         }
         if let Some(on) = session.take_x2() {
             modem.set_x2(on);
+        }
+        if let Some(on) = session.take_k56() {
+            modem.set_k56(on);
         }
         if let Some(on) = session.take_quick_connect() {
             modem.set_quick_connect(if on {

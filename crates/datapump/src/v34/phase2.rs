@@ -190,6 +190,10 @@ pub enum Status {
     Failed(&'static str),
 }
 
+/// INFO1's frequency offset field when it says K56flex: 1, one step of
+/// 0.02 Hz (libv90modem's `docs/history/k56-facts.md`, "Phase 2").
+pub const K56_OFFSET: f64 = 0.02;
+
 /// How long after this end's L1 an x2 client's marker is taken: D-Modem's
 /// server's 800 ms (x2-facts, "Phase 2 marker"); the latest seen came 100 ms
 /// after.
@@ -542,6 +546,13 @@ pub struct Modem {
     x2_marker: Option<X2Marker>,
     /// The last sample a marker is taken at: 800 ms after this end's L1.
     x2_until: Option<u64>,
+    /// Whether this answering modem offers K56flex, which V.8 bis agreed.
+    k56: bool,
+    /// Whether the client's INFO1c accepted K56flex and our INFO1a said so.
+    k56_flagged: bool,
+    /// For the tests: a call modem whose INFO1c says it takes K56flex.
+    #[cfg(test)]
+    k56_client: bool,
 }
 
 impl Modem {
@@ -602,6 +613,10 @@ impl Modem {
             x2: false,
             x2_marker: None,
             x2_until: None,
+            k56: false,
+            k56_flagged: false,
+            #[cfg(test)]
+            k56_client: false,
         }
     }
 
@@ -645,6 +660,35 @@ impl Modem {
         let bits = modem.info0_bits();
         modem.tx.send(&bits);
         modem
+    }
+
+    /// The answering modem's phase 2 after V.8 bis agreed K56flex: V.34's,
+    /// with INFO1a's frequency offset field saying K56flex when the client's
+    /// INFO1c accepts it.
+    ///
+    /// libv90modem's `docs/history/k56-facts.md`, "Phase 2": the client sets
+    /// INFO1c's offset field (bits 79:88) to 1 when it accepts K56flex, is
+    /// mu-law and its tandem-codec check passed, and to V.34's "ignore"
+    /// value otherwise. The server's INFO1a then carries `1 | law << 2 | x <<
+    /// 3` in bits 40:49: 1 for a mu-law client, x being 0 as the real
+    /// server's was. The client's upstream is at 3200 baud, since its codec
+    /// runs at 9600 Hz. A client that did not accept gets V.34's INFO1a, its
+    /// offset nudged off a value whose low two bits say K56flex.
+    pub fn answering_k56(fs: f64, lead_in: f64) -> Self {
+        let mut modem = Self::blank(Role::Answer, fs);
+        modem.silent_until = (lead_in * fs).round() as u64;
+        modem.k56 = true;
+        modem.stage = Stage::AnswerInfo0;
+        modem.speaking = Speaking::Carrier;
+        let bits = modem.info0_bits();
+        modem.tx.send(&bits);
+        modem
+    }
+
+    /// Whether phase 2 ended with INFO1a saying K56flex: the call is
+    /// K56flex's, and phase 3 is not V.34's.
+    pub fn k56_flagged(&self) -> bool {
+        self.k56_flagged
     }
 
     /// The x2 client's marker, when phase 2 ended on one: the call is x2's.
@@ -705,6 +749,7 @@ impl Modem {
         modem.avoided = self.avoided;
         modem.far_flags = self.far_flags;
         modem.full_phase2_only = true;
+        modem.k56 = self.k56;
         modem
     }
 
@@ -1223,8 +1268,33 @@ impl Modem {
                         self.info1a_pcm = Info1aPcm::from_bits(&bits);
                         bits
                     }
+                    _ if self.k56 && info1c.frequency_offset.is_some_and(|f| (f - K56_OFFSET).abs() < 0.001) => {
+                        let mut info1a = self.settle(&info1c);
+                        if info1c.probed[SymbolRate::S3200.index() as usize].max_rate > 0 {
+                            info1a.call_to_answer = SymbolRate::S3200;
+                            let far = self.far.unwrap_or_default();
+                            if let Some(reading) = self.reading.as_ref() {
+                                info1a.probed = reading.probed(SymbolRate::S3200, &far, false);
+                            }
+                        }
+                        info1a.frequency_offset = Some(K56_OFFSET);
+                        let bits = info1a.to_bits();
+                        self.info1a = Info1a::from_bits(&bits);
+                        self.k56_flagged = true;
+                        bits
+                    }
                     _ => {
-                        let bits = self.settle(&info1c).to_bits();
+                        let mut info1a = self.settle(&info1c);
+                        if self.k56 {
+                            // A field of 1 or 9 says K56flex to the client
+                            // (bits 0 and 1 of it "01"); a measured offset
+                            // that happens to look so goes one step over.
+                            info1a.frequency_offset = info1a.frequency_offset.map(|f| {
+                                let steps = (f / 0.02).round() as i32;
+                                if steps & 3 == 1 { f + 0.02 } else { f }
+                            });
+                        }
+                        let bits = info1a.to_bits();
                         // Kept as it went, which is to the field's own
                         // resolution.
                         self.info1a = Info1a::from_bits(&bits);
@@ -1533,6 +1603,13 @@ impl Modem {
                         probed,
                         frequency_offset,
                     };
+                    // A K56flex client's word that it takes K56flex (the
+                    // facts' "Phase 2"), for the tests: the call modem here
+                    // is not one.
+                    #[cfg(test)]
+                    if self.k56_client {
+                        info1c.frequency_offset = Some(K56_OFFSET);
+                    }
                     // Table 17/V.92: when both modems have shown V.92, bit 70
                     // stops being the 3429 high-carrier flag and becomes "Set
                     // to 0 indicates that the channel does not support PCM
@@ -2003,6 +2080,44 @@ pub(crate) mod tests {
             let answerer = x2_client(&mut line, body, after, 3.0);
             assert!(answerer.x2_marker().is_none(), "{body:02x} at {after} s taken");
         }
+    }
+
+    /// A K56flex client's INFO1c (offset 1) to a server that V.8 bis agreed
+    /// K56flex with: INFO1a says K56flex too, and the upstream is at 3200.
+    #[test]
+    fn a_k56flex_client_gets_a_flagged_info1a() {
+        let mut line = Line::new(0.010, 10.0, f64::INFINITY, 70.0);
+        let mut client = Modem::new(Role::Call, FS);
+        client.k56_client = true;
+        let (caller, answerer) = run(&mut line, 12.0, client, Modem::answering_k56(FS, 0.0));
+        assert_eq!(caller.status(), Status::Done, "call modem stuck at {}", caller.phase());
+        assert_eq!(answerer.status(), Status::Done, "answer modem stuck at {}", answerer.phase());
+        assert!(answerer.k56_flagged());
+        let info1a = caller.info1a().expect("an INFO1a");
+        assert_eq!(info1a.frequency_offset, Some(K56_OFFSET));
+        assert_eq!(info1a.call_to_answer, SymbolRate::S3200);
+        assert_eq!(caller.info1a(), answerer.info1a());
+    }
+
+    /// A V.34 caller to the same server: V.34's INFO1a, whose offset field
+    /// never looks like K56flex's (low two bits 01).
+    #[test]
+    fn a_v34_caller_meets_a_k56flex_server_as_it_meets_any() {
+        for delay in [0.010, 0.023] {
+            let mut line = Line::new(delay, 10.0, f64::INFINITY, 70.0);
+            let (caller, answerer) = run(&mut line, 12.0, Modem::new(Role::Call, FS), Modem::answering_k56(FS, 0.0));
+            assert_eq!(caller.status(), Status::Done, "call modem stuck at {}", caller.phase());
+            assert_eq!(answerer.status(), Status::Done, "answer modem stuck at {}", answerer.phase());
+            assert!(!answerer.k56_flagged());
+            let offset = caller.info1a().expect("an INFO1a").frequency_offset;
+            if let Some(f) = offset {
+                assert_ne!((f / 0.02).round() as i32 & 3, 1, "{f}");
+            }
+        }
+        // And the nudge itself: 0.02 Hz goes to 0.04.
+        let nudged = |f: f64| if ((f / 0.02).round() as i32) & 3 == 1 { f + 0.02 } else { f };
+        assert!((nudged(0.02) - 0.04).abs() < 1e-9);
+        assert!((nudged(-0.06) - -0.04).abs() < 1e-9);
     }
 
     #[test]

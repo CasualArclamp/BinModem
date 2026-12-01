@@ -107,6 +107,12 @@ impl Line {
         Self { modem: Digital::x2(lead_in), ..Self::new(fs, ours(), lead_in) }
     }
 
+    /// From the end of V.8, as V.34's answer modem after V.8 bis agreed
+    /// K56flex (see [`Digital::k56`]).
+    pub fn k56(fs: f64, lead_in: f64) -> Self {
+        Self { modem: Digital::k56(lead_in), ..Self::new(fs, ours(), lead_in) }
+    }
+
     /// What the network delivered, one level for every 8000 Hz sample, for
     /// the samples [`Line::step`] is about to be given.
     ///

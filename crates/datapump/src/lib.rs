@@ -25,6 +25,7 @@ pub mod v8bis;
 pub mod v90;
 pub mod v92;
 pub mod v91;
+pub mod k56;
 pub mod x2;
 
 pub use bell103::{Bell103Rx, Role};
