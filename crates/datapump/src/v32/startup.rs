@@ -345,10 +345,13 @@ pub struct Rates {
     pub at_9600: bool,
     pub at_12000: bool,
     pub at_14400: bool,
+    /// V.32terbo. No Recommendation has it: see [`RATE_BITS`].
+    pub at_16800: bool,
+    pub at_19200: bool,
 }
 
 /// Every rate there is, fastest first.
-pub const EVERY_RATE: [u32; 5] = [14_400, 12_000, 9600, 7200, 4800];
+pub const EVERY_RATE: [u32; 7] = [19_200, 16_800, 14_400, 12_000, 9600, 7200, 4800];
 
 impl Rates {
     /// Every rate from `lowest` to `highest`, which is what a modem told to
@@ -377,6 +380,8 @@ impl Rates {
             9600 => self.at_9600,
             12_000 => self.at_12000,
             14_400 => self.at_14400,
+            16_800 => self.at_16800,
+            19_200 => self.at_19200,
             _ => false,
         }
     }
@@ -388,6 +393,8 @@ impl Rates {
             9600 => self.at_9600 = on,
             12_000 => self.at_12000 = on,
             14_400 => self.at_14400 = on,
+            16_800 => self.at_16800 = on,
+            19_200 => self.at_19200 = on,
             _ => {}
         }
     }
@@ -413,8 +420,20 @@ impl Rates {
 }
 
 /// Where each rate's bit lives, in the B-numbering both tables use.
-const RATE_BITS: [(u32, u32); 5] =
-    [(4800, 5), (7200, 9), (9600, 6), (12_000, 10), (14_400, 12)];
+///
+/// V.32terbo uses B13 for 16 800 and B14 for 19 200. V.32bis reserves these two
+/// bits, and a V.32bis modem ignores them. Thus, a V.32bis far end answers
+/// with a V.32bis rate, and the start-up needs no other change. The Agere
+/// modem sends these bits (D-Modem, `docs/dsp/v32terbo-details.md`).
+const RATE_BITS: [(u32, u32); 7] = [
+    (4800, 5),
+    (7200, 9),
+    (9600, 6),
+    (12_000, 10),
+    (14_400, 12),
+    (16_800, 13),
+    (19_200, 14),
+];
 
 fn bit(s: u16, b: u32) -> bool {
     s & (1 << (15 - b)) != 0
@@ -441,7 +460,8 @@ pub fn rate_signal(rates: Rates) -> u16 {
             set_bit(&mut s, b);
         }
     }
-    // B13 and B14 "shall be set to zero when transmitting" (Note 2).
+    // B13 and B14 "shall be set to zero when transmitting" (Note 2), unless
+    // the offer includes V.32terbo: see `RATE_BITS`.
     s
 }
 

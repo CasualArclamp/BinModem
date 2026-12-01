@@ -84,9 +84,9 @@ not met a real V.33 modem or a real leased circuit. That test is next.
 
 ### V.32terbo
 
-V.32terbo (16 800 and 19 200) is not in BinModem. No published document gives
-its constellations. The only description comes from a proprietary binary. See
-[docs/design/v32terbo.md](../design/v32terbo.md).
+V.32terbo (16 800 and 19 200) works between two BinModems and with D-Modem
+(see [What works](status.md#v32terbo)). It has not met a real V.32terbo modem.
+That test is next. See [docs/design/v32terbo.md](../design/v32terbo.md).
 
 ### V.92
 

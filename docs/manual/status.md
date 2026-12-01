@@ -41,6 +41,14 @@ bits that go through without a change is different, from one to four. The
 redundant bit gives nine decibels at each rate. That is why 14 400 fits in the
 same channel as 4800.
 
+## V.32terbo
+
+V.32terbo adds 16 800 and 19 200 to V.32bis. Set `AT+MS=V32T`, or select
+V.32terbo in the mode box. It uses the trellis code of V.32bis on 256 and 512
+points, with a non-linear encoder. The tables are from D-Modem. A V.32bis far
+end gets 14 400. [V.32terbo](../design/v32terbo.md) gives the detail and the
+tests against D-Modem.
+
 ## V.33
 
 V.33 operates at 14 400 and 12 000 on a four-wire leased circuit. Set
@@ -406,7 +414,7 @@ and one table.
 
 | | |
 |---|---|
-| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.23 (1200/75 and 600/75 in both directions, and 1200 or 600 half duplex), V.26 (2400, alternatives A and B), V.26 bis (2400/1200 half duplex), V.26 ter (2400/1200 duplex with an echo canceller), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.33 (12000/14400, four-wire leased circuit), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) and as a client (an analogue PCM receiver, V.34 up), V.91 (28000 to 62666 PCM both ways, 64000 in transparent mode) |
+| **Modulations** | Bell 103 (300), Bell 212A (1200, with a fallback to 103), Bell 202 (1200 half duplex), V.21 (300), V.22 (1200), V.22bis (1200/2400), V.23 (1200/75 and 600/75 in both directions, and 1200 or 600 half duplex), V.26 (2400, alternatives A and B), V.26 bis (2400/1200 half duplex), V.26 ter (2400/1200 duplex with an echo canceller), V.32 (4800/9600, both codings), V.32bis (7200/12000/14400), V.32terbo (16800/19200), V.33 (12000/14400, four-wire leased circuit), V.34 (4800 to 33600: shell mapping, 16/32/64-state 4D trellis codes, precoding, non-linear encoding), V.90 analogue and digital modems (28000 to 56000 PCM down, V.34 up: DIL analysis, modulus encoding, spectral shaping, rate renegotiation. The digital modem answers through a softphone), U.S. Robotics x2 as a server (32000 to 56000 PCM down, V.34 up, with the rate changes of the client followed) and as a client (an analogue PCM receiver, V.34 up), V.91 (28000 to 62666 PCM both ways, 64000 in transparent mode) |
 | **Negotiation** | V.8 CM/JM/CI/CJ and ANSam. The V.25 answer tone is told apart from ANSam |
 | **Error control** | V.42 LAPM: detection, HDLC, XID, REJ/SREJ, mod-128. MNP classes 2 to 4, the alternative procedure of V.42 Annex A (10/96 edition), on V.22, V.22bis, V.32, V.32bis and V.34. See [MNP](#mnp) |
 | **Compression** | V.44 (LZJH) and V.42bis (BTLZ), both offered in one XID, and the far end selects one. V.42bis is also followed in band. MNP class 5 on MNP and HST links |

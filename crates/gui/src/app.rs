@@ -238,6 +238,8 @@ impl Modulation {
             18 | 19 => &[2400],
             // V.26 bis 1 b) and V.26 ter 2.5.1: 2400, and 1200 to fall back to.
             20 | 21 => &[1200, 2400],
+            // V.32terbo: the rates of V.32bis, and 16 800 and 19 200.
+            24 => &[4800, 7200, 9600, 12_000, 14_400, 16_800, 19_200],
             // V.34 5.1: "2400 bit/s to 33 600 bit/s in multiples of 2400".
             _ => &[
                 2400, 4800, 7200, 9600, 12_000, 14_400, 16_800, 19_200, 21_600, 24_000, 26_400,
@@ -1163,7 +1165,7 @@ impl ScopeApp {
     ///
     /// Positions are what the rate lists, the ceilings and the default go by,
     /// so a new one goes on the end rather than where it might read best.
-    const CARRIERS: [(&'static str, &'static str); 24] = [
+    const CARRIERS: [(&'static str, &'static str); 25] = [
         ("B103", "Bell 103 - 300 bit/s"),
         ("V22B", "V.22bis - 1200 or 2400"),
         ("V32", "V.32 - 4800 or 9600"),
@@ -1241,6 +1243,10 @@ impl ScopeApp {
         (
             "K56",
             "K56flex - Rockwell's and Lucent's own 56k of 1997, from before V.90: up to 56000 down and V.34 up. Experimental. Calling, this end selects K56flex when the server offers it, as Netstalgia Online does; answering, it offers K56flex. A far end without K56flex gets V.34. Mu-law lines only",
+        ),
+        (
+            "V32T",
+            "V.32terbo - AT&T's V.32bis with 16800 and 19200 added, from 1993. A far end without it gets V.32bis",
         ),
     ];
 
@@ -5459,12 +5465,13 @@ impl ScopeApp {
     /// A modulation and nothing else. The rate is the modem's to find: every
     /// one of these settles on the fastest the line will carry, and a ceiling
     /// set on purpose is in the Advanced window with the rest of AT+MS.
-    const MODES: [(usize, &'static str); 24] = [
+    const MODES: [(usize, &'static str); 25] = [
         (7, "V.92"),
         (5, "V.90"),
         (22, "x2"),
         (23, "K56flex"),
         (4, "V.34"),
+        (24, "V.32terbo"),
         (3, "V.32bis"),
         (2, "V.32"),
         (1, "V.22bis"),
@@ -7542,7 +7549,10 @@ mod modulation_tests {
         assert_eq!(Modulation::rates(11), &[300, 1200]);
         assert_eq!(ScopeApp::CARRIERS[12].0, "B202");
         assert_eq!(Modulation::rates(12), &[1200]);
-        assert_eq!(ScopeApp::CARRIERS.len(), 24);
+        assert_eq!(ScopeApp::CARRIERS.len(), 25);
+        assert_eq!(ScopeApp::CARRIERS[24].0, "V32T");
+        // V.32terbo has every rate of V.32bis.
+        assert!(Modulation::rates(3).iter().all(|r| Modulation::rates(24).contains(r)));
         assert_eq!(ScopeApp::CARRIERS[22].0, "X2");
         assert_eq!(ScopeApp::CARRIERS[23].0, "K56");
         assert_eq!(Modulation::rates(23), Modulation::rates(4));
