@@ -6650,7 +6650,11 @@ the page comes as packets, with no line signal".into());
         let font = egui::FontId::monospace(egui::TextStyle::Small.resolve(ui.style()).size);
         // A row with graded figures has an edge stripe and a dot in the
         // colour of its worst grade: blue, green, yellow, red.
-        grade::rows(ui, &self.frame.distant[..], &font, dim, bright);
+        // A V.34 call fills more rows than a short window has room for.
+        egui::ScrollArea::vertical()
+            .id_salt("distant-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| grade::rows(ui, &self.frame.distant[..], &font, dim, bright));
     }
 
     /// Label for the symbol scope, as the modem itself reports it.

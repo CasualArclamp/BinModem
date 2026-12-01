@@ -137,6 +137,17 @@ fn round_trip(ms: f64) -> Grade {
     }
 }
 
+/// How far under its nominal level this end sends. The far end asks for a
+/// large reduction when the echo or a non-linear line troubles its receiver.
+fn power_down(db: f64) -> Grade {
+    match db {
+        n if n <= 2.0 => Grade::Best,
+        n if n <= 6.0 => Grade::Good,
+        n if n <= 10.0 => Grade::Fair,
+        _ => Grade::Poor,
+    }
+}
+
 fn offset(hz: f64) -> Grade {
     match hz.abs() {
         n if n <= 0.5 => Grade::Best,
@@ -329,6 +340,16 @@ fn spans(key: &str, value: &str) -> Vec<Span> {
             with_unit(&mut s, value, " bit/s", data_rate);
             before(&mut s, value, " from it", data_rate);
         }
+        "V.34 far INFO0" => {
+            word(&mut s, value, "cannot reduce its power", Grade::Fair);
+            word(&mut s, value, "the same symbol rate", Grade::Good);
+        }
+        "V.34 far INFO1" | "V.34 our INFO1" => with_unit(&mut s, value, " Hz off", offset),
+        "V.34 auxiliary" => {
+            word(&mut s, value, "on", Grade::Best);
+            word(&mut s, value, "off", Grade::Good);
+        }
+        "V.34 power" => with_unit(&mut s, value, " dB under", power_down),
         "INFO0d" | "INFO0a" | "PCM" => {
             word(&mut s, value, "V.92", Grade::Best);
             word(&mut s, value, "V.90", Grade::Good);
@@ -490,6 +511,29 @@ mod tests {
                 "SNR 31 dB median (28 to 35), -20.0 dB at 1050 Hz and -19.9 at 3300, -3.10 Hz offset"
             ),
             [("SNR 31 dB".to_owned(), Grade::Fair), ("-3.10 Hz offset".to_owned(), Grade::Fair)]
+        );
+    }
+
+    #[test]
+    fn the_new_v34_rows_have_grades() {
+        assert_eq!(
+            graded_parts("V.34 far INFO1", "no MD, heard the 1050 Hz tone +0.04 Hz off"),
+            [("+0.04 Hz off".to_owned(), Grade::Best)]
+        );
+        assert_eq!(
+            graded_parts("V.34 power", "this end sends 10 dB under its nominal level"),
+            [("10 dB under".to_owned(), Grade::Fair)]
+        );
+        assert_eq!(worst("V.34 power", "this end sends 0 dB under its nominal level"), Some(Grade::Best));
+        assert_eq!(worst("V.34 auxiliary", "off: neither MP enables it"), Some(Grade::Good));
+        assert_eq!(worst("V.34 auxiliary", "on: both MPs enable it"), Some(Grade::Best));
+        assert_eq!(
+            worst(
+                "V.34 far INFO0",
+                "can reduce its power, carriers at 3000 low and high and at 3200 low and high, \
+                 the same symbol rate in the two directions, receive-timed clock"
+            ),
+            Some(Grade::Good)
         );
     }
 
