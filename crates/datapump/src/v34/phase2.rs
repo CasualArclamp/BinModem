@@ -516,6 +516,9 @@ pub struct Modem {
     /// mode with, one bit each by [`SymbolRate::index`]: not chosen again
     /// while another will do (see [`Self::avoid_symbol_rate`]).
     avoided: u8,
+    /// The one symbol rate chosen by hand for both directions, or None for
+    /// phase 2's own choice (see [`Self::pin_symbol_rate`]).
+    pinned: Option<SymbolRate>,
     /// The far end's two V.92 bits, read as its own INFO0 table lays them out.
     ///
     /// Only ever written in a PCM role. V.34's Table 14 has the transmit clock
@@ -602,6 +605,7 @@ impl Modem {
             info1a_pcm_up: None,
             pcm_up_declined: false,
             avoided: 0,
+            pinned: None,
             far_flags: PcmFlags::default(),
             full_phase2_only: false,
             sent_pcm_upstream: false,
@@ -622,7 +626,20 @@ impl Modem {
     /// Phase 2 from its start: the 75 ms of silence that end phase 1 have
     /// already gone.
     pub fn new(role: Role, fs: f64) -> Self {
+        Self::with_symbol_rate(role, fs, None)
+    }
+
+    /// [`Self::new`] with the symbol rate pinned as
+    /// [`Self::pin_symbol_rate`] does. A pin given here also goes into this
+    /// end's INFO0 as no asymmetry (bits 21:23 at 0), which makes the two
+    /// directions use one symbol rate: so a call modem's pin holds the
+    /// direction towards the answer modem as well as the one INFO1c controls.
+    pub fn with_symbol_rate(role: Role, fs: f64, pinned: Option<SymbolRate>) -> Self {
         let mut modem = Self::blank(role, fs);
+        modem.pinned = pinned;
+        if pinned.is_some() {
+            modem.ours.asymmetry = 0;
+        }
         modem.stage = match role {
             Role::Call => Stage::CallInfo0,
             Role::Answer => Stage::AnswerInfo0,
@@ -756,6 +773,7 @@ impl Modem {
         }
         modem.pcm_up_declined = self.pcm_up_declined;
         modem.avoided = self.avoided;
+        modem.pinned = self.pinned;
         modem.far_flags = self.far_flags;
         modem.full_phase2_only = true;
         modem.k56 = self.k56;
@@ -806,9 +824,25 @@ impl Modem {
         self.avoided |= 1 << rate.index();
     }
 
-    /// Whether `rate` is one [`Self::avoid_symbol_rate`] keeps off.
+    /// Whether `rate` is one [`Self::avoid_symbol_rate`] keeps off, or one
+    /// other than the rate [`Self::pin_symbol_rate`] chose.
     pub fn avoids(&self, rate: SymbolRate) -> bool {
-        self.avoided & (1 << rate.index()) != 0
+        self.avoided & (1 << rate.index()) != 0 || self.pinned.is_some_and(|p| p != rate)
+    }
+
+    /// Use only `rate` in both directions, from the next phase 2, or None for
+    /// phase 2's own choice. Every other rate is kept off in the same way as
+    /// [`Self::avoid_symbol_rate`]: the answer modem leaves it out of INFO1a,
+    /// and the call modem says in INFO1c that it cannot be used. If the line
+    /// probe gives the pinned rate no data rate at all, the choice is phase
+    /// 2's own, so that the call can still connect.
+    pub fn pin_symbol_rate(&mut self, rate: Option<SymbolRate>) {
+        self.pinned = rate;
+    }
+
+    /// See [`Self::pin_symbol_rate`].
+    pub fn pinned_symbol_rate(&self) -> Option<SymbolRate> {
+        self.pinned
     }
 
     /// Ask for V.34 in INFO1a from now on, even of a V.90 digital modem
@@ -2209,6 +2243,33 @@ pub(crate) mod tests {
         assert_eq!(info1c.probed[5].max_rate, 0, "{info1c:?}");
         assert!(info1c.probed[4].max_rate > 0, "{info1c:?}");
         assert_eq!(caller.info1a().expect("no INFO1a").answer_to_call, SymbolRate::S3200);
+    }
+
+    /// A symbol rate pinned by hand is the one used both ways, from either
+    /// end, on a line where 3429 would be the first choice; a retrain's
+    /// phase 2 keeps the pin.
+    #[test]
+    fn a_pinned_symbol_rate_is_used_both_ways() {
+        let mut answerer = Modem::new(Role::Answer, FS);
+        answerer.pin_symbol_rate(Some(SymbolRate::S2800));
+        assert_eq!(answerer.again().pinned_symbol_rate(), Some(SymbolRate::S2800));
+        let mut line = Line::new(0.020, 6.0, f64::INFINITY, 55.0);
+        let (caller, answerer) = run(&mut line, 12.0, Modem::new(Role::Call, FS), answerer);
+        assert_eq!(answerer.status(), Status::Done);
+        let info1a = caller.info1a().expect("no INFO1a");
+        assert_eq!((info1a.answer_to_call, info1a.call_to_answer), (SymbolRate::S2800, SymbolRate::S2800), "{info1a:?}");
+
+        let caller = Modem::with_symbol_rate(Role::Call, FS, Some(SymbolRate::S3000));
+        let mut line = Line::new(0.020, 6.0, f64::INFINITY, 55.0);
+        let (caller, answerer) = run(&mut line, 12.0, caller, Modem::new(Role::Answer, FS));
+        assert_eq!(answerer.status(), Status::Done);
+        let info1c = caller.info1c().unwrap();
+        for rate in SymbolRate::ALL {
+            let projected = info1c.probed[rate.index() as usize].max_rate;
+            assert_eq!(projected > 0, rate == SymbolRate::S3000, "{rate:?}: {info1c:?}");
+        }
+        let info1a = caller.info1a().expect("no INFO1a");
+        assert_eq!((info1a.answer_to_call, info1a.call_to_answer), (SymbolRate::S3000, SymbolRate::S3000), "{info1a:?}");
     }
 
     #[test]

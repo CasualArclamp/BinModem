@@ -1545,6 +1545,14 @@ pub struct Modem {
     /// [`Self::choose_upstream`]); None for the server's own choice. Kept
     /// from call to call.
     pinned_upstream: Option<u8>,
+    /// The highest V.34 data rate this end's MP allows, as a multiple of
+    /// 2400, from the window's V.34 rate menu (see [`Self::choose_v34_rate`]);
+    /// None for the line's own. Kept from call to call.
+    v34_rate: Option<u8>,
+    /// The one V.34 symbol rate phase 2 is to use (see
+    /// [`Self::choose_v34_symbol_rate`]); None for phase 2's own choice. Kept
+    /// from call to call.
+    v34_symbol_rate: Option<v34::info::SymbolRate>,
     /// The calling modem's ear for a far end with no V.8 (see `automode`):
     /// armed at dialling, put away once a V.8 answer or V.32's own is heard.
     pre_v8_ear: Option<automode::Ear>,
@@ -1747,6 +1755,8 @@ impl Modem {
             pinned_rate: None,
             pcm_upstream: v92_pcm_upstream_wanted(),
             pinned_upstream: None,
+            v34_rate: None,
+            v34_symbol_rate: None,
             pre_v8_ear: None,
             forced_carrier: None,
             offering: None,
@@ -3996,6 +4006,54 @@ impl Modem {
         }
     }
 
+    /// A choice from the window's V.34 rate menu: the highest data rate in
+    /// either direction as a multiple of 2400 (1 is 2400 bit/s, 14 is 33 600),
+    /// or None for what the line allows. It is a ceiling in this end's MP,
+    /// and the data rate each way is the lower of the two ends' MPs. In data
+    /// mode a V.34 call renegotiates to it at once (11.6); otherwise V.34
+    /// start-ups from now on ask for it.
+    pub fn choose_v34_rate(&mut self, rate: Option<u8>) -> RateChosen {
+        self.v34_rate = rate.filter(|r| (1..=14).contains(r));
+        let pinned = self.v34_rate;
+        if let Some(Pump::V34(m)) = self.pump.as_mut() {
+            m.set_asks(v34::training::Asks { max_rate: pinned, ..m.asks() });
+            if matches!(self.state, State::Data | State::OnlineCommand) {
+                return if m.renegotiate(pinned.unwrap_or(14)) { RateChosen::Renegotiating } else { RateChosen::NotNow };
+            }
+        }
+        RateChosen::Pinned(pinned)
+    }
+
+    /// See [`Self::choose_v34_rate`].
+    pub fn v34_rate(&self) -> Option<u8> {
+        self.v34_rate
+    }
+
+    /// A choice from the window's V.34 symbol rate menu: the one symbol rate
+    /// phase 2 is to use in both directions, or None for its own choice from
+    /// the line probe. A symbol rate is settled only in phase 2, so a V.34
+    /// call in data mode retrains (11.5) to take it; otherwise V.34
+    /// start-ups from now on use it. True if a retrain began. A retrain does
+    /// not send INFO0 again, so on a call that started with no pin the far
+    /// end can still choose another symbol rate for one direction when this
+    /// end called.
+    pub fn choose_v34_symbol_rate(&mut self, rate: Option<v34::info::SymbolRate>) -> bool {
+        self.v34_symbol_rate = rate;
+        let up = matches!(self.state, State::Data | State::OnlineCommand);
+        match self.pump.as_mut() {
+            Some(Pump::V34(m)) => {
+                m.phase2_mut().pin_symbol_rate(rate);
+                up && m.retrain()
+            }
+            _ => false,
+        }
+    }
+
+    /// See [`Self::choose_v34_symbol_rate`].
+    pub fn v34_symbol_rate(&self) -> Option<v34::info::SymbolRate> {
+        self.v34_symbol_rate
+    }
+
     /// See [`Self::choose_upstream`].
     pub fn pinned_upstream(&self) -> Option<u8> {
         self.pinned_upstream
@@ -5240,10 +5298,12 @@ impl Modem {
                     Role::Calling => v34::phase2::Role::Call,
                     Role::Answering => v34::phase2::Role::Answer,
                 };
-                let mut modem = v34::startup::Modem::new(role, self.fs);
+                let phase2 = v34::phase2::Modem::with_symbol_rate(role, self.fs, self.v34_symbol_rate);
+                let mut modem = v34::startup::Modem::with_phase2(phase2, self.fs);
                 let asks = v34::training::Asks {
                     auxiliary: Some(self.v34_auxiliary_enabled()),
                     automatic: Some(self.at.regs.get(V34_AUTOMATIC_REGISTER) == Ok(1)),
+                    max_rate: self.v34_rate,
                     ..modem.asks()
                 };
                 modem.set_asks(asks);

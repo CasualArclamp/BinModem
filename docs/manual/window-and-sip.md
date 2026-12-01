@@ -27,6 +27,25 @@ found the reflection. On a two-wire pair the echo decides everything, and
 without the panel you cannot see it. A constellation full of noise looks the
 same if the noise is the line or the echo of this modem.
 
+### Rates by hand
+
+Below the receive chain on the card are the rate menus. Each menu has an
+"auto" item that gives the choice back to the modem.
+
+- **PCM down** and **up**: the V.90 and V.92 rates. In V.90 data mode, a new
+  rate starts a rate renegotiation (V.90 9.6).
+- **V.34**: the highest V.34 data rate in each direction, 2400 to 33600
+  bit/s. Our MP allows no higher rate. The far end can still select a lower
+  rate. In data mode, a new rate starts a rate renegotiation (V.34 11.6).
+- **symbols**: the one V.34 symbol rate for the two directions, 2400 to 3429.
+  Only phase 2 sets the symbol rate. Thus in data mode a new symbol rate
+  starts a retrain (V.34 11.5).
+- **Retrain**: a full V.34 retrain on a call in data mode.
+
+Before a call, a choice applies to each subsequent call. If the line probe
+gives no data rate at the selected symbol rate, phase 2 selects the symbol
+rate as usual.
+
 ### The terminal: send menu and character format
 
 Hold Ctrl and right-click the terminal to open the send menu. A right click

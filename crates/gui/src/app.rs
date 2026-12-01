@@ -6348,24 +6348,42 @@ the page comes as packets, with no line signal".into());
         // ask for, which is the only way to try a rate on a far end that
         // never lets a call reach data mode at the one it was given.
         //
-        // And a retrain by hand beside it. V.34's is the full one (11.5),
-        // back through phase 2; the button is there only on a V.34 call that
-        // is up, since that is the only place a retrain means anything.
+        // V.34's rates by hand under it, the same way: the highest data rate
+        // either way, which in data mode is a rate renegotiation (11.6), and
+        // the one symbol rate, which only phase 2 settles and so is a retrain
+        // on a call that is up. And a retrain by hand beside them. V.34's is
+        // the full one (11.5), back through phase 2; the button is there only
+        // on a V.34 call that is up, since that is the only place a retrain
+        // means anything.
         if let Source::Live(session) = &self.source {
             let v90 = f.modulation == "V.90";
             let v92 = f.modulation == "V.92";
+            let v34 = f.modulation == "V.34";
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if v90 || v92 || !connected {
+            if v90 || v92 || !connected {
+                ui.horizontal(|ui| {
                     ui.label(RichText::new("PCM down").color(theme::dim()));
                     if let Some(drn) = Self::rate_menu(ui, session, v90 && connected) {
                         session.choose_rate(drn);
                     }
-                }
-                if v92 || !connected {
-                    ui.label(RichText::new("up").color(theme::dim()));
-                    if let Some(drn) = Self::upstream_menu(ui, session) {
-                        session.choose_upstream(drn);
+                    if v92 || !connected {
+                        ui.label(RichText::new("up").color(theme::dim()));
+                        if let Some(drn) = Self::upstream_menu(ui, session) {
+                            session.choose_upstream(drn);
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                if v34 || !connected {
+                    let now = if v34 && connected { [f.bit_rate, f.tx_bit_rate] } else { [None, None] };
+                    ui.label(RichText::new("V.34").color(theme::dim()));
+                    if let Some(rate) = Self::v34_rate_menu(ui, session, now) {
+                        session.choose_v34_rate(rate);
+                    }
+                    ui.label(RichText::new("symbols").color(theme::dim()));
+                    if let Some(rate) = Self::v34_symbol_menu(ui, session) {
+                        session.choose_v34_symbol_rate(rate);
                     }
                 }
                 if ui
@@ -6381,6 +6399,78 @@ the page comes as packets, with no line signal".into());
                 }
             });
         }
+    }
+
+    /// The V.34 data rate menu: 33 600 down to 2400 bit/s, the fastest first,
+    /// and the one pinned selected. `now` is the receive and transmit rates
+    /// of a V.34 call in data mode, marked in the list. Nothing is predicted
+    /// of any of them: the far end's MP sets a ceiling too, and the line
+    /// decides what holds.
+    fn v34_rate_menu(ui: &mut egui::Ui, session: &live::Session, now: [Option<u32>; 2]) -> Option<Option<u8>> {
+        let pinned = session.v34_rate_pinned();
+        let shown = match pinned {
+            Some(r) => format!("{} max", u32::from(r) * 2400),
+            None => "auto".to_owned(),
+        };
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("v34_rate")
+            .selected_text(RichText::new(shown).monospace())
+            .width(110.0)
+            .height(420.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(pinned.is_none(), RichText::new("auto: the line chooses").monospace()).clicked() {
+                    chosen = Some(None);
+                }
+                for r in (1..=14u8).rev() {
+                    let bps = u32::from(r) * 2400;
+                    let mark = match (now[0] == Some(bps), now[1] == Some(bps)) {
+                        (true, true) => " now",
+                        (true, false) => " now rx",
+                        (false, true) => " now tx",
+                        (false, false) => "",
+                    };
+                    let text = format!("{bps:>5}{mark}");
+                    if ui.selectable_label(pinned == Some(r), RichText::new(text).monospace()).clicked() {
+                        chosen = Some(Some(r));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "The highest V.34 data rate in either direction. This end's MP allows no faster,                  and each direction runs at the lower of the two ends' MPs, so the far end can                  still choose a slower rate. On a V.34 call in data mode, choosing renegotiates                  the rate at once (V.34 11.6), which is a second or two. Otherwise the next V.34                  start-ups use it",
+            );
+        chosen
+    }
+
+    /// The V.34 symbol rate menu: the six of 2400 to 3429, the fastest
+    /// first, and the one pinned selected.
+    fn v34_symbol_menu(ui: &mut egui::Ui, session: &live::Session) -> Option<Option<datapump::v34::info::SymbolRate>> {
+        use datapump::v34::info::SymbolRate;
+        let pinned = session.v34_symbol_pinned();
+        let shown = match pinned {
+            Some(r) => format!("{} only", r.nominal()),
+            None => "auto".to_owned(),
+        };
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("v34_symbol_rate")
+            .selected_text(RichText::new(shown).monospace())
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(pinned.is_none(), RichText::new("auto: the line probe chooses").monospace()).clicked() {
+                    chosen = Some(None);
+                }
+                for r in SymbolRate::ALL.iter().rev().copied() {
+                    let text = format!("{:>4}", r.nominal());
+                    if ui.selectable_label(pinned == Some(r), RichText::new(text).monospace()).clicked() {
+                        chosen = Some(Some(r));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "The one V.34 symbol rate, in symbols a second, for both directions. Phase 2 keeps                  every other rate off: this end leaves them out of INFO1a when it answers, and                  marks them unusable in INFO1c when it calls. If the line probe finds no data                  rate at the chosen symbol rate, phase 2 chooses as usual. Only phase 2 sets the                  symbol rate, so on a V.34 call in data mode choosing retrains the line (V.34                  11.5), which is some seconds",
+            );
+        chosen
     }
 
     /// The V.92 upstream menu: 6.1's ladder, the fastest rung first, and the
