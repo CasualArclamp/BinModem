@@ -125,6 +125,9 @@ pub struct View {
     /// What RFC 1144 header compression was agreed, in words, once the link is
     /// up. Empty before then, because nothing has been agreed to report.
     pub headers: String,
+    /// The share of the line that error control's window lets through, in
+    /// percent, when it is less than four fifths. `None` otherwise.
+    pub held: Option<u32>,
     /// What LCP settled, and what has crossed.
     pub lcp: LcpView,
     pub counters: Counters,
@@ -193,6 +196,8 @@ fn phase_name(phase: Phase) -> &'static str {
 /// One PPP link running over the call.
 #[derive(Debug)]
 pub struct Networking {
+    /// See [`View::held`]. The modem knows it; the link only shows it.
+    held: Option<u32>,
     link: Link,
     pinger: Pinger,
     /// Whether this end is the one with addresses to give.
@@ -329,6 +334,7 @@ impl Networking {
         }
         link.open();
         Self {
+            held: None,
             link,
             // The identifier only has to tell this end's echoes from the far
             // end's, and the two ends of one call are never the same role.
@@ -550,9 +556,16 @@ impl Networking {
         }
     }
 
+    /// The share of the line that error control lets through, when it is the
+    /// limit. Told by the line thread, which has the modem.
+    pub fn set_held(&mut self, percent: Option<u32>) {
+        self.held = percent;
+    }
+
     pub fn view(&self) -> View {
         let (local, remote) = self.link.addresses();
         View {
+            held: self.held,
             running: true,
             phase: phase_name(self.link.phase()).to_owned(),
             up: self.link.up(),
@@ -699,6 +712,19 @@ mod tests {
         let calling = Networking::start(Role::Calling, Authentication::default(), true, LinkSettings::default(), &tx);
         assert!(!calling.serving);
         assert_eq!(calling.view().local, "0.0.0.0", "it made an address up");
+    }
+
+    /// The window shows the share that error control lets through only while
+    /// the line thread says there is one.
+    #[test]
+    fn the_view_carries_the_share_error_control_lets_through() {
+        let (tx, _rx) = telemetry::channel(64, 32, 8_000.0);
+        let mut link = Networking::start(Role::Calling, Authentication::default(), true, LinkSettings::default(), &tx);
+        assert_eq!(link.view().held, None);
+        link.set_held(Some(36));
+        assert_eq!(link.view().held, Some(36));
+        link.set_held(None);
+        assert_eq!(link.view().held, None);
     }
 
     /// Two of these, wired to each other the way a call wires them, come up

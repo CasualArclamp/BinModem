@@ -1750,6 +1750,7 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
             // connections keep topped up: the line does not wait a round
             // trip for an acknowledgement to bring the next segment.
             link.set_rates(sends, modem.rate().unwrap_or(sends));
+            link.set_held(modem.error_control_ceiling().map(|c| c.percent()).filter(|p| *p < 80));
             for b in link.step(ms, room, &tx) {
                 modem.feed_dte(b);
             }
@@ -3289,7 +3290,8 @@ fn start_link(
             format!(
                 "ppp: error control holds this link to about {} octets/s, {} % of the line: the far end \
                  allows {} frames of {} octets unacknowledged and the round trip is {} ms. A call with \
-                 no error control (AT\\N0 before dialling) has no such limit, and no correction either",
+                 no error control (the tick in the network window, or AT\\N0 before dialling) has no such \
+                 limit, and no correction either",
                 c.octets_per_second,
                 c.percent(),
                 c.window,

@@ -1119,8 +1119,13 @@ BinModem shows the limit when it is below the line rate:
 - The transcript says *ppp: error control holds this link to about 2526
   octets/s* when a link starts.
 
-To remove the limit, call with no error control. Type `AT\N0` before you
-dial. `AT\N3` puts error control back.
+- The network window says *error control holds this link to 36 % of the line*.
+
+To remove the limit, call with no error control. Tick **no error control** in
+the network window. The tick applies to the next call and to each call after
+it. BinModem keeps the tick between runs. It is the same setting as **V.42**
+in the mode box, and as `AT\N0` and `AT\N3` at the terminal. Remove the tick
+before you call a bulletin board.
 
 | The same 56000 bit/s call, round trip 0.76 s | Octets/s through an https download |
 |---|---|
