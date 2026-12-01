@@ -1003,11 +1003,29 @@ pub fn capabilities(message: &Message) -> String {
     if let Some(offer) = message.varc() {
         text = format!("{}, {text}", offer.name());
     }
+    if let Some(block) = crate::k56::ns::block(message) {
+        text = format!("{}, {text}", k56_name(block));
+    }
     let id = message.identify();
     if id.network.is_some_and(|n| n.digital) {
         text.push_str(", on a digital line");
     }
     text
+}
+
+/// A K56flex block as words: its versions, from bits 0 to 4 of its
+/// version octet (libv90modem's k56-facts, "Versions": bit 0 version 1,
+/// bit 1 version 2).
+fn k56_name(block: &[u8]) -> String {
+    let versions: Vec<String> = match block.get(7) {
+        Some(v) => (0..5).filter(|i| v >> i & 1 == 1).map(|i| (i + 1).to_string()).collect(),
+        None => Vec::new(),
+    };
+    match versions.len() {
+        0 => "K56flex".to_owned(),
+        1 => format!("K56flex version {}", versions[0]),
+        _ => format!("K56flex versions {}", versions.join(" and ")),
+    }
 }
 
 fn list_of(data: &Data) -> String {
@@ -1193,6 +1211,14 @@ calling: {said_b:#?}");
         if let Status::Selected(at_b) = b.status() {
             assert!(!at_b.k56());
         }
+    }
+
+    /// A K56flex block is named, with its versions.
+    #[test]
+    fn capabilities_name_k56flex() {
+        assert_eq!(capabilities(&crate::k56::ns::capabilities(false)), "K56flex versions 1 and 2, V.42");
+        assert_eq!(capabilities(&crate::k56::ns::client_ms()), "K56flex version 2, V.42");
+        assert!(!capabilities(&caller()).contains("K56flex"));
     }
 
     /// Netstalgia's V.92 server, octet for octet off a live call: a Revision
