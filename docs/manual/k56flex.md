@@ -42,11 +42,33 @@ BinModem dials does these steps:
 
 A server that does not offer K56flex gets the call it gets without bit 3.
 
-The client chooses the fastest downstream rate whose levels stand clear of
-the noise that it measured in the server's training. It does not measure a
-digital pad or robbed bits: its J24 says none. A line with a pad or robbed
-bits gets data errors. The client does not start a renegotiation or a
-retrain, and it does not join one that the server starts.
+The client chooses the fastest downstream rate whose expected symbol errors,
+on the noise that it measured in the server's training, are below 1 in
+100000. It does not measure a digital pad or robbed bits: its J24 says none.
+A line with a pad or robbed bits gets data errors.
+
+In data mode the client measures the noise again every half second, for
+each mu-law chord:
+
+- Errors above 1 in 1000 at the rate in use for 1.5 s: a renegotiation
+  down.
+- A faster rate below 1 in 100000 for 4 s: a renegotiation up, but not
+  back to a rate that a renegotiation down left.
+- Errors above 1 in 100 for 1.5 s: a retrain.
+
+A renegotiation is S, S-bar, TRN and MP up, and the server's R2 and short
+phase 4 down. The client also answers an R2 that the server starts. A
+retrain is tone B and V.34's phase 2, then the whole training. The client
+also joins a retrain that the server starts with tone A. A fourth retrain
+in a row ends the call.
+
+Two test switches start these on a live call. Set them in the environment
+before you start `modem-sip` or the window:
+
+- `K56_TEST_RENEG=<seconds>:<index>`: a renegotiation to rate index 0
+  (32000) to 12 (56000), that many seconds into data mode.
+- `K56_TEST_RETRAIN=<seconds>`: a retrain, that many seconds into data
+  mode.
 
 ## S71
 
@@ -108,7 +130,15 @@ count.
   reads the server's MP and decodes 29806 data frames at 56000 with none
   bad.
 - The client over SIP to Netstalgia Online (2026-12-01): CONNECT
-  54000/K56flex/LAPMV44, and the BBS screen.
+  56000/K56flex/LAPMV44, and the BBS screen.
+- Against BinModem's server, phase 2 and all, on a simulated line: a
+  renegotiation of the client, one of the server, a retrain of the client,
+  and noise that rises until the client goes down a rate.
+- Against Netstalgia Online: a renegotiation of the client to 44000, then
+  the client's own steps back up; and a retrain of the client, then data at
+  56000 again in 4 calls of 6. Of the other two, one failed in V.34's phase
+  2 and one in phase 4, where the server's MP did not come and Netstalgia
+  hung up. The cause is not known yet.
 
 No real K56flex modem has connected to the server yet. D-Modem's client
 follows SM56, a soft modem. A Rockwell or a Lucent modem can be different.
