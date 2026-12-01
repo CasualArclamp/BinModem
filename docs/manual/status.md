@@ -377,9 +377,17 @@ These parts are not done:
 
 ## K56flex
 
-BinModem does not have K56flex. See
-[docs/design/k56flex.md](../design/k56flex.md) for what the public sources
-give, and why it is not in this release.
+BinModem serves K56flex as an experimental option (`ATS71=1`), off by
+default. Calls over SIP with D-Modem's K56flex client connect at 56000 down
+and 31200 up, through renegotiations and retrains of the client. No real
+Rockwell or Lucent modem has connected yet.
+
+BinModem also dials as a K56flex client (`ATS71=8`). It connected to
+Netstalgia Online's K56flex server over SIP at 54000 down and 31200 up. The
+client does not measure a digital pad or robbed bits, and does not start or
+join a renegotiation or a retrain. See
+[docs/manual/k56flex.md](k56flex.md) and
+[docs/design/k56flex.md](../design/k56flex.md).
 
 ## How the constellations were read
 

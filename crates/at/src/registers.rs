@@ -52,6 +52,22 @@ pub const SPECS: &[Spec] = &[
                   client with +MS=V34, V90 or V92 on a mu-law line: V.8 offers \
                   V.34 and no PCM, and an answerer that does not show x2 in \
                   INFO0a gets V.34. 3 is both. BinModem's own" },
+    Spec { number: 71, default: 0,  min: 0, max: 15,  clause: "extension",
+           note: "K56flex, experimental, four bits. Bit 0 (1) offers K56flex \
+                  when answering as a V.90 or V.92 server (+MS=V90 or V92) on \
+                  a mu-law line: V.8 bis opens the call with CRe, a caller that \
+                  selects K56flex in its MS gets it, and any other caller gets \
+                  what it gets without. Bit 1 (2) also accepts a caller that \
+                  selects K56flex version 1 alone, which is otherwise refused \
+                  with NAK(3). Bit 2 (4) sends the 7-octet CL of SM56 and \
+                  D-Modem in place of the one a real server sent, for a \
+                  client that does not take that one; it offers version 1 \
+                  alone, and accepts it. Bit 3 (8) dials as a K56flex client \
+                  with +MS=V34, V90 or V92 on a mu-law line: a server whose \
+                  V.8 bis CL offers K56flex is answered with an MS that \
+                  selects it, V.8 then offers V.34 and no PCM, and an \
+                  answerer without K56flex gets what it gets without. \
+                  BinModem's own" },
     Spec { number: 75, default: 0,  min: 0, max: 1,   clause: "extension",
            note: "1 enables the V.34 200 bit/s auxiliary channel in this \
                   end's MP (V.34 8.3), for the link reports two BinModems \

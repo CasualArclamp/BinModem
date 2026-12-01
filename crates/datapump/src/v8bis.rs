@@ -234,6 +234,9 @@ struct Mouth {
     /// Samples since the last bit of a message was taken up by the
     /// modulator, which has then to be given its own time on the line.
     tail: usize,
+    /// MRe and CRe at the messages' level, not 13 dB under it (see
+    /// [`Station::loud_opening`]).
+    loud_opening: bool,
 }
 
 impl Mouth {
@@ -243,7 +246,7 @@ impl Mouth {
             Side::Initiating => v21::CHANNEL_1,
             Side::Responding => v21::CHANNEL_2,
         };
-        Self { fs, side, fsk: v21::Sender::on(channel, fs), queue: VecDeque::new(), at: 0, sending_bits: false, tail: 0 }
+        Self { fs, side, fsk: v21::Sender::on(channel, fs), queue: VecDeque::new(), at: 0, sending_bits: false, tail: 0, loud_opening: false }
     }
 
     fn busy(&self) -> bool {
@@ -255,7 +258,7 @@ impl Mouth {
     }
 
     fn signal(&mut self, signal: Signal) {
-        let level = if matches!(signal, Signal::MRe | Signal::CRe) { QUIET } else { LEVEL };
+        let level = if matches!(signal, Signal::MRe | Signal::CRe) && !self.loud_opening { QUIET } else { LEVEL };
         self.queue.push_back(Piece::Pair { hz: self.side.pair(), samples: (bis::SEGMENT_1 * self.fs) as usize, level });
         self.queue.push_back(Piece::Tone { hz: signal.segment_2(), samples: (bis::SEGMENT_2 * self.fs) as usize, level });
     }
@@ -363,6 +366,12 @@ impl Selection {
         self.ms.data_mode().and_then(|d| d.selected())
     }
 
+    /// Whether the MS selected K56flex, by its non-standard block
+    /// ([`crate::k56::ns`]). V.8 follows, and selects V.34.
+    pub fn k56(&self) -> bool {
+        crate::k56::ns::judge(&self.ms) != crate::k56::ns::Verdict::NotK56
+    }
+
     /// V.ARC as the MS selected it, if that is what it selected: no V.8
     /// follows, and V.ARC's own handshake does.
     pub fn varc(&self) -> Option<Offer> {
@@ -427,6 +436,15 @@ pub struct Station {
     notes: Vec<String>,
     /// Whether an escape signal has been heard and its message has not.
     escaped: bool,
+    /// Whether a K56flex MS that selects version 1 alone is acknowledged
+    /// too (see [`Self::accepting_k56_version_1`]).
+    k56_version_1: bool,
+    /// Whether this calling station answers a K56flex server's CL by
+    /// selecting K56flex (see [`Self::dialling_k56`]).
+    k56_client: bool,
+    /// Seconds from the start of MRe or CRe to wait for an answer (see
+    /// [`Self::patience`]).
+    patience: f64,
     /// Whether any signal or message has arrived at all.
     heard: bool,
     /// Whether the far end's V.21 carrier was there on the last sample:
@@ -466,6 +484,9 @@ impl Station {
             status: Status::Running,
             notes: Vec::new(),
             escaped: false,
+            k56_version_1: false,
+            k56_client: false,
+            patience: OPENING_PATIENCE,
             heard: false,
             carrier: false,
             quiet: 0,
@@ -503,6 +524,43 @@ impl Station {
     /// segment standing now, or a signal or message before.
     pub fn heard_anything(&self) -> bool {
         self.heard || self.ear.pair_standing().is_some_and(|side| side != self.side)
+    }
+
+    /// Acknowledge a K56flex MS that selects version 1 alone, as one that
+    /// selects version 2, and run the same start-up (libv90modem's
+    /// `V90M_OPT_K56_V1`). SM56 and D-Modem's client select version 1 so,
+    /// and connect with the start-up that is here.
+    /// Select K56flex when the far end's CL offers it, with the MS of a
+    /// real K56flex client ([`crate::k56::ns::client_ms`]).
+    pub fn dialling_k56(mut self, on: bool) -> Self {
+        self.k56_client = on;
+        self
+    }
+
+    pub fn accepting_k56_version_1(mut self, on: bool) -> Self {
+        self.k56_version_1 = on;
+        self
+    }
+
+    /// Send MRe and CRe at the level of the messages rather than 13 dB below
+    /// it. A K56flex server's CRe has to be heard by a tone detector before
+    /// anything else of the call is: on a SIP line, driven at a tenth, the
+    /// quiet one reaches about -45 dBm0 a tone, below the -43 dBm0 a call
+    /// progress detector such as D-Modem's wants. D-Modem's own server sends
+    /// its MRe at -22 dBm0.
+    pub fn loud_opening(mut self, on: bool) -> Self {
+        self.mouth.loud_opening = on;
+        self
+    }
+
+    /// How long to wait for an answer to each MRe or CRe, from its start:
+    /// three seconds unless told (10.2.2). A K56flex server waits two, as
+    /// D-Modem's server waits 1.5 s after its MRe ends (libv90modem's
+    /// k56-facts, "V.8bis signals"), so that a caller without V.8 bis hears
+    /// its answer tone soon after.
+    pub fn patience(mut self, seconds: f64) -> Self {
+        self.patience = seconds;
+        self
     }
 
     /// What to answer a mode request and a capabilities request with.
@@ -666,7 +724,7 @@ impl Station {
             // "the answering station may retransmit MRe or CRe or clear down
             // the line" (10.2.2): as many times as it was told to, and then
             // the line is given to whatever comes after V.8 bis.
-            State::SentMr | State::SentCr if self.opening.is_some() && seconds >= OPENING_PATIENCE && !self.mouth.busy() => {
+            State::SentMr | State::SentCr if self.opening.is_some() && seconds >= self.patience && !self.mouth.busy() => {
                 if self.openings >= self.attempts {
                     self.fail("nothing at the far end answered");
                 } else {
@@ -797,6 +855,18 @@ impl Station {
             self.enter(State::SentMs(ms));
             return;
         }
+        if self.k56_client && far.as_ref().and_then(crate::k56::ns::block).is_some() {
+            let ms = crate::k56::ns::client_ms();
+            self.note("the far end offers K56flex: selected".to_owned());
+            if answering_signal {
+                self.answer_signal(&ms);
+            } else {
+                self.mouth.silence(AFTER_MESSAGE);
+                self.send_message(&ms, false);
+            }
+            self.enter(State::SentMs(ms));
+            return;
+        }
         let ours = self.capabilities.data_mode().unwrap_or_default();
         let modulation = match far.as_ref().and_then(Message::data_mode) {
             Some(theirs) => ours.best_with(&theirs),
@@ -836,6 +906,30 @@ impl Station {
 
     /// An MS arrived: take it or refuse it (9.5, 9.7).
     fn judge(&mut self, ms: Message) {
+        // K56flex's MS names no data mode of the ITU's, only its block. A
+        // server offering it takes it by the block, and refuses version 1
+        // alone unless told to take it (libv90modem's k56-facts, "MS test"
+        // and Ruling V1).
+        if crate::k56::ns::block(&self.capabilities).is_some() {
+            match crate::k56::ns::judge(&ms) {
+                crate::k56::ns::Verdict::Version1 if !self.k56_version_1 => {
+                    self.mouth.silence(AFTER_MESSAGE);
+                    self.send_message(&Message::bare(Kind::Nak3), false);
+                    self.fail("the far end asked for K56flex version 1 alone, which this end does not run");
+                    return;
+                }
+                crate::k56::ns::Verdict::Accept | crate::k56::ns::Verdict::Version1 => {
+                    self.mouth.silence(AFTER_MESSAGE);
+                    if ms.identify().ack1 {
+                        self.send_message(&Message::bare(Kind::Ack1), false);
+                    }
+                    self.enter(State::Accepting(ms.clone()));
+                    self.selected(ms, true);
+                    return;
+                }
+                crate::k56::ns::Verdict::NotK56 => {}
+            }
+        }
         let ours = self.capabilities.data_mode().unwrap_or_default();
         let can = match ms.varc() {
             Some(_) => self.capabilities.varc().is_some(),
@@ -890,6 +984,9 @@ pub fn information(frame: Result<Vec<u8>, FrameError>, decoder: &Decoder) -> Opt
 /// A message in a few words, for a transcript.
 fn describe(message: &Message) -> String {
     let mut text = message.kind.name().to_owned();
+    if crate::k56::ns::block(message).is_some() {
+        text.push_str(" [K56flex]");
+    }
     if let Some(data) = message.data_mode() {
         let mut list = list_of(&data);
         if let Some(offer) = message.varc() {
@@ -906,11 +1003,29 @@ pub fn capabilities(message: &Message) -> String {
     if let Some(offer) = message.varc() {
         text = format!("{}, {text}", offer.name());
     }
+    if let Some(block) = crate::k56::ns::block(message) {
+        text = format!("{}, {text}", k56_name(block));
+    }
     let id = message.identify();
     if id.network.is_some_and(|n| n.digital) {
         text.push_str(", on a digital line");
     }
     text
+}
+
+/// A K56flex block as words: its versions, from bits 0 to 4 of its
+/// version octet (libv90modem's k56-facts, "Versions": bit 0 version 1,
+/// bit 1 version 2).
+fn k56_name(block: &[u8]) -> String {
+    let versions: Vec<String> = match block.get(7) {
+        Some(v) => (0..5).filter(|i| v >> i & 1 == 1).map(|i| (i + 1).to_string()).collect(),
+        None => Vec::new(),
+    };
+    match versions.len() {
+        0 => "K56flex".to_owned(),
+        1 => format!("K56flex version {}", versions[0]),
+        _ => format!("K56flex versions {}", versions.join(" and ")),
+    }
 }
 
 fn list_of(data: &Data) -> String {
@@ -1071,6 +1186,39 @@ mod tests {
         assert_eq!(at_a.ms, at_b.ms);
         assert!(at_a.ms.data_mode().unwrap().v92_analogue, "the caller's half is the one named");
         assert_eq!(b.far_capabilities(), Some(&server()));
+    }
+
+    /// A K56flex server and a K56flex client: CRe, CRd, the server's CL,
+    /// the real client's MS, ACK(1), and both stations see K56flex.
+    #[test]
+    fn a_k56flex_client_selects_k56flex_from_a_servers_cl() {
+        let a = Station::answering(crate::k56::ns::capabilities(false), Signal::CRe, FS).loud_opening(true);
+        let b = Station::calling(caller(), FS).replying(OnMr::Ms, OnCr::Crd).dialling_k56(true);
+        let (a, b, said_a, said_b) = run(a, b, 0.02, 8.0);
+        println!("answering: {said_a:#?}
+calling: {said_b:#?}");
+        let (at_a, at_b) = (selection(&a), selection(&b));
+        assert!(at_a.k56() && at_b.k56());
+        assert!(at_a.answer && !at_b.answer);
+    }
+
+    /// Without the option, the same caller leaves K56flex alone.
+    #[test]
+    fn a_caller_not_dialling_k56flex_does_not_select_it() {
+        let a = Station::answering(crate::k56::ns::capabilities(false), Signal::CRe, FS).loud_opening(true);
+        let b = Station::calling(caller(), FS).replying(OnMr::Ms, OnCr::Crd);
+        let (_a, b, _, _) = run(a, b, 0.02, 8.0);
+        if let Status::Selected(at_b) = b.status() {
+            assert!(!at_b.k56());
+        }
+    }
+
+    /// A K56flex block is named, with its versions.
+    #[test]
+    fn capabilities_name_k56flex() {
+        assert_eq!(capabilities(&crate::k56::ns::capabilities(false)), "K56flex versions 1 and 2, V.42");
+        assert_eq!(capabilities(&crate::k56::ns::client_ms()), "K56flex version 2, V.42");
+        assert!(!capabilities(&caller()).contains("K56flex"));
     }
 
     /// Netstalgia's V.92 server, octet for octet off a live call: a Revision
