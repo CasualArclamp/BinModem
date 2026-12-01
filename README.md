@@ -4,7 +4,9 @@
 
 If this project was worth your time, please consider a [donation via PayPal](https://www.paypal.me/Arclamp).
 
-![BinModem on a V.34 call at 33 600: the faceplate, the call card and the scopes](docs/images/releases/v3.0.0/scopes-v34.png)
+![BinModem on a V.34 call at 33 600: the faceplate, the call card, the scopes and the distant panel](docs/images/releases/v6.2.0/v34.png)
+
+[docs/pictures.md](docs/pictures.md) has pictures of the other modes.
 
 BinModem is a dial-up softmodem in Rust. Everything that a modem does is code:
 the tones, the handshakes, the error control and the compression. The line is

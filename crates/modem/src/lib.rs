@@ -738,6 +738,8 @@ impl Pump {
                 // A trellis code carries one bit fewer than its alphabet
                 // suggests; the extra one is the encoder's, so the name says
                 // coded rather than a larger alphabet.
+                512 => "512TCM",
+                256 => "256TCM",
                 128 => "128TCM",
                 64 => "64TCM",
                 32 => "32TCM",

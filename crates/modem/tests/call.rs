@@ -399,6 +399,7 @@ fn two_v32terbo_modems_connect_at_19200() {
     assert_eq!(p.host.rate(), Some(19_200), "{}", p.host_saw());
     assert_eq!(p.caller.standard(), "V.32terbo");
     assert_eq!(p.caller.states(), 512);
+    assert_eq!(p.caller.shape(), "512TCM");
     assert!(p.caller_saw().contains("CONNECT 19200"), "{}", p.caller_saw());
 }
 
