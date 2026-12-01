@@ -29,6 +29,17 @@ const CL: [u8; 16] = [0x12, 0xc9, 0x80, 0x80, 0x81, 0xc2, 0x09, 0xb5, 0x02, 0x00
 /// version 1.
 const CL_SHORT: [u8; 13] = [0x12, 0xc9, 0x80, 0x80, 0x80, 0x07, 0xb5, 0x02, 0x00, 0x94, 0x81, 0x83, 0x61];
 
+/// The MS of the real client in Gough Lui's recording (a Rockwell
+/// RCV56DPF): its S field echoes the CL's, and its block selects version 2
+/// (`02`). SM56's MS selects version 1 alone, which a server under the
+/// facts' Ruling V1 refuses, as Netstalgia's did on 2026-12-01.
+const CLIENT_MS: [u8; 16] = [0x11, 0xc9, 0x80, 0x80, 0x81, 0xc2, 0x09, 0xb5, 0x02, 0x00, 0x94, 0x81, 0x81, 0x02, 0x47, 0x85];
+
+/// The MS a K56flex client answers a server's CL with.
+pub fn client_ms() -> Message {
+    Message::decode(&CLIENT_MS).expect("the recorded MS parses")
+}
+
 /// The server's CL, which offers K56flex: the real server's, or with
 /// `short` the 7-octet form. A client whose parser skips four level-1
 /// blocks to the non-standard field, as D-Modem's does, finds the block
@@ -122,6 +133,12 @@ mod tests {
         // SM56 echoing our 0x43: 0x03, version 2.
         let echo = parse(&[0x11, 0xc9, 0x80, 0x80, 0x80, 0x07, 0xb5, 0x02, 0x00, 0x94, 0x81, 0x83, 0x03]);
         assert_eq!(judge(&echo), Verdict::Accept);
+    }
+
+    #[test]
+    fn our_client_ms_goes_out_as_recorded_and_is_accepted() {
+        assert_eq!(client_ms().encode(), CLIENT_MS.to_vec());
+        assert_eq!(judge(&client_ms()), Verdict::Accept);
     }
 
     #[test]

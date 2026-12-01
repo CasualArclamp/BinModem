@@ -3,8 +3,8 @@
 [Back to the README](../../README.md)
 
 K56flex is the 56k scheme that Rockwell and Lucent shipped in 1997, before
-V.90. BinModem serves K56flex as an experimental option. It is off unless you
-set it.
+V.90. BinModem serves K56flex and dials with K56flex, as experimental
+options. Both are off unless you set them.
 
 ## The server
 
@@ -25,21 +25,43 @@ A caller without K56flex hears the answer tone about 2 s later, then
 connects as it does without K56flex. A V.90 caller that also offers K56flex
 gets V.90, because V.8 decides.
 
-Calling with K56flex is not supported.
+## The client
+
+Choose the **K56flex** mode in the window (`AT+MS=K56`), or set `ATS71=8`
+with `AT+MS=V34`, `V90` or `V92`, on a mu-law line. Then each call that
+BinModem dials does these steps:
+
+1. The server sends CRe. BinModem answers with CRd.
+2. The server sends its CL. If the CL offers K56flex, BinModem selects
+   K56flex with the MS of a real Rockwell client, which selects version 2.
+3. After the server's ACK(1), V.8 offers V.34 and no PCM.
+4. V.34 phase 2. INFO1c says that BinModem takes K56flex. If the server's
+   INFO1a says K56flex too, V.34 stops after phase 2.
+5. The server's training, then data: 32000 to 56000 down, V.34 up at 3200
+   baud (up to 31200).
+
+A server that does not offer K56flex gets the call it gets without bit 3.
+
+The client chooses the fastest downstream rate whose levels stand clear of
+the noise that it measured in the server's training. It does not measure a
+digital pad or robbed bits: its J24 says none. A line with a pad or robbed
+bits gets data errors. The client does not start a renegotiation or a
+retrain, and it does not join one that the server starts.
 
 ## S71
 
-S71 has three bits:
+S71 has four bits:
 
 | Value | What it does |
 |---|---|
 | 1 | Offer K56flex when answering as a V.90 or V.92 server. |
 | 2 | Also accept a caller that selects K56flex version 1 alone. Without this bit, such a caller gets NAK(3) and then V.8. |
 | 4 | Send the 7-octet CL of SM56 and D-Modem, not the CL of the real server. This CL offers version 1 alone, and accepts it. |
+| 8 | Dial as a K56flex client (see "The client"). |
 
-Add the bits: `ATS71=3` offers K56flex and accepts version 1. The window
-tick sets S71 to 0 or 1 only. Type the other values after the window has
-started.
+Add the bits: `ATS71=3` offers K56flex and accepts version 1. The window's
+**K56flex** tick sets S71 to 0 or 9: the server and the client. Type the
+other values after the window has started.
 
 The default CL is the CL that a real K56flex server sent in a recorded call.
 A real Rockwell modem accepted it. D-Modem's client does not find the block
@@ -80,8 +102,16 @@ count.
   - A renegotiation of the client down to 44000, then up to 56000 again.
   - A retrain of the client, then data again at 56000.
 
-No real K56flex modem has connected yet. D-Modem's client follows SM56, a
-soft modem. A Rockwell or a Lucent modem can be different.
+- The client against BinModem's server, on a simulated line: data in both
+  directions with no errors.
+- The client on a recording of a call to Netstalgia Online: it trains,
+  reads the server's MP and decodes 29806 data frames at 56000 with none
+  bad.
+- The client over SIP to Netstalgia Online (2026-12-01): CONNECT
+  54000/K56flex/LAPMV44, and the BBS screen.
+
+No real K56flex modem has connected to the server yet. D-Modem's client
+follows SM56, a soft modem. A Rockwell or a Lucent modem can be different.
 
 ## Tests on a real line
 

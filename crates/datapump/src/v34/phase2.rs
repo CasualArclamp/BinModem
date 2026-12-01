@@ -550,8 +550,8 @@ pub struct Modem {
     k56: bool,
     /// Whether the client's INFO1c accepted K56flex and our INFO1a said so.
     k56_flagged: bool,
-    /// For the tests: a call modem whose INFO1c says it takes K56flex.
-    #[cfg(test)]
+    /// A call modem whose INFO1c says it takes K56flex: a K56flex client
+    /// after V.8 bis agreed it.
     k56_client: bool,
 }
 
@@ -615,7 +615,6 @@ impl Modem {
             x2_until: None,
             k56: false,
             k56_flagged: false,
-            #[cfg(test)]
             k56_client: false,
         }
     }
@@ -685,6 +684,16 @@ impl Modem {
         modem
     }
 
+    /// The call modem's phase 2 after V.8 bis agreed K56flex: V.34's, with
+    /// INFO1c's frequency offset field saying that this end takes K56flex
+    /// (libv90modem's `docs/history/k56-facts.md`, "Phase 2": `0x001` from
+    /// a mu-law client).
+    pub fn calling_k56(fs: f64) -> Self {
+        let mut modem = Self::new(Role::Call, fs);
+        modem.k56_client = true;
+        modem
+    }
+
     /// Whether phase 2 ended with INFO1a saying K56flex: the call is
     /// K56flex's, and phase 3 is not V.34's.
     pub fn k56_flagged(&self) -> bool {
@@ -750,6 +759,7 @@ impl Modem {
         modem.far_flags = self.far_flags;
         modem.full_phase2_only = true;
         modem.k56 = self.k56;
+        modem.k56_client = self.k56_client;
         modem
     }
 
@@ -1604,9 +1614,7 @@ impl Modem {
                         frequency_offset,
                     };
                     // A K56flex client's word that it takes K56flex (the
-                    // facts' "Phase 2"), for the tests: the call modem here
-                    // is not one.
-                    #[cfg(test)]
+                    // facts' "Phase 2"): frequency offset field 1.
                     if self.k56_client {
                         info1c.frequency_offset = Some(K56_OFFSET);
                     }

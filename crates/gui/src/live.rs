@@ -1871,6 +1871,7 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
         }
         if let Some(on) = session.take_k56() {
             modem.set_k56(on);
+            modem.set_k56_client(on);
         }
         if let Some(on) = session.take_quick_connect() {
             modem.set_quick_connect(if on {

@@ -510,7 +510,8 @@ impl Interpreter {
             //
             // X2 is U.S. Robotics x2 and nothing else: a calling end dials
             // as an x2 client, and an answering end serves x2, whatever S70
-            // says. A far end without x2 gets V.34.
+            // says. A far end without x2 gets V.34. K56 is the same for
+            // K56flex, whatever S71 says.
             //
             // The six before it are no Recommendation's either: V.ARC, this modem's
             // own mode for a sound card wired to another one, as its
@@ -521,7 +522,7 @@ impl Interpreter {
             modulations: [
                 "V92", "V91", "V90", "V34", "V32B", "V32", "V22B", "V21", "B103", "B212", "B202", "V23C", "V23S", "V26",
                 "V26ALTB", "V26B", "V26T", "HST", "HST96", "V33", "VARC", "VARCQ", "VARCP", "VARC2W", "VARCQ2W", "VARCP2W",
-                "X2",
+                "X2", "K56",
             ]
                 .iter()
                 .map(|s| (*s).to_owned())

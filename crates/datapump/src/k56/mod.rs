@@ -1,5 +1,6 @@
-//! K56flex, the answering (server) side: 32000 to 56000 bit/s downstream in
-//! G.711 octets, V.34 upstream. Experimental, and off unless asked for.
+//! K56flex, the server ([`server`]) and the client ([`client`]): 32000 to
+//! 56000 bit/s downstream in G.711 octets, V.34 upstream. Experimental, and
+//! off unless asked for.
 //!
 //! K56flex is the PCM scheme Rockwell and Lucent shipped in 1997, before
 //! V.90. The server is on the digital network and picks the octets the
@@ -17,9 +18,11 @@
 //! D-Modem's tables are carried as data in `tables.rs`. No code of any of
 //! them is used.
 //!
-//! Tested against simulated clients only: no Rockwell or Lucent modem has
-//! connected to it yet (`docs/design/k56flex.md`).
+//! The server is tested against simulated clients and D-Modem's only: no
+//! Rockwell or Lucent modem has connected to it yet. The client has
+//! connected to Netstalgia Online's server (`docs/design/k56flex.md`).
 
+pub mod client;
 pub mod encoder;
 pub mod ns;
 pub mod server;

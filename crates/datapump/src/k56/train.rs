@@ -16,41 +16,41 @@
 use super::Code;
 use super::encoder::Gpa;
 
-const SILENCE_1: usize = 512;
-const R: usize = 288;
+pub const SILENCE_1: usize = 512;
+pub const R: usize = 288;
 /// R's last 24 symbols are R-bar: its sign pattern turned by two.
-const R_BAR_FROM: usize = 264;
-const TRN1A: usize = 16_368;
-const TRN1B: usize = 8_448;
-const TRN1C: usize = 8_448;
-const JS: usize = 128;
+pub const R_BAR_FROM: usize = 264;
+pub const TRN1A: usize = 16_368;
+pub const TRN1B: usize = 8_448;
+pub const TRN1C: usize = 8_448;
+pub const JS: usize = 128;
 /// The client's front end waits 12273 symbols after Js before it looks for
 /// R2 ("Training down"); silence 2 is never shorter than this.
 pub const SILENCE_2: usize = 12_288;
-const TRN2A: usize = 16_336;
-const TRN2A_RENEGOTIATION: usize = 2_048;
-const MARK: usize = 32;
+pub const TRN2A: usize = 16_336;
+pub const TRN2A_RENEGOTIATION: usize = 2_048;
+pub const MARK: usize = 32;
 /// TRN2B's least, after which MP may start once the client's MP is in.
-const TRN2B: usize = 2_048;
-const MP: usize = 704;
+pub const TRN2B: usize = 2_048;
+pub const MP: usize = 704;
 /// E is 24 ones, at one or two bits a symbol.
-const E_BITS: usize = 24;
+pub const E_BITS: usize = 24;
 /// The client counts symbols modulo 24 from TRN1B's first, into data mode
 /// ("Phase 4", "The grid of 24").
-const GRID: u64 = 24;
+pub const GRID: u64 = 24;
 /// J as Js carries it, least significant bit first: 16 levels.
-const J16: u16 = 0x89b0;
+pub const J16: u16 = 0x89b0;
 
 /// R's magnitude, TRN1A's two, TRN1B's eight and the level of TRN1C on.
-const R_LEVEL: u8 = 0x54;
-const TRN1B_LEVELS: [u8; 8] = [0x40, 0x41, 0x4b, 0x4c, 0x50, 0x51, 0x50, 0x51];
-const LEVEL: u8 = 0x4f;
+pub const R_LEVEL: u8 = 0x54;
+pub const TRN1B_LEVELS: [u8; 8] = [0x40, 0x41, 0x4b, 0x4c, 0x50, 0x51, 0x50, 0x51];
+pub const LEVEL: u8 = 0x4f;
 
 /// TRN2B, MP, MP' and E's magnitudes, for the pad the J reports: two bits
 /// a symbol (`d0 + 2 d1`) and one ("Training down", from D-Modem's notes 4
 /// and 5).
-const PAD2: [[u8; 4]; 3] = [[0x2f, 0x45, 0x51, 0x57], [0x35, 0x4d, 0x58, 0x60], [0x3d, 0x54, 0x61, 0x67]];
-const PAD1: [[u8; 2]; 3] = [[0x3d, 0x55], [0x44, 0x5d], [0x4c, 0x65]];
+pub const PAD2: [[u8; 4]; 3] = [[0x2f, 0x45, 0x51, 0x57], [0x35, 0x4d, 0x58, 0x60], [0x3d, 0x54, 0x61, 0x67]];
+pub const PAD1: [[u8; 2]; 3] = [[0x3d, 0x55], [0x44, 0x5d], [0x4c, 0x65]];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Segment {
@@ -97,6 +97,8 @@ pub struct Training {
     silence_2: Option<usize>,
     mp: Option<(Vec<bool>, Vec<bool>)>,
     mp_at: usize,
+    /// TRN2B's length where a client has said what it was.
+    trn2b_length: Option<usize>,
 }
 
 impl Default for Training {
@@ -123,6 +125,7 @@ impl Training {
             silence_2: None,
             mp: None,
             mp_at: 0,
+            trn2b_length: None,
         }
     }
 
@@ -151,6 +154,36 @@ impl Training {
         if self.segment == Segment::Silence2 && self.silence_2.is_none() {
             self.silence_2 = Some(SILENCE_2.max(self.at.div_ceil(8) * 8));
         }
+    }
+
+    /// Silence 2 of exactly `length` symbols, as a client that has seen R2
+    /// arrive knows it was: the client's J24 said `pad` and `sixteen`.
+    pub fn set_silence_2(&mut self, length: usize, pad: usize, sixteen: bool) {
+        self.pad = pad.min(2);
+        self.phase4 = if sixteen { 2 } else { 1 };
+        self.silence_2 = Some(length);
+    }
+
+    /// TRN2B of exactly `length` symbols, as a client that has seen MP
+    /// begin knows it was, with the MP and MP' the client read.
+    pub fn set_trn2b(&mut self, length: usize, mp: Vec<bool>, mp_prime: Vec<bool>) {
+        self.trn2b_length = Some(length);
+        self.mp = Some((mp, mp_prime));
+    }
+
+    /// Symbols into the segment.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    /// The pad the training is sent for.
+    pub fn pad(&self) -> usize {
+        self.pad
+    }
+
+    /// Bits a symbol of TRN2B, MP, MP' and E.
+    pub fn phase4_bits(&self) -> u32 {
+        self.phase4
     }
 
     /// Whether silence 2 is waiting for the client's J24.
@@ -201,6 +234,7 @@ impl Training {
             }
             Segment::Trn2a => self.alt = 0,
             Segment::Silence2 => self.silence_2 = None,
+            Segment::Trn2b => self.trn2b_length = None,
             Segment::Mp => self.mp_at = 0,
             _ => {}
         }
@@ -235,6 +269,7 @@ impl Training {
                 Segment::Trn2a if self.renegotiation => Some(TRN2A_RENEGOTIATION),
                 Segment::Trn2a => Some(TRN2A),
                 Segment::Mark => Some(MARK),
+                Segment::Trn2b if self.trn2b_length.is_some() => self.trn2b_length,
                 Segment::Trn2b => {
                     let due = self.mp.is_some()
                         && self.at >= TRN2B

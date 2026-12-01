@@ -439,6 +439,9 @@ pub struct Station {
     /// Whether a K56flex MS that selects version 1 alone is acknowledged
     /// too (see [`Self::accepting_k56_version_1`]).
     k56_version_1: bool,
+    /// Whether this calling station answers a K56flex server's CL by
+    /// selecting K56flex (see [`Self::dialling_k56`]).
+    k56_client: bool,
     /// Seconds from the start of MRe or CRe to wait for an answer (see
     /// [`Self::patience`]).
     patience: f64,
@@ -482,6 +485,7 @@ impl Station {
             notes: Vec::new(),
             escaped: false,
             k56_version_1: false,
+            k56_client: false,
             patience: OPENING_PATIENCE,
             heard: false,
             carrier: false,
@@ -526,6 +530,13 @@ impl Station {
     /// selects version 2, and run the same start-up (libv90modem's
     /// `V90M_OPT_K56_V1`). SM56 and D-Modem's client select version 1 so,
     /// and connect with the start-up that is here.
+    /// Select K56flex when the far end's CL offers it, with the MS of a
+    /// real K56flex client ([`crate::k56::ns::client_ms`]).
+    pub fn dialling_k56(mut self, on: bool) -> Self {
+        self.k56_client = on;
+        self
+    }
+
     pub fn accepting_k56_version_1(mut self, on: bool) -> Self {
         self.k56_version_1 = on;
         self
@@ -844,6 +855,18 @@ impl Station {
             self.enter(State::SentMs(ms));
             return;
         }
+        if self.k56_client && far.as_ref().and_then(crate::k56::ns::block).is_some() {
+            let ms = crate::k56::ns::client_ms();
+            self.note("the far end offers K56flex: selected".to_owned());
+            if answering_signal {
+                self.answer_signal(&ms);
+            } else {
+                self.mouth.silence(AFTER_MESSAGE);
+                self.send_message(&ms, false);
+            }
+            self.enter(State::SentMs(ms));
+            return;
+        }
         let ours = self.capabilities.data_mode().unwrap_or_default();
         let modulation = match far.as_ref().and_then(Message::data_mode) {
             Some(theirs) => ours.best_with(&theirs),
@@ -1145,6 +1168,31 @@ mod tests {
         assert_eq!(at_a.ms, at_b.ms);
         assert!(at_a.ms.data_mode().unwrap().v92_analogue, "the caller's half is the one named");
         assert_eq!(b.far_capabilities(), Some(&server()));
+    }
+
+    /// A K56flex server and a K56flex client: CRe, CRd, the server's CL,
+    /// the real client's MS, ACK(1), and both stations see K56flex.
+    #[test]
+    fn a_k56flex_client_selects_k56flex_from_a_servers_cl() {
+        let a = Station::answering(crate::k56::ns::capabilities(false), Signal::CRe, FS).loud_opening(true);
+        let b = Station::calling(caller(), FS).replying(OnMr::Ms, OnCr::Crd).dialling_k56(true);
+        let (a, b, said_a, said_b) = run(a, b, 0.02, 8.0);
+        println!("answering: {said_a:#?}
+calling: {said_b:#?}");
+        let (at_a, at_b) = (selection(&a), selection(&b));
+        assert!(at_a.k56() && at_b.k56());
+        assert!(at_a.answer && !at_b.answer);
+    }
+
+    /// Without the option, the same caller leaves K56flex alone.
+    #[test]
+    fn a_caller_not_dialling_k56flex_does_not_select_it() {
+        let a = Station::answering(crate::k56::ns::capabilities(false), Signal::CRe, FS).loud_opening(true);
+        let b = Station::calling(caller(), FS).replying(OnMr::Ms, OnCr::Crd);
+        let (_a, b, _, _) = run(a, b, 0.02, 8.0);
+        if let Status::Selected(at_b) = b.status() {
+            assert!(!at_b.k56());
+        }
     }
 
     /// Netstalgia's V.92 server, octet for octet off a live call: a Revision

@@ -573,7 +573,8 @@ pub struct ScopeApp {
     quick_connect: bool,
     /// Offer U.S. Robotics x2 as a V.90 or V.92 server (S70).
     x2: bool,
-    /// Offer K56flex as a V.90 or V.92 server (S71), experimental.
+    /// K56flex (S71), experimental: offer it as a V.90 or V.92 server, and
+    /// select it when calling a server that offers it.
     k56: bool,
     blank_seq: Option<u64>,
     last_row: Option<std::time::Instant>,
@@ -1162,7 +1163,7 @@ impl ScopeApp {
     ///
     /// Positions are what the rate lists, the ceilings and the default go by,
     /// so a new one goes on the end rather than where it might read best.
-    const CARRIERS: [(&'static str, &'static str); 23] = [
+    const CARRIERS: [(&'static str, &'static str); 24] = [
         ("B103", "Bell 103 - 300 bit/s"),
         ("V22B", "V.22bis - 1200 or 2400"),
         ("V32", "V.32 - 4800 or 9600"),
@@ -1236,6 +1237,10 @@ impl ScopeApp {
         (
             "X2",
             "x2 - U.S. Robotics' own 56k of 1997, from before V.90: up to 56000 down and V.34 up. Calling, this end dials as an x2 client; answering, it serves x2. A far end without x2 gets V.34. Mu-law lines only",
+        ),
+        (
+            "K56",
+            "K56flex - Rockwell's and Lucent's own 56k of 1997, from before V.90: up to 56000 down and V.34 up. Experimental. Calling, this end selects K56flex when the server offers it, as Netstalgia Online does; answering, it offers K56flex. A far end without K56flex gets V.34. Mu-law lines only",
         ),
     ];
 
@@ -3926,7 +3931,8 @@ impl ScopeApp {
         out.extend(self.protection.commands());
         // After AT&F, which puts S70 back to 0.
         out.push(format!("ATS70={}", u8::from(self.x2)));
-        out.push(format!("ATS71={}", u8::from(self.k56)));
+        // Bits 0 and 3: offer K56flex answering, and take it calling.
+        out.push(format!("ATS71={}", if self.k56 { 9 } else { 0 }));
         out
     }
 
@@ -5453,10 +5459,11 @@ impl ScopeApp {
     /// A modulation and nothing else. The rate is the modem's to find: every
     /// one of these settles on the fastest the line will carry, and a ceiling
     /// set on purpose is in the Advanced window with the rest of AT+MS.
-    const MODES: [(usize, &'static str); 23] = [
+    const MODES: [(usize, &'static str); 24] = [
         (7, "V.92"),
         (5, "V.90"),
         (22, "x2"),
+        (23, "K56flex"),
         (4, "V.34"),
         (3, "V.32bis"),
         (2, "V.32"),
@@ -5578,14 +5585,15 @@ impl ScopeApp {
                 session.set_x2(x2);
             }
             // Rockwell's and Lucent's 56k of 1997, before V.90. Experimental:
-            // tested against simulated clients only.
+            // the server is tested against simulated clients only, the client
+            // against Netstalgia Online's server.
             let mut k56 = self.k56;
             if ui
                 .add_enabled(server, egui::Checkbox::new(&mut k56, "K56flex"))
                 .on_hover_text(
-                    "Experimental. Answering as a V.90 or V.92 server: open the call with V.8 bis and offer K56flex, to a Rockwell or Lucent modem from before its V.90 upgrade. Up to 56000 down, V.34 up. A caller without K56flex hears the answer tone about 2 s later and connects as it would. Mu-law lines only. Same as ATS71=1. Takes effect from the next call.",
+                    "Experimental. Answering as a V.90 or V.92 server: open the call with V.8 bis and offer K56flex, to a Rockwell or Lucent modem from before its V.90 upgrade. A caller without K56flex hears the answer tone about 2 s later and connects as it would. Calling: select K56flex when the server offers it in V.8 bis, as Netstalgia Online does. Up to 56000 down, V.34 up. Mu-law lines only. Same as ATS71=9. Takes effect from the next call.",
                 )
-                .on_disabled_hover_text("Choose V.90 or V.92 above to offer K56flex as a server")
+                .on_disabled_hover_text("Choose V.90 or V.92 above to use K56flex")
                 .clicked()
             {
                 self.k56 = k56;
@@ -7530,8 +7538,10 @@ mod modulation_tests {
         assert_eq!(Modulation::rates(11), &[300, 1200]);
         assert_eq!(ScopeApp::CARRIERS[12].0, "B202");
         assert_eq!(Modulation::rates(12), &[1200]);
-        assert_eq!(ScopeApp::CARRIERS.len(), 23);
+        assert_eq!(ScopeApp::CARRIERS.len(), 24);
         assert_eq!(ScopeApp::CARRIERS[22].0, "X2");
+        assert_eq!(ScopeApp::CARRIERS[23].0, "K56");
+        assert_eq!(Modulation::rates(23), Modulation::rates(4));
         // x2's upstream is V.34's, and so are its rates.
         assert_eq!(Modulation::rates(22), Modulation::rates(4));
         assert_eq!(ScopeApp::CARRIERS[14].0, "HST96");

@@ -3,7 +3,8 @@
 [Back to the README](../../README.md)
 
 K56flex is the 56k scheme of Rockwell and Lucent from 1997, before V.90.
-BinModem serves it as an experimental option (`ATS71=1`). The manual page is
+BinModem serves it and dials with it, as experimental options (`ATS71=1`
+and `ATS71=8`). The manual page is
 [docs/manual/k56flex.md](../manual/k56flex.md). This page tells you where each
 part comes from, and what is not known.
 
@@ -105,6 +106,57 @@ Results on 2026-12-01, all with no code errors at D-Modem:
 
 The upstream tops at 31200 because 33600 needs 3429 baud, and the client
 sends at 3200.
+
+## The client
+
+`crates/datapump/src/k56/client.rs` is the mirror of the server, from the
+same facts. The facts describe the server; the client does what SM56 and
+D-Modem's client do in reply.
+
+- **V.8 bis.** With S71 bit 3, a CL that carries the K56flex block gets the
+  MS of the real Rockwell client in Gough Lui's recording (version 2).
+  SM56's MS selects version 1 alone, and a server under Ruling V1 refuses
+  it: Netstalgia Online's did. After ACK(1), V.8 starts again with no PCM
+  on offer, so that the JM selects V.34.
+- **Phase 2.** `phase2::Modem::calling_k56` sends INFO1c with frequency
+  offset field 1. An INFO1a whose field has the low bits `01` ends V.34
+  after phase 2.
+- **The receiver** is V.90's (`v90/pcm.rs`). It finds R1 and its turn to
+  R-bar as it finds Sd, and trains on TRN1A by least squares. The client
+  runs a copy of the server's training (`train.rs`) to tell the receiver
+  each symbol that was sent, up to TRN2B.
+- **The two unknown lengths.** Silence 2 ends where R2 begins: R2's first
+  four loud symbols and their signs `+ + - -` give its place. The
+  receiver learns nothing in silence 2, so that it does not learn to cancel
+  R2. TRN2B ends where the server's MP begins: MP is read from the
+  magnitudes, two scrambled bits a symbol, and placed on the grid of 24.
+  The MP finder has the MP before its fill bits, so the grid decides the
+  last symbol.
+- **Data** starts 1420 symbols after MP's first. Each symbol is decided
+  against the rate's constellation, and the encoder's decoder gives the
+  bits. B1's six frames are read and dropped.
+- **Upstream** is V.34's call modem with GPC: S, S-bar, PP, TRN (2048), J24
+  (`J_SIXTEEN` and octet `00`) until TRN2A, J', TRN at 16 points, MP until
+  the server's MP, MP' until the server's MP', E, and V.34 data as the
+  server's MP asks.
+- **The rate** is the fastest whose levels are six standard deviations of
+  the noise apart, by the signal to noise at the end of Js.
+
+What the client does not do: measure a digital pad or robbed bits (TRN1B
+has what it needs), start a renegotiation or a retrain, or join one that
+the server starts.
+
+Results on 2026-12-01:
+
+| Test | Result |
+| --- | --- |
+| The client against BinModem's server, simulated line | connects, data whole both ways |
+| A recording of D-Modem's call to Netstalgia, downstream only | trains at 50 dB, reads the MP, 29806 frames at 56000, none bad |
+| A call over SIP to Netstalgia Online | CONNECT 54000/K56flex/LAPMV44, and the BBS screen |
+
+The recording test is `a_real_servers_downstream_decodes`, ignored unless
+`K56_RECORDING` and `K56_FROM` name a recording. Recordings stay out of the
+repository.
 
 ## Not known
 
