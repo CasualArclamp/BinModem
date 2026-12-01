@@ -1217,12 +1217,15 @@ impl V34Report {
             rows.push((
                 "V.34 far INFO0",
                 format!(
-                    "{}, carriers at 3000 {} and at 3200 {}, the two symbol rates up to {} step{} apart, {} clock{}",
+                    "{}, carriers at 3000 {} and at 3200 {}, {}, {} clock{}",
                     if far.can_reduce_power { "can reduce its power" } else { "cannot reduce its power" },
                     carriers(far.low_carrier_3000, far.high_carrier_3000),
                     carriers(far.low_carrier_3200, far.high_carrier_3200),
-                    far.asymmetry,
-                    if far.asymmetry == 1 { "" } else { "s" },
+                    match far.asymmetry {
+                        0 => "the same symbol rate in the two directions".to_owned(),
+                        1 => "symbol rates up to 1 step apart in the two directions".to_owned(),
+                        n => format!("symbol rates up to {n} steps apart in the two directions"),
+                    },
                     match far.clock & 3 {
                         0 => "internal",
                         1 => "receive-timed",
