@@ -233,19 +233,30 @@ pub enum Slicer {
     BentGrid { scale: f64, limit: i32, warp: Warp },
 }
 
+/// The odd integer `2 * round(half) + 1`, held to `-limit..=limit`.
+///
+/// The clamp is done before the value is an integer. A receiver that hears a
+/// signal it is not trained on gets samples far off the grid, past what an
+/// `i32` holds, and each must still give a point on the grid.
+fn odd_within(half: f64, limit: i32) -> i32 {
+    let bound = f64::from(limit);
+    let odd = 2.0 * half.round() + 1.0;
+    if odd.is_nan() { 1.min(limit) } else { odd.clamp(-bound, bound) as i32 }
+}
+
 impl Slicer {
     /// The nearest point to `z`, on the grid and at unit power.
     fn decide(self, z: Complex) -> (Point, Complex) {
         match self {
             Self::Points(size) => decide(z, size),
             Self::Grid { scale, limit } => {
-                let odd = |v: f64| (2 * ((v * scale - 1.0) / 2.0).round() as i32 + 1).clamp(-limit, limit);
+                let odd = |v: f64| odd_within((v * scale - 1.0) / 2.0, limit);
                 let point = (odd(z.re), odd(z.im));
                 (point, Complex::new(f64::from(point.0), f64::from(point.1)).scale(1.0 / scale))
             }
             Self::BentGrid { scale, limit, warp } => {
                 let straight = warp.unbend(z.scale(scale));
-                let odd = |v: f64| (2 * ((v - 1.0) / 2.0).round() as i32 + 1).clamp(-limit, limit);
+                let odd = |v: f64| odd_within((v - 1.0) / 2.0, limit);
                 let point = (odd(straight.re), odd(straight.im));
                 let target = warp.bend(Complex::new(f64::from(point.0), f64::from(point.1)));
                 (point, target.scale(1.0 / scale))
@@ -523,7 +534,7 @@ fn precoded_decision(slicer: Slicer, h: &[Complex; 3], past: &mut [Complex; 3], 
     // out that is ten units, and more than `limit` has room for.
     let reach = h.iter().map(|c| c.re.abs() + c.im.abs()).sum::<f64>() * f64::from(limit);
     let limit = limit + 2 * (reach / 2.0).ceil() as i32;
-    let odd = |v: f64| (2 * ((v - 1.0) / 2.0).round() as i32 + 1).clamp(-limit, limit);
+    let odd = |v: f64| odd_within((v - 1.0) / 2.0, limit);
     let y = flat + added;
     let point = (odd(y.re), odd(y.im));
     let sent = Complex::new(f64::from(point.0), f64::from(point.1)) - added;
