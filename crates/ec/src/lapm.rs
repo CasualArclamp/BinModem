@@ -34,6 +34,26 @@ pub const DEFAULT_K: u8 = 15;
 pub const PROPOSED_N401: usize = 256;
 pub const PROPOSED_K: u8 = 63;
 
+/// The most octets a second that LAPM moves one way over a line this long.
+///
+/// V.42 9.2.4 has k as "the maximum number (k) of I frames that may be
+/// outstanding", and 9.2.3 has N401 as the most octets in the information
+/// field of each. So k x N401 octets go, and then nothing more goes until an
+/// acknowledgement is back, which is a round trip later at the soonest. The
+/// rate of the modem does not come into it.
+///
+/// On a telephone line the round trip is tens of milliseconds and the sum is
+/// far above any modem. On a call carried as packets it is most of a second:
+/// measured, a V.92 call at 56000 bit/s with the default 15 frames of 128
+/// octets and a round trip of 0.76 s moved 2333 octets a second, and the same
+/// call with no error control moved 5100.
+///
+/// Nothing when the line was not measured.
+pub fn ceiling(n401: usize, k: u8, round_trip_ms: u32) -> Option<u32> {
+    let window = n401 as u64 * u64::from(k);
+    (round_trip_ms > 0).then(|| (window * 1000 / u64::from(round_trip_ms)).min(u64::from(u32::MAX)) as u32)
+}
+
 /// Acknowledgement timer in milliseconds, when the rate is not known.
 ///
 /// V.42 9.2.1 defines what T401 is for but gives no default value at all, only
@@ -980,6 +1000,18 @@ fn in_window(low: u8, n: u8, high: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The measured call: 15 frames of 128 octets over 0.76 s is about two
+    /// and a half thousand octets a second, whatever the modem does.
+    #[test]
+    fn the_window_and_the_round_trip_set_a_ceiling() {
+        assert_eq!(ceiling(DEFAULT_N401, DEFAULT_K, 760), Some(2526));
+        // What this end proposes clears a 56000 bit/s line at two seconds.
+        assert!(ceiling(PROPOSED_N401, PROPOSED_K, 2000).unwrap() > 56_000 / 8);
+        // A telephone line: nowhere near in the way.
+        assert!(ceiling(DEFAULT_N401, DEFAULT_K, 40).unwrap() > 40_000);
+        assert_eq!(ceiling(DEFAULT_N401, DEFAULT_K, 0), None);
+    }
+
     use super::*;
     use crate::frame::DLCI_DATA;
 

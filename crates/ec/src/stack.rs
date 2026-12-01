@@ -1029,6 +1029,20 @@ impl Stack {
         }
     }
 
+    /// The most octets a second the window LAPM agreed carries one way over
+    /// this line (see [`crate::lapm::ceiling`]), with the frame size and
+    /// window it comes from.
+    ///
+    /// Nothing until LAPM is connected, nothing for MNP, and nothing on a
+    /// line whose round trip was not measured.
+    pub fn ceiling(&self) -> Option<(u32, usize, u8)> {
+        if self.alt.is_some() || !self.lapm.is_connected() {
+            return None;
+        }
+        let (n401, k) = self.lapm.size();
+        crate::lapm::ceiling(n401, k, self.round_trip_ms).map(|most| (most, n401, k))
+    }
+
     /// Frames that arrived damaged and were dropped.
     pub fn damaged_frames(&self) -> u64 {
         self.damaged + self.alt.as_ref().map_or(0, |a| a.damaged_frames())

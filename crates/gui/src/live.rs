@@ -3279,6 +3279,25 @@ fn start_link(
         settings.link,
         tx,
     );
+    // A link is where it shows that error control's window is smaller than
+    // the line: a download runs at the window's pace and not the modem's.
+    // Said once, with the way round it, when less than four fifths gets
+    // through.
+    if let Some(c) = modem.error_control_ceiling().filter(|c| c.percent() < 80) {
+        tx.log(
+            Direction::Note,
+            format!(
+                "ppp: error control holds this link to about {} octets/s, {} % of the line: the far end \
+                 allows {} frames of {} octets unacknowledged and the round trip is {} ms. A call with \
+                 no error control (AT\\N0 before dialling) has no such limit, and no correction either",
+                c.octets_per_second,
+                c.percent(),
+                c.window,
+                c.frame,
+                c.round_trip_ms
+            ),
+        );
+    }
     if session.carry_web.load(Ordering::Relaxed) {
         link.carry_web(true, tx);
     }
