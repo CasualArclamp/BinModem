@@ -80,6 +80,12 @@ const SD_BAR_SYMBOLS: usize = 48;
 const X2_PERIOD: usize = 22;
 const X2_TURNED: usize = 11;
 
+/// K56flex's R: `+ + - -` over and over, its last 24 symbols R-bar, the
+/// pattern turned by two, and TRN1A straight after (libv90modem's
+/// `docs/history/k56-facts.md`, "Training down"; see [`crate::k56::train`]).
+const K56_PERIOD: usize = 4;
+const K56_R_BAR: usize = 24;
+
 /// Symbols of TRN1d trained on: the first few left out while the line's
 /// memory of S-bar-d clears, and the rest well inside the 2040 symbols TRN1d
 /// is sent for at least (9.3.1.4) -- which 9.3.2.5 has the analogue modem
@@ -343,6 +349,12 @@ impl Hunt {
         Self { period: 2 * X2_PERIOD, x2: true, ..Self::v90() }
     }
 
+    /// R turns to R-bar as Sd turns to S-bar-d: the pattern half a period
+    /// on, which is the pattern turned over.
+    fn k56() -> Self {
+        Self { period: 2 * K56_PERIOD, ..Self::v90() }
+    }
+
     /// One half-symbol sample. The index of the first sample of S-bar-d, if
     /// this is where the change is sure.
     fn feed(&mut self, half: f64, index: u64) -> Option<u64> {
@@ -571,6 +583,9 @@ pub struct Receiver {
     uinfo: u8,
     /// Training on x2's TRN rather than V.90's TRN1d (see [`Self::hunt_x2`]).
     x2: bool,
+    /// Training on K56flex's TRN1A, these levels from its first symbol (see
+    /// [`Self::hunt_k56`]).
+    k56: Option<std::sync::Arc<[f64]>>,
 
     taps: Vec<f64>,
     feedback: Vec<f64>,
@@ -644,6 +659,7 @@ impl Receiver {
             heard: VecDeque::new(),
             uinfo: 0,
             x2: false,
+            k56: None,
             taps,
             feedback: vec![0.0; FEEDBACK],
             past: VecDeque::from(vec![0.0; FEEDBACK]),
@@ -674,6 +690,7 @@ impl Receiver {
     pub fn hunt(&mut self, uinfo: u8) {
         self.uinfo = uinfo;
         self.x2 = false;
+        self.k56 = None;
         self.stage = Stage::Hunting(Hunt::v90());
     }
 
@@ -683,7 +700,18 @@ impl Receiver {
     pub fn hunt_x2(&mut self, ucode: u8) {
         self.uinfo = ucode;
         self.x2 = true;
+        self.k56 = None;
         self.stage = Stage::Hunting(Hunt::x2());
+    }
+
+    /// Listen for K56flex's R1, to train on the TRN1A after it: `trn1a` is
+    /// TRN1A's levels from its first symbol, and `ucode` the level the
+    /// signal to noise is reckoned against.
+    pub fn hunt_k56(&mut self, ucode: u8, trn1a: Vec<f64>) {
+        self.uinfo = ucode;
+        self.x2 = false;
+        self.k56 = Some(trn1a.into());
+        self.stage = Stage::Hunting(Hunt::k56());
     }
 
     /// Stop making symbols.
@@ -863,7 +891,11 @@ impl Receiver {
                     // TRN1d follows S-bar-d's 48 symbols.
                     // TRN1d follows S-bar-d's 48 symbols; x2's TRN follows the
                     // eleven turned-over symbols of its preamble.
-                    let gap = if self.x2 { X2_TURNED } else { SD_BAR_SYMBOLS };
+                    let gap = match (self.x2, self.k56.is_some()) {
+                        (true, _) => X2_TURNED,
+                        (false, true) => K56_R_BAR,
+                        (false, false) => SD_BAR_SYMBOLS,
+                    };
                     self.stage = Stage::Collecting { start: at + 2 * gap as u64, base: 0, tries: 0 };
                 }
             }
@@ -871,7 +903,7 @@ impl Receiver {
                 let (start, base, tries) = (*start, *base, *tries);
                 // A later stretch is looked for a slip either way of where
                 // it should be, and all of that has to have arrived.
-                let reach = if tries > 0 || self.x2 { 2 * COARSE_SYMBOLS as u64 } else { 0 };
+                let reach = if tries > 0 || self.x2 || self.k56.is_some() { 2 * COARSE_SYMBOLS as u64 } else { 0 };
                 let needed = start + 2 * base as u64 + reach + SEARCH as u64 + 2 * TRAIN_TO as u64 + REACH as u64 + 1;
                 if self.made > needed {
                     self.finish_training(start, base, tries);
@@ -904,6 +936,9 @@ impl Receiver {
 
     /// The TRN1d symbols from `from` to `to`, as levels.
     fn trn1d(&self, from: usize, to: usize) -> Vec<f64> {
+        if let Some(trn1a) = self.k56.as_ref() {
+            return trn1a.get(from..to.min(trn1a.len())).unwrap_or_default().to_vec();
+        }
         let level = ucode::level(self.law, self.uinfo);
         let mut scrambler = Scrambler::new(Mode::Call);
         // x2 sends a scrambled one negative, V.90 positive.
@@ -1013,7 +1048,7 @@ impl Receiver {
         let mut start = first + 2 * base as u64;
         // A later stretch may not be where the first was: the cut that
         // spoiled the first moved everything after it.
-        if (tries > 0 || self.x2)
+        if (tries > 0 || self.x2 || self.k56.is_some())
             && let Some(lag) = self.coarse(start, &self.trn1d(base, base + TRAIN_TO))
         {
             start = start.saturating_add_signed(lag);
@@ -1035,6 +1070,10 @@ impl Receiver {
                     break;
                 }
             }
+        }
+        if std::env::var_os("PCM_TRAIN_TRACE").is_some() {
+            let snr = self.solve(start, base).map(|s| -10.0 * (s.mse / self.power_of_uinfo()).max(1e-18).log10());
+            eprintln!("[pcm] training try {tries} from half {first} base {base} at {start}: {snr:?} dB");
         }
         match self.solve(start, base) {
             Some(solution) if -10.0 * (solution.mse / self.power_of_uinfo()).max(1e-18).log10() >= KNOWN_ENOUGH => {
