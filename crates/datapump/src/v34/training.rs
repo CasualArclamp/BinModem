@@ -153,6 +153,11 @@ pub struct Asks {
     /// Whether this end changes its own receive rate and transmit level by
     /// what the link reports say, when the far end sends them. None is yes.
     pub automatic: Option<bool>,
+    /// The highest data rate in either direction, as a multiple of 2400 (1 is
+    /// 2400 bit/s, 14 is 33 600), that this end's MP allows. None is no limit
+    /// other than the line. The data rate each way is the lower of the two
+    /// MPs' (see [`negotiate`]), so this end alone sets a ceiling both ways.
+    pub max_rate: Option<u8>,
 }
 
 /// The data rate, as a multiple of 2400, from which this end asks for
@@ -189,6 +194,7 @@ impl Asks {
             precoding: flag("BINMODEM_V34_PRECODING"),
             auxiliary: flag("BINMODEM_V34_AUXILIARY"),
             automatic: flag("BINMODEM_V34_AUTOMATIC"),
+            max_rate: None,
         }
     }
 
@@ -2276,7 +2282,9 @@ impl Modem {
         let bits = (1.0 + snr / 10f64.powf(0.6)).log2();
         let receive = ((bits * s.receive.baud() / 2400.0).floor() as u8).clamp(1, probe::ceiling(s.receive.rate));
         let receive = self.receive_cap.map_or(receive, |cap| receive.min(cap.max(1)));
-        let transmit = probe::ceiling(s.transmit.rate);
+        let ceiling = |rate: u8| self.asks.max_rate.map_or(rate, |most| rate.min(most.max(1)));
+        let receive = ceiling(receive);
+        let transmit = ceiling(probe::ceiling(s.transmit.rate));
         let (trellis, non_linear, expanded_shaping) = self.asks.choose(s.receive.rate, wide_cap(receive), s.wide);
         let (call_to_answer, answer_to_call) = match s.role {
             _ if self.clearing && self.initiated => (0, 0),
@@ -3184,6 +3192,30 @@ mod tests {
             assert_eq!((m.renegotiations(), m.transmit_reduction()), (1, 0));
         }
         assert_eq!(link.caller.rates().unwrap().1, 8, "the cap stood");
+    }
+
+    /// A ceiling in one end's asks holds both directions to it, at the
+    /// start-up and through a renegotiation, and lifting it lets the next
+    /// renegotiation go back up.
+    #[test]
+    fn a_rate_ceiling_in_one_end_holds_both_ways() {
+        let mut link = Link::new(0.010, 36.0, 0.0);
+        link.caller.set_asks(Asks { max_rate: Some(9), ..link.caller.asks() });
+        assert!(link.run_until(16.0, Link::both_connected), "stuck at {} and {}", link.caller.phase(), link.answerer.phase());
+        assert_eq!(link.caller.rates().unwrap(), (9, 9));
+        assert_eq!(link.answerer.rates().unwrap(), (9, 9));
+        link.caller.set_asks(Asks { max_rate: Some(5), ..link.caller.asks() });
+        assert!(link.caller.renegotiate(5));
+        link.run_until(0.5, |_| false);
+        assert!(link.run_until(6.0, Link::both_connected));
+        assert_eq!(link.caller.rates().unwrap(), (5, 5));
+        link.caller.set_asks(Asks { max_rate: None, ..link.caller.asks() });
+        assert!(link.caller.renegotiate(14));
+        link.run_until(0.5, |_| false);
+        assert!(link.run_until(6.0, Link::both_connected));
+        let (up, down) = link.caller.rates().unwrap();
+        assert!(up > 9 && down > 9, "{up} {down}");
+        assert!(data_crosses(&mut link));
     }
 
     #[test]
