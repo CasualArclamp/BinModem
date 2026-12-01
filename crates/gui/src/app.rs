@@ -492,6 +492,10 @@ pub struct ScopeApp {
     advanced: bool,
     /// The same, for `AT+ES` and `AT+DS`.
     protection: Protection,
+    /// The network window changed `protection` and the modem has not been
+    /// told. It is told on hook: typed during a call, the commands would go
+    /// down the line as data.
+    protection_owed: bool,
     protection_open: bool,
     /// The PPP window.
     network_open: bool,
@@ -793,6 +797,7 @@ impl ScopeApp {
             varc_bis: (0, false),
             advanced: false,
             protection: Protection::default(),
+            protection_owed: false,
             protection_open: false,
             network_open: false,
             constellation_open: false,
@@ -1430,6 +1435,14 @@ impl ScopeApp {
         // drift the moment anything is typed at the terminal.
         if state.open && !self.line_was_open {
             self.assert_settings(&session);
+        }
+        // What the network window changed, once there is no call for the
+        // commands to go down instead.
+        if self.protection_owed && state.open && self.frame.state == telemetry::CallState::Idle {
+            self.protection_owed = false;
+            for line in self.protection.commands() {
+                session.type_bytes(format!("{line}\r").as_bytes());
+            }
         }
         // And after that the window follows the modem. `AT+MS=V34` typed at
         // the terminal changes what the next call is, and a mode box still
@@ -2430,6 +2443,7 @@ impl ScopeApp {
             .default_width(440.0)
             .show(ui.ctx(), |ui| {
                 let online = self.frame.state == telemetry::CallState::Connected;
+                let on_hook = self.frame.state == telemetry::CallState::Idle;
                 ui.horizontal(|ui| {
                     if let Some(stage) = &logging_in {
                         if ui.button("Stop").clicked() {
@@ -2585,6 +2599,43 @@ impl ScopeApp {
                                 .color(bright),
                             );
                         }
+                    }
+                });
+                // Error control's window can hold a link far below the line
+                // (see `Modem::error_control_ceiling`). This is the same
+                // setting as the V.42 tick in the mode box, said from the
+                // side that matters here, and beside the figure that says
+                // when to use it.
+                ui.horizontal(|ui| {
+                    let mut none = !self.protection.wants_error_control();
+                    if ui
+                        .checkbox(&mut none, "no error control")
+                        .on_hover_text(
+                            "V.42 lets the far end send a set number of frames and \
+                             then wait a round trip for the acknowledgement. On a \
+                             call that goes as packets the round trip is long, and a \
+                             far end with the default window fills a third of the \
+                             line. With no error control the line is filled, the \
+                             modem corrects nothing and compresses nothing, and PPP \
+                             and TCP repair what is damaged. For every call while it \
+                             is ticked, so untick it for a bulletin board. The same \
+                             setting as V.42 in the mode box (AT+ES). Applies to the \
+                             next call",
+                        )
+                        .changed()
+                    {
+                        // 3 is V.250's own default: ask the far end first.
+                        self.protection.request = if none { 0 } else { 3 };
+                        self.protection_owed = true;
+                    }
+                    if let Some(percent) = link.as_ref().and_then(|v| v.held) {
+                        ui.label(
+                            RichText::new(format!("error control holds this link to {percent} % of the line"))
+                                .small()
+                                .color(bad),
+                        );
+                    } else if self.protection_owed && !on_hook {
+                        ui.label(RichText::new("from the next call").small().color(dim));
                     }
                 });
                 // What the next link starts with. Kept with the account, and
@@ -4940,6 +4991,7 @@ impl ScopeApp {
             }
             Step::Type(keys) => self.typing.extend(keys),
             Step::Files(open) => self.transfer_open = open,
+            Step::Network(open) => self.network_open = open,
             Step::Receive => session.receive_into(self.receive_dir.trim().into()),
             Step::LogIn => session.log_in(),
             Step::Web => {
@@ -7002,6 +7054,8 @@ enum Step {
     Tab(String),
     /// `@files` and `@files off`: the file transfer window open or shut.
     Files(bool),
+    /// `@network` and `@network off`: the network window open or shut.
+    Network(bool),
     /// `@receive`: take a file the far end sends by ZMODEM, into the folder
     /// the file window names.
     Receive,
@@ -7024,6 +7078,9 @@ fn script_step(line: &str) -> Step {
     }
     if line == "@web" {
         return Step::Web;
+    }
+    if line == "@network" || line == "@network off" {
+        return Step::Network(line == "@network");
     }
     if line == "@files" || line == "@files off" {
         return Step::Files(line == "@files");
@@ -7774,6 +7831,8 @@ mod tests {
         assert_eq!(script_step("@login"), Step::LogIn);
         assert_eq!(script_step("@web"), Step::Web);
         assert_eq!(script_step("@files off"), Step::Files(false));
+        assert_eq!(script_step("@network"), Step::Network(true));
+        assert_eq!(script_step("@network off"), Step::Network(false));
         assert!((40..=250).contains(&key_gap(b'a')) && key_gap(b' ') > key_gap(b'a').min(149));
     }
 
