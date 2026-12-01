@@ -217,6 +217,64 @@ pub struct Networking {
     sized: bool,
     /// The bit rates the modem sends and hears at, once the window has said.
     rates: Option<(u32, u32)>,
+    /// Every TCP segment in and out, a line each, when BINMODEM_TCP_TRACE
+    /// names a file: for looking at how a real far end fills the line.
+    trace: Option<Trace>,
+}
+
+/// A file of TCP segments as they cross the link (see [`trace_line`]).
+#[derive(Debug)]
+struct Trace {
+    file: std::fs::File,
+    started: std::time::Instant,
+}
+
+impl Trace {
+    fn open() -> Option<Self> {
+        let path = std::env::var_os("BINMODEM_TCP_TRACE")?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(Self { file, started: std::time::Instant::now() })
+    }
+
+    fn say(&mut self, line: &str) {
+        use std::io::Write;
+        let ms = self.started.elapsed().as_millis();
+        let _ = writeln!(self.file, "{ms} log {line}");
+    }
+
+    fn note(&mut self, way: &str, segment: &[u8], queued: usize) {
+        use std::io::Write;
+        let ms = self.started.elapsed().as_millis();
+        let _ = writeln!(self.file, "{ms} {way} {} q={queued}", trace_line(segment));
+    }
+}
+
+/// One TCP segment in words: ports, sequence, acknowledgement, flags, window
+/// and data length, as RFC 9293 3.1 lays the header out.
+fn trace_line(segment: &[u8]) -> String {
+    if segment.len() < 20 {
+        return format!("short {}", segment.len());
+    }
+    let word = |at: usize| u32::from_be_bytes([segment[at], segment[at + 1], segment[at + 2], segment[at + 3]]);
+    let half = |at: usize| u16::from_be_bytes([segment[at], segment[at + 1]]);
+    let header = usize::from(segment[12] >> 4) * 4;
+    let flags: String = [(0x02, 'S'), (0x10, 'A'), (0x08, 'P'), (0x01, 'F'), (0x04, 'R')]
+        .iter()
+        .filter(|(bit, _)| segment[13] & bit != 0)
+        .map(|(_, c)| *c)
+        .collect();
+    let options: Vec<String> =
+        segment.get(20..header.max(20)).unwrap_or_default().iter().map(|o| format!("{o:02x}")).collect();
+    format!(
+        "{}>{} seq={} ack={} {flags} win={} len={} opt={}",
+        half(0),
+        half(2),
+        word(4),
+        word(8),
+        half(14),
+        segment.len().saturating_sub(header),
+        options.join("")
+    )
 }
 
 impl Networking {
@@ -287,6 +345,7 @@ impl Networking {
             settings,
             sized: false,
             rates: None,
+            trace: Trace::open(),
         }
     }
 
@@ -298,6 +357,11 @@ impl Networking {
     /// round trip of the line. Without them a connection is an ordinary TCP,
     /// which on a long round trip sends a burst and then waits.
     pub fn set_rates(&mut self, sends: u32, hears: u32) {
+        if self.rates != Some((sends, hears))
+            && let Some(trace) = self.trace.as_mut()
+        {
+            trace.say(&format!("rates: sends {sends}, hears {hears}"));
+        }
         self.rates = Some((sends, hears));
     }
 
@@ -361,6 +425,11 @@ impl Networking {
             self.start_proxy(tx);
         }
         let carried = self.link.take_carried();
+        if let Some(trace) = self.trace.as_mut() {
+            for datagram in carried.iter().filter(|d| d.protocol == ppp::ip::PROTOCOL_TCP) {
+                trace.note("in ", &datagram.payload, 0);
+            }
+        }
         let problems = self.link.take_problems();
         let mut outgoing = Vec::new();
         let mut log = Vec::new();
@@ -421,11 +490,17 @@ impl Networking {
             Some(Proxy::Refused(_)) | None => {}
         }
         for line in log {
+            if let Some(trace) = self.trace.as_mut() {
+                trace.say(&line);
+            }
             tx.log(Direction::Note, line);
         }
         // Each to where the stack addressed it: the far end, for a BinModem's
         // proxy, or through it, for a web server.
         for out in outgoing {
+            if let Some(trace) = self.trace.as_mut() {
+                trace.note("out", &out.payload, self.link.room_for(0));
+            }
             if !self.link.send_to(out.to, ppp::ip::PROTOCOL_TCP, &out.payload) {
                 tx.log(Direction::Note, "ip: a segment was too large for the far end's MRU and was not sent");
             }

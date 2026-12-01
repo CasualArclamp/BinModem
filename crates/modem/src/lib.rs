@@ -1478,6 +1478,40 @@ pub enum RateChosen {
     Retraining(Option<u8>),
 }
 
+/// What error control's window lets a call carry one way, and what the
+/// modem under it delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ceiling {
+    /// The most the window allows, in octets a second.
+    pub octets_per_second: u32,
+    /// What the modem delivers to this end, in octets a second.
+    pub line: u32,
+    /// V.42's N401 and k as agreed: octets to a frame, and frames that may
+    /// be unacknowledged.
+    pub frame: usize,
+    pub window: u8,
+    pub round_trip_ms: u32,
+}
+
+impl Ceiling {
+    /// The share of the line the window lets through, in percent.
+    pub fn percent(&self) -> u32 {
+        (u64::from(self.octets_per_second) * 100 / u64::from(self.line.max(1))) as u32
+    }
+
+    /// In words, the share first: it is the part worth a colour.
+    pub fn words(&self) -> String {
+        format!(
+            "{} % of the line: {} octets/s, {} frames of {} octets a {} ms round trip",
+            self.percent(),
+            self.octets_per_second,
+            self.window,
+            self.frame,
+            self.round_trip_ms
+        )
+    }
+}
+
 /// One modem.
 #[derive(Debug)]
 pub struct Modem {
@@ -2482,6 +2516,23 @@ impl Modem {
         rows
     }
 
+    /// The most that error control lets this call carry towards this end,
+    /// beside what the modem delivers (see [`ec::lapm::ceiling`]).
+    ///
+    /// Nothing without LAPM, and nothing on a line whose round trip the
+    /// start-up did not measure.
+    pub fn error_control_ceiling(&self) -> Option<Ceiling> {
+        let (octets_per_second, frame, window) = self.ec.as_ref()?.ceiling()?;
+        Some(Ceiling {
+            octets_per_second,
+            // LAPM is synchronous: eight bits of line to an octet.
+            line: self.rate()? / 8,
+            frame,
+            window,
+            round_trip_ms: self.pump.as_ref().and_then(Pump::round_trip_ms)?,
+        })
+    }
+
     /// What the error control layer heard the far end say.
     fn error_control_rows(&self) -> Vec<(&'static str, String)> {
         let mut rows = Vec::new();
@@ -2542,6 +2593,12 @@ impl Modem {
                 // answer. A label that can be read as the opposite of what it
                 // means is worse than no label.
                 None => rows.push(("XID", "none received".to_owned())),
+            }
+            // And what the window that came of it costs, where it costs
+            // anything: on a call carried as packets it can be most of the
+            // line.
+            if let Some(c) = self.error_control_ceiling().filter(|c| c.octets_per_second < c.line) {
+                rows.push(("most carried", c.words()));
             }
         } else {
             // The stack has been put away; what it heard was kept.

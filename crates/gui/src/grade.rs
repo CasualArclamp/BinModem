@@ -206,6 +206,15 @@ fn window(n: f64) -> Grade {
     }
 }
 
+/// The share of the line that error control's window lets through.
+fn share_carried(percent: f64) -> Grade {
+    match percent {
+        n if n >= 80.0 => Grade::Good,
+        n if n >= 50.0 => Grade::Fair,
+        _ => Grade::Poor,
+    }
+}
+
 fn trellis(n: f64) -> Grade {
     match n {
         n if n >= 64.0 => Grade::Best,
@@ -264,6 +273,7 @@ fn spans(key: &str, value: &str) -> Vec<Span> {
         }
         "frame size" => with_unit(&mut s, value, " octets", frame_size),
         "window" => with_unit(&mut s, value, " frames", window),
+        "most carried" => with_unit(&mut s, value, " %", share_carried),
         "check sequence" => {
             word(&mut s, value, "32 bit", Grade::Best);
             word(&mut s, value, "16 bit", Grade::Good);
@@ -577,6 +587,10 @@ mod tests {
         assert_eq!(graded_parts("compression", "none agreed")[0].1, Grade::Poor);
         assert_eq!(graded_parts("frame size", "256 octets")[0].1, Grade::Best);
         assert_eq!(graded_parts("window", "15 frames")[0].1, Grade::Good);
+        assert_eq!(
+            graded_parts("most carried", "36 % of the line: 2526 octets/s, 15 frames of 128 octets a 760 ms round trip"),
+            [("36 %".to_owned(), Grade::Poor)]
+        );
     }
 
     #[test]
