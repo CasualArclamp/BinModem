@@ -5772,6 +5772,14 @@ impl ScopeApp {
                                 .size(20.0)
                                 .color(theme::bright()),
                         );
+                        // V.34 has no one symbol rate: phase 2 chooses it for
+                        // the call, and the far modem's panel has it as the
+                        // first figure of what comes to this end (INFO1,
+                        // V.34 10.1.2.3.4).
+                        let baud = baud.or_else(|| {
+                            let (_, words) = f.distant.iter().find(|(label, _)| *label == "V.34 to this end")?;
+                            words.split(" symbols/s").next()?.trim().parse().ok()
+                        });
                         if let Some(baud) = baud {
                             ui.add_space(10.0);
                             ui.label(RichText::new("Bd").size(11.0).color(theme::dim()));

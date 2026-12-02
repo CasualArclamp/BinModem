@@ -13,7 +13,7 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 ## What's new in 6.2.4
 
-Version 6.2.4 shows what the far end said it is, on the mode card of the scopes tab (PR 151).
+Version 6.2.4 shows what the far end said it is, and the symbol rate of a V.34 call, on the mode card of the scopes tab (PR 151).
 
 ### The far end on the mode card
 
@@ -26,6 +26,10 @@ A modem sends no name in the handshake. The new lines come from what it does sen
 - **far SIP:** on a SIP line, the name of the SIP software that answered (the `Server` or `User-Agent` header). This is frequently a gateway, not the modem. The transcript has the same name.
 
 The panel of the far modem has the first four as rows too.
+
+### V.34: the symbol rate on the mode card
+
+The head of the mode card now shows the symbol rate of a V.34 call, for example **3200 Bd**, as it does for the other modulations. Phase 2 selects this rate for each call.
 
 ### Tests
 
