@@ -11,34 +11,40 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.2.2
+## What's new in 6.2.3
 
-Version 6.2.2 shows when error control holds a PPP link below the line rate, and it gives a tick to call with no error control (PR 144 and PR 145).
+Version 6.2.3 makes a SIP link through a small V.42 window faster, and it keeps the V.92 scope still (PR 149 and PR 150).
 
-### A link that is slower than the line
+### SIP: 100 ms of received audio, not 300 ms
 
-- **Cause:** V.42 lets the far end send a set number of frames, then the far end waits one round trip for the acknowledgement. The default is 15 frames of 128 octets. On a call that goes as packets, the round trip can be 0.8 s. Then 1920 octets cross in each 0.8 s, at any modem rate.
-- **Two BinModems** agree 63 frames of 256 octets, and the link between them fills the line. A far end that answers with the defaults keeps the defaults.
-- **Report:** the panel of the far modem has a new row, **most carried**, for example *36 % of the line: 2526 octets/s*. The transcript says the limit when a PPP link starts. The network window shows the share in red.
+- **Before:** BinModem held 300 ms of received audio before the modem heard it. This delay is part of the round trip, and the round trip sets the pace of a link through a small V.42 window.
+- **Now:** BinModem holds 100 ms.
+- **Old depth:** set `BINMODEM_SIP_JITTER=15` for 300 ms on a route where packets come late.
 
-### No error control for a PPP call
+Live V.92 calls to Netstalgia Online with V.42, one https download on each call:
 
-- The network window has a new tick, **no error control**. It applies to the next call and to each call after it.
-- The tick is the same setting as **V.42** in the mode box and as `AT+ES`. BinModem keeps it between runs.
-- Without error control, the modem does not correct line errors and does not compress. PPP and TCP repair the data. Remove the tick before you call a bulletin board.
-
-### Tests
-
-Live calls to Netstalgia Online over SIP at 56000 bit/s, one https download on each call:
-
-| Call | Octets/s |
+| Audio held | Octets/s |
 |---|---|
-| V.42, 15 frames of 128 octets | 1939 to 2333 |
-| No error control | 3964 to 5100 |
+| 60 ms | 2540 |
+| 100 ms | 3003 |
+| 160 ms | 2744 |
+| 300 ms | 2100 to 2333 |
+
+The stop and start of the link stays, because the far end sends 15 frames of 128 octets and then waits. The **no error control** tick in the network window removes it.
+
+### V.92 scope: a steady scale
+
+- **Fault:** the picture of the PCM pairs changed size several times a second. The scope drew the points against a held peak that fell by half in 0.9 s, and a data constellation sends its loudest level only now and then.
+- **Correction:** the scale is the loudest level of the constellation on the line. Before there is a constellation, and on a V.92 server, it is the loudest symbol of the last two to four seconds.
+- On a live call the scale moved between 2.26 and 2.40 each second before. Now it stays at one value.
 
 ### Other changes
 
-- `BINMODEM_TCP_TRACE=<file>` writes each TCP segment that crosses the link to a file.
-- A new script step, `@network`, opens the network window.
+- The file that `BINMODEM_TCP_TRACE` names has a line `rx N` for each group of octets from the line.
 
-The [6.2.1 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.2.1) lists the earlier changes.
+### Not tested
+
+- The 100 ms depth on routes other than the route to Netstalgia Online.
+- The scope of a V.92 server on a live call.
+
+The [6.2.2 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.2.2) lists the earlier changes.
