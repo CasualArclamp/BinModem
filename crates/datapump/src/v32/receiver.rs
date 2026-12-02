@@ -721,7 +721,18 @@ mod tests {
         // 45, and a fast search that got either wrong would decide some
         // points wrong on a perfect line.
         let tables = tables();
-        let every = [&tables.four, &tables.sixteen, &tables.coded[0], &tables.coded[1], &tables.coded[2], &tables.coded[3]];
+        // V.32terbo warps its grid, so its two tables are on no lattice:
+        // they have a map of cells, which must find the nearest point too.
+        let every = [
+            &tables.four,
+            &tables.sixteen,
+            &tables.coded[0],
+            &tables.coded[1],
+            &tables.coded[2],
+            &tables.coded[3],
+            &tables.coded[4],
+            &tables.coded[5],
+        ];
         let mut seed = 0x2545_f491u32;
         let mut uniform = || {
             seed ^= seed << 13;
@@ -731,10 +742,15 @@ mod tests {
         };
         for slicer in every {
             let Slicer::Table(table) = slicer else { panic!("V.32's constellations are tables") };
-            assert!((table.power() - 1.0).abs() < 1e-12, "{} points at power {}", table.len(), table.power());
-            assert!(table.on_lattice(), "{} points found no lattice", table.len());
-            for _ in 0..50_000 {
-                let z = Complex::new(uniform(), uniform()).scale(4.0);
+            // The warp leaves the V.32terbo tables a few percent over unit
+            // power; the others are at it.
+            let power = if table.on_cells() { 0.05 } else { 1e-12 };
+            assert!((table.power() - 1.0).abs() < power, "{} points at power {}", table.len(), table.power());
+            assert!(table.on_lattice() || table.on_cells(), "{} points found no lattice and no cells", table.len());
+            assert_eq!(table.on_cells(), table.len() > 128, "{} points", table.len());
+            for round in 0..150_000 {
+                // On the points, round them, and far off the map.
+                let z = Complex::new(uniform(), uniform()).scale([4.0, 12.0, 60.0][round % 3]);
                 assert_eq!(table.nearest(z), table.nearest_exhaustive(z), "{} points at {z:?}", table.len());
             }
         }
