@@ -404,6 +404,11 @@ send:
   as they were on the line.
 - **far maker:** the T.35 country code and the provider code of its V.8 bis
   non-standard block, when it sends one.
+- **far guess:** who made the far end, with the reason. It is a deduction
+  from what only one maker does: V.ARC is BinModem, x2 and HST are
+  U.S. Robotics, the K56flex block is a Rockwell or Lucent design, and the
+  digital half of V.90 is an access server. No line shows when nothing
+  points at a maker.
 - **far SIP:** on a SIP line, the name of the SIP software that answered
   (the `Server` or `User-Agent` header). This is frequently a gateway, not
   the modem. The transcript has the same name.

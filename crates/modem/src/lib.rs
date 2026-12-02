@@ -2456,6 +2456,40 @@ impl Modem {
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
+    /// Who made the far end, as a guess from what only one maker's modems
+    /// do. No modem says its name, so this is a deduction and it names its
+    /// reason; `None` where nothing the far end did points at anyone.
+    ///
+    /// Each rule is a fact this workspace already rests on: V.ARC is
+    /// BinModem's own mode; x2 and HST were U.S. Robotics' alone (x2.md);
+    /// the V.8 bis block with provider code 00 94 is K56flex's, which
+    /// Rockwell and Lucent shipped (`datapump::k56::ns`); and the digital
+    /// half of V.90 is a modem wired into the network (V.90 clause 1), which
+    /// is an access server and not a modem on a desk.
+    fn far_guess(&self) -> Option<String> {
+        let menu = self.far_menu;
+        let k56 = self.bis_far.as_ref().is_some_and(|far| datapump::k56::ns::block(far).is_some());
+        let varc = menu.is_some_and(|m| m.varc.is_some()) || self.bis_far.as_ref().is_some_and(|far| far.varc().is_some());
+        let digital = menu.and_then(|m| m.pcm).is_some_and(|pcm| pcm.digital);
+        let x2 = matches!(self.pump.as_ref(), Some(Pump::X2(m)) if m.x2().is_some());
+        let who = if self.varc.is_some() || varc {
+            "BinModem: it offers V.ARC, which no other modem has"
+        } else if self.hst.is_some() {
+            "U.S. Robotics: HST is its own modulation"
+        } else if x2 {
+            "U.S. Robotics or 3Com: x2 is its own 56k scheme"
+        } else if k56 && digital {
+            "an access server with K56flex: a Rockwell (Conexant) or Lucent design, or software that follows one"
+        } else if k56 {
+            "a K56flex modem: a Rockwell (Conexant) or Lucent chip set, or software that follows one"
+        } else if digital {
+            "an access server: only a modem on a digital line can be the digital half of V.90"
+        } else {
+            return None;
+        };
+        Some(who.to_owned())
+    }
+
     pub fn distant(&self) -> Vec<(&'static str, String)> {
         // A V.ARC call has no menu and no XID. It has a handshake, which
         // says what the far end's sound cards are and what was agreed.
@@ -2477,6 +2511,9 @@ impl Modem {
         }
         if let Some(words) = self.bis_far.as_ref().and_then(far_maker) {
             rows.push(("far maker", words));
+        }
+        if let Some(words) = self.far_guess() {
+            rows.push(("far guess", words));
         }
         // What the far end's V.8 bis list said, where there was one: it comes
         // before V.8's menu and says more.

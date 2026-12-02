@@ -6038,13 +6038,14 @@ impl ScopeApp {
             ("far JM", "The octets of the far end's JM as they were on the line, without the synchronisation (V.8 clause 5)"),
             ("far CM", "The octets of the far end's CM as they were on the line, without the synchronisation (V.8 clause 5)"),
             ("far maker", "The first block of the far end's V.8 bis non-standard field (8.5): the T.35 country code and the provider code"),
+            ("far guess", "Who made the far end, deduced from what only one maker's modems do. A guess with its reason: no modem says its name"),
         ] {
             if let Some((_, words)) = f.distant.iter().find(|(label, _)| *label == name) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(name).size(12.0).color(theme::dim()));
                     let text = RichText::new(words).size(12.0).color(theme::bright());
-                    ui.label(if name == "far end" { text } else { text.monospace() });
+                    ui.label(if name == "far end" || name == "far guess" { text } else { text.monospace() });
                 })
                 .response
                 .on_hover_text(hover);
