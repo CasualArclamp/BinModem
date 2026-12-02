@@ -6028,6 +6028,28 @@ impl ScopeApp {
                 ui.label(RichText::new(right).size(12.0).color(theme::dim()));
             });
         });
+        // Who is at the other end, as it said itself: in a line, then the
+        // octets of its V.8 menu and the maker code of V.8 bis, where there
+        // were any (see `Modem::distant`). The panel of the far modem has
+        // the same rows among the rest; here they are with the mode they
+        // explain.
+        for (name, hover) in [
+            ("far end", "What the far end said it can be, from its V.8 menu and its V.8 bis list"),
+            ("far JM", "The octets of the far end's JM as they were on the line, without the synchronisation (V.8 clause 5)"),
+            ("far CM", "The octets of the far end's CM as they were on the line, without the synchronisation (V.8 clause 5)"),
+            ("far maker", "The first block of the far end's V.8 bis non-standard field (8.5): the T.35 country code and the provider code"),
+        ] {
+            if let Some((_, words)) = f.distant.iter().find(|(label, _)| *label == name) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(name).size(12.0).color(theme::dim()));
+                    let text = RichText::new(words).size(12.0).color(theme::bright());
+                    ui.label(if name == "far end" { text } else { text.monospace() });
+                })
+                .response
+                .on_hover_text(hover);
+            }
+        }
 
         // ---- the receive chain
         ui.add_space(6.0);

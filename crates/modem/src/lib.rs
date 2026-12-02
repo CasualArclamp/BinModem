@@ -1701,6 +1701,8 @@ pub struct Modem {
     pub fax_identification: String,
     /// What V.8 heard the far end say, kept after the negotiation is put away.
     far_menu: Option<v8::Menu>,
+    /// The octets of the far end's CM or JM, as they were on the line.
+    far_octets: Vec<u8>,
     /// What V.34's phase 2 found on the last call that ran it, kept after the
     /// call it ended.
     v34_report: Option<V34Report>,
@@ -1821,6 +1823,7 @@ impl Modem {
             fax_lightness: Vec::new(),
             fax_identification: String::new(),
             far_menu: None,
+            far_octets: Vec::new(),
             v34_report: None,
             handshake_rows: Vec::new(),
             rows_due: 0,
@@ -2425,6 +2428,34 @@ impl Modem {
         self.v34_report.as_ref()
     }
 
+    /// What the far end said it is, in a line: the modulations of its V.8
+    /// menu, the protocol it named, the line it is on, and what V.8 bis
+    /// added. `None` on a call with no V.8.
+    fn far_summary(&self) -> Option<String> {
+        let menu = self.far_menu?;
+        let pcm = menu.pcm.unwrap_or_default();
+        let mut parts: Vec<String> = [(pcm.digital, "V.90/V.92 digital"), (pcm.analogue, "V.90/V.92 analogue"), (pcm.v91, "V.91")]
+            .into_iter()
+            .filter(|(has, _)| *has).map(|(_, name)| name.to_owned())
+            .collect();
+        parts.extend(menu.modulations.iter().map(|m| m.name().to_owned()));
+        if let Some(block) = self.bis_far.as_ref().and_then(|far| datapump::k56::ns::block(far)) {
+            let versions: Vec<String> =
+                block.get(7).map(|v| (0..5).filter(|i| v >> i & 1 == 1).map(|i| (i + 1).to_string()).collect()).unwrap_or_default();
+            parts.push(if versions.is_empty() { "K56flex".to_owned() } else { format!("K56flex {}", versions.join("+")) });
+        }
+        if menu.varc.is_some() {
+            parts.push("V.ARC".to_owned());
+        }
+        if menu.protocol == v8::Protocol::Lapm {
+            parts.push("LAPM".to_owned());
+        }
+        if menu.access.is_some_and(|a| a.digital) {
+            parts.push("digital line".to_owned());
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
     pub fn distant(&self) -> Vec<(&'static str, String)> {
         // A V.ARC call has no menu and no XID. It has a handshake, which
         // says what the far end's sound cards are and what was agreed.
@@ -2432,6 +2463,21 @@ impl Modem {
             return call.distant();
         }
         let mut rows = Vec::new();
+        // The far end in a line, then the octets it was read from and who
+        // made it where it said: the mode card shows these three.
+        if let Some(words) = self.far_summary() {
+            rows.push(("far end", words));
+        }
+        if !self.far_octets.is_empty() {
+            let name = match self.role() {
+                Role::Calling => "far JM",
+                Role::Answering => "far CM",
+            };
+            rows.push((name, hex(&self.far_octets)));
+        }
+        if let Some(words) = self.bis_far.as_ref().and_then(far_maker) {
+            rows.push(("far maker", words));
+        }
         // What the far end's V.8 bis list said, where there was one: it comes
         // before V.8's menu and says more.
         if let Some(far) = self.bis_far.as_ref() {
@@ -4540,6 +4586,7 @@ impl Modem {
             self.bis = None;
             self.announce = None;
             self.far_menu = None;
+            self.far_octets.clear();
             self.v34_report = None;
             self.handshake_rows.clear();
             self.far_ec.clear();
@@ -4569,6 +4616,7 @@ impl Modem {
             self.negotiation = None;
             self.announce = None;
             self.far_menu = None;
+            self.far_octets.clear();
             self.state = State::Handshaking;
             // The end that dialled sends; the end that answered receives.
             // T.30 has no way to swap those round on an ordinary call, and
@@ -4599,6 +4647,7 @@ impl Modem {
         self.transmit_rate = 0;
         self.ec = None;
         self.far_menu = None;
+        self.far_octets.clear();
         self.v34_report = None;
         self.handshake_rows.clear();
         self.far_ec.clear();
@@ -5008,6 +5057,7 @@ impl Modem {
         self.bis = None;
         self.announce = None;
         self.far_menu = None;
+        self.far_octets.clear();
         self.v34_report = None;
         self.handshake_rows.clear();
         self.far_ec.clear();
@@ -5141,6 +5191,7 @@ impl Modem {
                     );
                 }
                 self.far_menu = negotiation.far_menu();
+                self.far_octets = negotiation.far_octets().to_vec();
                 self.pcm_role = negotiation.pcm_role();
                 self.v91 = negotiation.v91();
                 // The menu is agreed at the start of V.8's handover silence,
@@ -5672,6 +5723,7 @@ impl Modem {
         self.bis = None;
         self.announce = None;
         self.far_menu = None;
+        self.far_octets.clear();
         self.v34_report = None;
         self.far_ec.clear();
         self.recovered.clear();
@@ -5933,5 +5985,49 @@ fn agreed_terms(agreed: ec::stack::Agreed) -> String {
             "V.44, {}/{} codewords, history {}/{}",
             transmit.n2, receive.n2, transmit.n8, receive.n8
         ),
+    }
+}
+
+/// Octets as two hexadecimal digits each, with a space between.
+fn hex(octets: &[u8]) -> String {
+    octets.iter().map(|o| format!("{o:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Who made the far end, from the first block of its V.8 bis non-standard
+/// field (8.5): a length octet, the T.35 country code, the length of the
+/// provider code, and the provider code. `None` where there is no block.
+fn far_maker(far: &v8::bis::Message) -> Option<String> {
+    let field = &far.non_standard;
+    let length = usize::from(*field.first()?);
+    let body = field.get(1..1 + length)?;
+    let country = *body.first()?;
+    let code = body.get(2..2 + usize::from(*body.get(1)?))?;
+    let place = match country {
+        0xb5 => " (United States)",
+        0xb4 => " (United Kingdom)",
+        0x00 => " (Japan)",
+        0x3d => " (France)",
+        0x04 => " (Germany)",
+        _ => "",
+    };
+    // As letters too where it is letters: some providers' codes spell a name.
+    let text = if !code.is_empty() && code.iter().all(u8::is_ascii_alphanumeric) {
+        format!(" ({})", String::from_utf8_lossy(code))
+    } else {
+        String::new()
+    };
+    Some(format!("T.35 {country:02X}{place}, provider {}{text}", hex(code)))
+}
+
+#[cfg(test)]
+mod far_end_words {
+    /// The recorded K56flex capabilities list has a non-standard block from
+    /// the United States with a provider code of two octets.
+    #[test]
+    fn the_maker_comes_from_the_first_non_standard_block() {
+        let far = datapump::k56::ns::capabilities(false);
+        let words = super::far_maker(&far).expect("the list has a block");
+        assert!(words.starts_with("T.35 B5 (United States), provider "), "{words}");
+        assert_eq!(super::hex(&[0x00, 0xe0, 0x0f]), "00 E0 0F");
     }
 }
