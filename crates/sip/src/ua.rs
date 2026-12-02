@@ -179,6 +179,11 @@ pub struct Status {
     /// The far end as a person would want it read: its number, and its name
     /// in front where the From header gives one.
     pub caller: Option<String>,
+    /// What the far end's SIP software calls itself: the Server header of
+    /// its answers to our INVITE, or the User-Agent header of its own
+    /// (RFC 3261 20.35 and 20.41). The software that answered the SIP call,
+    /// which is a gateway as often as it is the modem behind it.
+    pub agent: Option<String>,
     /// Where the call has got to, in words.
     pub call: String,
 }
@@ -529,6 +534,8 @@ struct Worker {
     register_tag: String,
     register_cseq: u32,
     registered_until: Option<Instant>,
+    /// What the far end of the call in hand calls its SIP software.
+    far_agent: Option<String>,
     want_registration: bool,
 
     invite: Option<Pending>,
@@ -623,6 +630,7 @@ impl Worker {
             register_tag: rand::token(10),
             register_cseq: 1,
             registered_until: None,
+            far_agent: None,
             want_registration: want,
             invite: None,
             reinvite: None,
@@ -822,6 +830,7 @@ impl Worker {
     /// is over when the BYE is passed to its transaction, so `send_bye` now
     /// ends it there and this sees no call at all.
     fn place_call(&mut self, dialled: &str) {
+        self.far_agent = None;
         // Except for the one leg that cannot be let go of yet, which the
         // number waits for rather than being refused over.
         if self.still_getting_rid_of_a_call() {
@@ -1657,6 +1666,15 @@ impl Worker {
     }
 
     fn invite_answered(&mut self, response: Response) {
+        // What answered, on whichever response says so first. Said once a
+        // call, in the transcript and the trace.
+        if let Some(agent) = agent_of(&response.headers)
+            && self.far_agent.as_deref() != Some(agent.as_str())
+        {
+            crate::media::rtp_trace(&format!("far end's SIP software: {agent}"));
+            self.note(format!("the far end's SIP software is {agent}"));
+            self.far_agent = Some(agent);
+        }
         if response.is_provisional() {
             if let Some(pending) = self.invite.as_mut() {
                 pending.answered_provisionally = true;
@@ -1969,6 +1987,11 @@ impl Worker {
         let call_id = request.headers.call_id().unwrap_or_default().to_owned();
         let local = request.headers.to().unwrap_or_default();
         let remote = request.headers.from().unwrap_or_default();
+        self.far_agent = agent_of(&request.headers);
+        if let Some(agent) = &self.far_agent {
+            crate::media::rtp_trace(&format!("far end's SIP software: {agent}"));
+            self.note(format!("the far end's SIP software is {agent}"));
+        }
         let target = request
             .headers
             .contact()
@@ -2776,6 +2799,7 @@ impl Worker {
             .as_ref()
             .map(|c| c.remote.uri.to_string());
         status.caller = self.call.as_ref().map(|c| caller_of(&c.remote));
+        status.agent = self.call.as_ref().and(self.far_agent.clone());
     }
 }
 
@@ -2997,6 +3021,14 @@ fn describe(code: u16, reason: &str) -> String {
         _ => return format!("{code} {reason}"),
     };
     format!("{code} {reason} -- {sense}")
+}
+
+/// What the sender of a message calls its software: Server in a response,
+/// User-Agent in a request (RFC 3261 20.35, 20.41). Cut to sixty characters,
+/// because it is somebody else's text and it goes on a card.
+fn agent_of(headers: &Headers) -> Option<String> {
+    let text = headers.get("Server").or_else(|| headers.get("User-Agent"))?.trim();
+    (!text.is_empty()).then(|| text.chars().filter(|c| !c.is_control()).take(60).collect())
 }
 
 #[cfg(test)]

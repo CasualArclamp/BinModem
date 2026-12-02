@@ -6051,6 +6051,24 @@ impl ScopeApp {
             }
         }
 
+        // And what answered the SIP call, where the line is one: the far
+        // end's Server or User-Agent header. A gateway as often as a modem.
+        let agent = match &self.source {
+            Source::Live(session) => session.state().sip.and_then(|progress| progress.agent),
+            _ => None,
+        };
+        if let Some(agent) = agent {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("far SIP").size(12.0).color(theme::dim()));
+                ui.label(RichText::new(agent).size(12.0).color(theme::bright()));
+            })
+            .response
+            .on_hover_text(
+                "What the far end's SIP software calls itself: the Server header of its answer to the INVITE, or the User-Agent header of its own (RFC 3261 20.35, 20.41)",
+            );
+        }
+
         // ---- the receive chain
         ui.add_space(6.0);
         let chain = ui.horizontal(|ui| {
