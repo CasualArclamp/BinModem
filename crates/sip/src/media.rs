@@ -149,18 +149,21 @@ const DRY_LIMIT: Duration = Duration::from_secs(1);
 /// Packets of delay the jitter buffer holds before it hands anything over,
 /// unless `BINMODEM_SIP_JITTER` asks for another number (1 to 25).
 ///
-/// Fifteen, which is 300 ms. An inbound stall shorter than this costs nothing
-/// at all; a longer one costs the modem's input that much less silence. It
-/// used to be two, with a 60 ms cushion on the outgoing side, then five once
-/// the cushion went and the modem and the pacer shared a clock. Five was
-/// still too few on an international route: live V.90 calls to a US server
-/// from Australia (round trip about 0.9 s) lost 20 ms holes in the middle of
-/// data mode, packets that arrived too late rather than not at all, and each
-/// one is a thousand bits of PCM gone. At fifteen those calls were clearly
-/// better. A modem minds 200 ms more delay far less than a hole: the
-/// handshake measures the round trip whatever it is. A telephone would
-/// stretch the audio to manage jitter; that is wrong for a modem.
-const JITTER_TARGET: usize = 15;
+/// Five, which is 100 ms. This delay is part of the modem's round trip, and
+/// over a far end with V.42's default window the round trip is the pace of
+/// the link (see `ec::lapm::ceiling`): 1920 octets cross, and then nothing
+/// until an acknowledgement is back. Live V.92 calls to a provider that
+/// answers 15 frames of 128 octets, one https download each: 2540 octets a
+/// second at three packets, 3003 at five, 2744 at eight and 2100 to 2333 at
+/// fifteen. Three is too few: the holes cost more than the delay saves.
+///
+/// It was fifteen before, for calls to a US server from Australia (round
+/// trip about 0.9 s) that lost 20 ms holes in the middle of data mode at
+/// five, packets that arrived too late rather than not at all, and each one
+/// is a thousand bits of PCM gone. A route like that is what
+/// `BINMODEM_SIP_JITTER=15` is for. A telephone would stretch the audio to
+/// manage jitter; that is wrong for a modem.
+const JITTER_TARGET: usize = 5;
 /// And how many it will hold before shedding, which is where a far end whose
 /// clock runs fast ends up if the slew cannot keep up.
 const JITTER_CAPACITY: usize = 50;
