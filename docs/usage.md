@@ -1140,7 +1140,9 @@ character.
 
 `BINMODEM_TCP_TRACE` names a file. BinModem then writes each TCP segment that
 crosses the link to that file, with the time in milliseconds. Use it to see
-how a far end fills the line.
+how a far end fills the line. A line with `rx` gives the number of octets
+that came off the line at that time. With a small V.42 window these lines
+come in groups: 1920 octets in 0.29 s, then no octets for 0.54 s.
 
 #### The path and the references
 

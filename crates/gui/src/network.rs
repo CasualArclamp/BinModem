@@ -516,6 +516,13 @@ impl Networking {
     /// Everything the modem handed up.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.rx_bytes += bytes.len() as u64;
+        // When the octets came off the line, which a segment's own line does
+        // not say: a link that error control's window paces comes in bursts.
+        if !bytes.is_empty()
+            && let Some(trace) = self.trace.as_mut()
+        {
+            trace.say(&format!("rx {}", bytes.len()));
+        }
         self.link.feed(bytes);
     }
 
