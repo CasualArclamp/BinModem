@@ -1132,6 +1132,11 @@ before you call a bulletin board.
 | V.42, 15 frames of 128 octets | 2333 |
 | No error control | 4894 |
 
+On a SIP line, BinModem holds 100 ms of received audio before the modem
+hears it. This delay is part of the round trip. On a route where packets
+come late, the audio gets holes. Then set `BINMODEM_SIP_JITTER=15` for
+300 ms, at the cost of a slower link through a small V.42 window.
+
 Without error control, the modem does not correct line errors and does not
 compress. PPP drops a damaged frame and TCP sends the segment again. In the
 measurement, two stops of 4 s each came in 165 s. Use error control for a
@@ -1140,7 +1145,9 @@ character.
 
 `BINMODEM_TCP_TRACE` names a file. BinModem then writes each TCP segment that
 crosses the link to that file, with the time in milliseconds. Use it to see
-how a far end fills the line.
+how a far end fills the line. A line with `rx` gives the number of octets
+that came off the line at that time. With a small V.42 window these lines
+come in groups: 1920 octets in 0.29 s, then no octets for 0.54 s.
 
 #### The path and the references
 
