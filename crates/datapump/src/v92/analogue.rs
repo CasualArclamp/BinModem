@@ -1419,8 +1419,30 @@ impl Modem {
 
     /// The scale [`Self::pair`]'s points are drawn at.
     #[must_use]
+    ///
+    /// With a constellation on the line it is that constellation's loudest
+    /// level, which nothing that arrives can move: the held peak of what was
+    /// heard is for before there is one.
     pub fn pair_peak(&self) -> f64 {
-        self.scope.peak()
+        let cp = match self.status {
+            Status::Connected { .. } => self.cpu(),
+            Status::Phase4 => Some(&self.settings.cpt),
+            _ => None,
+        };
+        let law = self.settings.law;
+        let loudest = cp
+            .map(|cp| {
+                (0..crate::v90::INTERVALS)
+                    .flat_map(|i| cp.points(i))
+                    .map(|u| crate::v90::ucode::level(law, u))
+                    .fold(0.0, f64::max)
+            })
+            .filter(|&level| level > 0.0 && self.unit > 0.0);
+        match loudest {
+            // The scope's pairs are in the equaliser's units ([`Self::symbol`]).
+            Some(level) => level / self.unit,
+            None => self.scope.peak(),
+        }
     }
 
     /// The downstream's levels and their power, once there is a constellation

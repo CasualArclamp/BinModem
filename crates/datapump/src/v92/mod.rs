@@ -286,28 +286,45 @@ pub fn down_levels(law: crate::v90::ucode::Law, uinfo: u8, cp: &crate::v90::sequ
 /// `v90::analogue::Modem::pair` does for V.90's downstream).
 ///
 /// The pairs come as the receiver read them; [`Self::peak`] is the scale to
-/// draw them at, the loudest symbol of the last second or so, held and let
-/// fall slowly, so that two points, four and a data constellation each fill
-/// the box without anyone having to say which is on the line. The scale is
-/// for the whole picture at once: a scope that keeps sixteen thousand pairs
-/// and had each divided by the peak of its own moment drew every level of
-/// the training and the first second of data as a streak out from the
-/// centre, the same symbol at a scale that was still falling.
+/// draw them at, the loudest symbol lately, held, so that two points, four
+/// and a data constellation each fill the box without anyone having to say
+/// which is on the line. The scale is for the whole picture at once: a scope
+/// that keeps sixteen thousand pairs and had each divided by the peak of its
+/// own moment drew every level of the training and the first second of data
+/// as a streak out from the centre, the same symbol at a scale that was
+/// still falling.
+///
+/// And it is held still while the signal is what it was. It used to fall by
+/// half in 0.9 s whatever came, and a data constellation sends its loudest
+/// level only now and then: the scale fell a twentieth between two of them
+/// and jumped back, and the whole picture grew and shrank with it several
+/// times a second. So it is the loudest symbol of the last two to four
+/// seconds, exactly, and moves only when that does.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScopePair {
     last: [f64; 2],
-    peak: f64,
+    /// The loudest symbol of the stretch before this one, and of this one.
+    before: f64,
+    now: f64,
+    /// Symbols into this stretch.
+    count: u32,
     any: bool,
 }
 
 impl ScopePair {
-    /// How much of the held peak is left a symbol later: half in 0.9 s.
-    const HOLD: f64 = 0.9999;
+    /// Symbols in a stretch: two seconds of them.
+    const STRETCH: u32 = 16_000;
 
     /// One equalised symbol.
     pub fn feed(&mut self, value: f64) {
         self.last = [self.last[1], value];
-        self.peak = (self.peak * Self::HOLD).max(value.abs());
+        self.now = self.now.max(value.abs());
+        self.count += 1;
+        if self.count >= Self::STRETCH {
+            self.before = self.now;
+            self.now = 0.0;
+            self.count = 0;
+        }
         self.any = true;
     }
 
@@ -322,7 +339,7 @@ impl ScopePair {
     /// symbol.
     #[must_use]
     pub fn peak(&self) -> f64 {
-        if self.any { self.peak.max(1e-9) } else { 1.0 }
+        if self.any { self.before.max(self.now).max(1e-9) } else { 1.0 }
     }
 }
 
@@ -866,6 +883,32 @@ pub enum SequenceKind {
 
 #[cfg(test)]
 mod tests {
+    /// A data constellation sends its loudest level now and then, and the
+    /// scope's scale must not breathe between two of them; a smaller
+    /// constellation after it must still come to fill the box.
+    #[test]
+    fn the_scope_scale_is_still_in_data_and_follows_a_smaller_signal() {
+        let mut scope = super::ScopePair::default();
+        let (mut least, mut most) = (f64::MAX, 0.0f64);
+        for n in 0..80_000u32 {
+            // The loudest level one symbol in three hundred, and lesser ones
+            // between: about what a 56000 bit/s constellation does.
+            let value = if n % 300 == 0 { 2.4 } else { 0.1 + 1.9 * f64::from(n % 7) / 6.0 };
+            scope.feed(value);
+            if n > 1000 {
+                least = least.min(scope.peak());
+                most = most.max(scope.peak());
+            }
+        }
+        assert!(most / least < 1.001, "the scale moved between {least} and {most}");
+        // Two points at one, as a training signal: within four seconds the
+        // scale is theirs.
+        for n in 0..32_000u32 {
+            scope.feed(if n % 2 == 0 { 1.0 } else { -1.0 });
+        }
+        assert!(scope.peak() < 1.001, "still drawn against the old peak: {}", scope.peak());
+    }
+
     use super::*;
 
     /// 1 e) and 6.1: "24 000 bit/s to 48 000 bit/s in increments of
