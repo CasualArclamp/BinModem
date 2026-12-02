@@ -51,6 +51,34 @@ pub struct Constellation {
     fourth_line: f64,
     density: Density,
     lattice: Option<Lattice>,
+    /// The map for points that are on no lattice. See [`Cells`].
+    cells: Option<Cells>,
+}
+
+/// A constellation on no lattice, with the plane round it cut into square
+/// cells and each cell's possible nearest points listed in advance.
+///
+/// V.32terbo warps its grid, so its 256 and 512 points are on no lattice,
+/// and the nearest of them was found by a look at every one. A search for a
+/// lost signal decides 120 000 points: on 512 points it took 40 to 56 ms,
+/// each 13 ms of the line, and the modem ran three times slower than the
+/// line it was on.
+///
+/// A cell's list holds every point that is nearer the cell at its closest
+/// than the best point is at its farthest, as a [`Lattice`] site's list
+/// does. So the nearest point to anything in the cell is on the list.
+/// Outside the map the search is exhaustive, which only garbage reaches.
+#[derive(Debug, Clone, PartialEq)]
+struct Cells {
+    /// The corner of the map with the least of both coordinates.
+    low: Complex,
+    /// One over a cell's side.
+    inverse: f64,
+    width: usize,
+    height: usize,
+    /// For each cell, where its candidates start and how many there are.
+    cells: Vec<(u32, u16)>,
+    candidates: Vec<u16>,
 }
 
 /// A constellation that is part of a square lattice, turned however it is,
@@ -111,7 +139,9 @@ impl Constellation {
         }
         let density = if n <= 16 { Density::Sparse } else { Density::Dense };
         let lattice = Lattice::find(&points, points[pair.1] - points[pair.0]);
-        let mut table = Self { points, d2min, power, spread, garbage: 0.0, fourth, fourth_line, density, lattice };
+        // A few points are as quick to try one by one as to look up.
+        let cells = if lattice.is_none() && n > 16 { Some(Cells::new(&points, d2min.sqrt())) } else { None };
+        let mut table = Self { points, d2min, power, spread, garbage: 0.0, fourth, fourth_line, density, lattice, cells };
         table.garbage = table.measure_garbage();
         table
     }
@@ -159,9 +189,19 @@ impl Constellation {
         self.lattice.is_some()
     }
 
+    /// Whether the points are on no lattice and have a map of cells.
+    pub fn on_cells(&self) -> bool {
+        self.cells.is_some()
+    }
+
     /// The label of the point nearest `z`.
     pub fn nearest(&self, z: Complex) -> usize {
-        self.lattice.as_ref().and_then(|l| l.nearest(&self.points, z)).unwrap_or_else(|| self.nearest_exhaustive(z))
+        let mapped = match (&self.lattice, &self.cells) {
+            (Some(lattice), _) => lattice.nearest(&self.points, z),
+            (None, Some(cells)) => cells.nearest(&self.points, z),
+            (None, None) => None,
+        };
+        mapped.unwrap_or_else(|| self.nearest_exhaustive(z))
     }
 
     /// The label of the point nearest `z`, by trying every one: what the fast
@@ -278,6 +318,65 @@ impl Lattice {
         }
         let mut best = (f64::INFINITY, 0);
         for &label in listed {
+            let d = (z - points[usize::from(label)]).norm_sqr();
+            if d < best.0 {
+                best = (d, usize::from(label));
+            }
+        }
+        Some(best.1)
+    }
+}
+
+impl Cells {
+    /// The map of `points`, in cells of side `side`: the least distance
+    /// between two points, so that a cell inside the constellation lists a
+    /// few.
+    fn new(points: &[Complex], side: f64) -> Self {
+        let (x_low, x_high) = points.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.re), b.max(p.re)));
+        let (y_low, y_high) = points.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.im), b.max(p.im)));
+        // Half a constellation's width beyond each edge: far enough out that
+        // only garbage and the grossest gain errors fall off the map.
+        let margin = 0.5 * (x_high - x_low).max(y_high - y_low) + 2.0 * side;
+        let low = Complex::new(x_low - margin, y_low - margin);
+        let width = ((x_high - x_low + 2.0 * margin) / side).ceil() as usize;
+        let height = ((y_high - y_low + 2.0 * margin) / side).ceil() as usize;
+        let half = side / 2.0;
+        let mut cells = Vec::with_capacity(width * height);
+        let mut candidates = Vec::new();
+        let mut offsets = vec![(0.0, 0.0); points.len()];
+        for row in 0..height {
+            for column in 0..width {
+                let centre = Complex::new(low.re + (column as f64 + 0.5) * side, low.im + (row as f64 + 0.5) * side);
+                for (slot, p) in offsets.iter_mut().zip(points) {
+                    *slot = ((p.re - centre.re).abs(), (p.im - centre.im).abs());
+                }
+                // No point is farther from anything in the cell than from
+                // the cell's farthest corner, and none is nearer than to
+                // its nearest edge.
+                let farthest = offsets.iter().map(|&(x, y)| (x + half).powi(2) + (y + half).powi(2)).fold(f64::INFINITY, f64::min);
+                let start = candidates.len() as u32;
+                for (label, &(x, y)) in offsets.iter().enumerate() {
+                    let nearest = (x - half).max(0.0).powi(2) + (y - half).max(0.0).powi(2);
+                    if nearest <= farthest + 1e-9 {
+                        candidates.push(label as u16);
+                    }
+                }
+                cells.push((start, (candidates.len() as u32 - start) as u16));
+            }
+        }
+        Self { low, inverse: 1.0 / side, width, height, cells, candidates }
+    }
+
+    /// The nearest point by the map, or None off the map. The first of
+    /// equals wins, as in the exhaustive search: a list is in label order.
+    fn nearest(&self, points: &[Complex], z: Complex) -> Option<usize> {
+        let (u, v) = (((z.re - self.low.re) * self.inverse).floor(), ((z.im - self.low.im) * self.inverse).floor());
+        if !(u >= 0.0 && v >= 0.0 && u < self.width as f64 && v < self.height as f64) {
+            return None;
+        }
+        let (start, count) = self.cells[v as usize * self.width + u as usize];
+        let mut best = (f64::INFINITY, 0);
+        for &label in &self.candidates[start as usize..start as usize + usize::from(count)] {
             let d = (z - points[usize::from(label)]).norm_sqr();
             if d < best.0 {
                 best = (d, usize::from(label));

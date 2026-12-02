@@ -529,6 +529,26 @@ fn nearest_by_lattice_is_nearest_by_search() {
     }
 }
 
+/// Points on no lattice, as V.32terbo's warped grid is, are found by a map
+/// of cells, and that map must find the nearest point too.
+#[test]
+fn nearest_by_cells_is_nearest_by_search() {
+    let mut random = Random::new(2);
+    let warped: Vec<Complex> = cross128().points().iter().map(|p| p.scale(0.9 * (1.0 + p.norm_sqr() / 6.0))).collect();
+    let table = Constellation::new(warped);
+    assert!(!table.on_lattice() && table.on_cells(), "the warped cross has a lattice or no cells");
+    let peak = table.points().iter().map(|p| p.abs()).fold(0.0, f64::max);
+    for i in 0..200_000 {
+        // Near the points, all over the plane round them, and far out.
+        let z = match i % 3 {
+            0 => table.points()[random.below(table.len())] + Complex::new(random.gaussian(), random.gaussian()).scale(0.2),
+            1 => Complex::new(random.uniform() - 0.5, random.uniform() - 0.5).scale(4.0 * peak),
+            _ => Complex::new(random.uniform() - 0.5, random.uniform() - 0.5).scale(40.0 * peak),
+        };
+        assert_eq!(table.nearest(z), table.nearest_exhaustive(z), "at {z:?}");
+    }
+}
+
 #[test]
 fn the_defaults_are_v34s_receiver() {
     let options = Options::default();
