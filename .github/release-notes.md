@@ -11,40 +11,34 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.2.3
+## What's new in 6.2.4
 
-Version 6.2.3 makes a SIP link through a small V.42 window faster, and it keeps the V.92 scope still (PR 149 and PR 150).
+Version 6.2.4 shows what the far end said it is, and the symbol rate of a V.34 call, on the mode card of the scopes tab (PR 151).
 
-### SIP: 100 ms of received audio, not 300 ms
+### The far end on the mode card
 
-- **Before:** BinModem held 300 ms of received audio before the modem heard it. This delay is part of the round trip, and the round trip sets the pace of a link through a small V.42 window.
-- **Now:** BinModem holds 100 ms.
-- **Old depth:** set `BINMODEM_SIP_JITTER=15` for 300 ms on a route where packets come late.
+A modem sends no name in the handshake. The new lines come from what it does send. They show for each modulation that starts with V.8.
 
-Live V.92 calls to Netstalgia Online with V.42, one https download on each call:
+- **far end:** the modulations of its V.8 menu, K56flex from its V.8 bis list, the protocol and the line.
+- **far JM** (or **far CM** when BinModem answers): the octets of that menu as they were on the line.
+- **far maker:** the T.35 country code and the provider code of its V.8 bis non-standard block, when it sends one.
+- **far guess:** who made the far end, with the reason. It is a deduction from what only one maker does: V.ARC is BinModem, x2 and HST are U.S. Robotics, the K56flex block is a Rockwell or Lucent design, and the digital half of V.90 is an access server. No line shows when nothing points at a maker.
+- **far SIP:** on a SIP line, the name of the SIP software that answered (the `Server` or `User-Agent` header). This is frequently a gateway, not the modem. The transcript has the same name.
 
-| Audio held | Octets/s |
-|---|---|
-| 60 ms | 2540 |
-| 100 ms | 3003 |
-| 160 ms | 2744 |
-| 300 ms | 2100 to 2333 |
+The panel of the far modem has the first four as rows too.
 
-The stop and start of the link stays, because the far end sends 15 frames of 128 octets and then waits. The **no error control** tick in the network window removes it.
+### V.34: the symbol rate on the mode card
 
-### V.92 scope: a steady scale
+The head of the mode card now shows the symbol rate of a V.34 call, for example **3200 Bd**, as it does for the other modulations. Phase 2 selects this rate for each call.
 
-- **Fault:** the picture of the PCM pairs changed size several times a second. The scope drew the points against a held peak that fell by half in 0.9 s, and a data constellation sends its loudest level only now and then.
-- **Correction:** the scale is the loudest level of the constellation on the line. Before there is a constellation, and on a V.92 server, it is the loudest symbol of the last two to four seconds.
-- On a live call the scale moved between 2.26 and 2.40 each second before. Now it stays at one value.
+### Tests
 
-### Other changes
-
-- The file that `BINMODEM_TCP_TRACE` names has a line `rx N` for each group of octets from the line.
+- Live V.92 call to Netstalgia Online: far JM `C1 65 13 10 2A 47 8D`, far maker T.35 B5 provider 00 94, far guess "an access server with K56flex", far SIP nsdiald.
+- Live V.34 call to a bulletin board on a telephone line: far JM `C1 45 13 10 2A 0D 07`, and the SIP name of the gateway of the carrier.
 
 ### Not tested
 
-- The 100 ms depth on routes other than the route to Netstalgia Online.
-- The scope of a V.92 server on a live call.
+- The lines on an incoming call.
+- The guess rules for V.ARC, HST, x2 and a K56flex caller on a live call.
 
-The [6.2.2 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.2.2) lists the earlier changes.
+The [6.2.3 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.2.3) lists the earlier changes.

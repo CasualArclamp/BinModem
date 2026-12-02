@@ -5772,6 +5772,14 @@ impl ScopeApp {
                                 .size(20.0)
                                 .color(theme::bright()),
                         );
+                        // V.34 has no one symbol rate: phase 2 chooses it for
+                        // the call, and the far modem's panel has it as the
+                        // first figure of what comes to this end (INFO1,
+                        // V.34 10.1.2.3.4).
+                        let baud = baud.or_else(|| {
+                            let (_, words) = f.distant.iter().find(|(label, _)| *label == "V.34 to this end")?;
+                            words.split(" symbols/s").next()?.trim().parse().ok()
+                        });
                         if let Some(baud) = baud {
                             ui.add_space(10.0);
                             ui.label(RichText::new("Bd").size(11.0).color(theme::dim()));
@@ -6028,6 +6036,47 @@ impl ScopeApp {
                 ui.label(RichText::new(right).size(12.0).color(theme::dim()));
             });
         });
+        // Who is at the other end, as it said itself: in a line, then the
+        // octets of its V.8 menu and the maker code of V.8 bis, where there
+        // were any (see `Modem::distant`). The panel of the far modem has
+        // the same rows among the rest; here they are with the mode they
+        // explain.
+        for (name, hover) in [
+            ("far end", "What the far end said it can be, from its V.8 menu and its V.8 bis list"),
+            ("far JM", "The octets of the far end's JM as they were on the line, without the synchronisation (V.8 clause 5)"),
+            ("far CM", "The octets of the far end's CM as they were on the line, without the synchronisation (V.8 clause 5)"),
+            ("far maker", "The first block of the far end's V.8 bis non-standard field (8.5): the T.35 country code and the provider code"),
+            ("far guess", "Who made the far end, deduced from what only one maker's modems do. A guess with its reason: no modem says its name"),
+        ] {
+            if let Some((_, words)) = f.distant.iter().find(|(label, _)| *label == name) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(name).size(12.0).color(theme::dim()));
+                    let text = RichText::new(words).size(12.0).color(theme::bright());
+                    ui.label(if name == "far end" || name == "far guess" { text } else { text.monospace() });
+                })
+                .response
+                .on_hover_text(hover);
+            }
+        }
+
+        // And what answered the SIP call, where the line is one: the far
+        // end's Server or User-Agent header. A gateway as often as a modem.
+        let agent = match &self.source {
+            Source::Live(session) => session.state().sip.and_then(|progress| progress.agent),
+            _ => None,
+        };
+        if let Some(agent) = agent {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("far SIP").size(12.0).color(theme::dim()));
+                ui.label(RichText::new(agent).size(12.0).color(theme::bright()));
+            })
+            .response
+            .on_hover_text(
+                "What the far end's SIP software calls itself: the Server header of its answer to the INVITE, or the User-Agent header of its own (RFC 3261 20.35, 20.41)",
+            );
+        }
 
         // ---- the receive chain
         ui.add_space(6.0);

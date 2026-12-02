@@ -353,6 +353,8 @@ pub struct Modem {
     /// intersection: what the far end has *and* this end offered. From the
     /// answering end it is the call menu, which is everything the far end has.
     far_menu: Option<Menu>,
+    /// The octets `far_menu` was read from, as they were on the line.
+    far_octets: Vec<u8>,
     /// Octets of the sequence being sent, and where in it we are.
     outgoing: Vec<u8>,
     /// Zero octets of CJ seen so far (8.2.3 wants all three).
@@ -441,6 +443,7 @@ impl Modem {
             chosen: None,
             agreed: Protocol::Unstated,
             far_menu: None,
+            far_octets: Vec::new(),
             outgoing: Vec::new(),
             cj: 0,
             zeros: 0,
@@ -653,6 +656,7 @@ impl Modem {
         self.chosen = None;
         self.agreed = Protocol::Unstated;
         self.far_menu = None;
+        self.far_octets.clear();
         self.sent_jm = None;
         self.outgoing.clear();
         self.tx.set_transmitting(false);
@@ -843,6 +847,13 @@ impl Modem {
     /// The menu the far end sent, once one has arrived.
     pub fn far_menu(&self) -> Option<Menu> {
         self.far_menu
+    }
+
+    /// The octets of that menu as the far end sent them, without the
+    /// synchronisation: every category, the ones this end does not read
+    /// included. Empty before a menu has arrived.
+    pub fn far_octets(&self) -> &[u8] {
+        &self.far_octets
     }
 
     /// The joint menu of 7.4, once there is one: what the two ends have in
@@ -1180,6 +1191,7 @@ impl Modem {
                 // been received... signal CJ shall be transmitted."
                 if let Some(jm) = self.settled() {
                     self.far_menu = Some(jm);
+                    self.far_octets.clone_from(&self.last_octets);
                     self.chosen = jm.chosen();
                     // A JM naming LAPM is an answer to the CM that asked, so
                     // by 7.4 it is already the intersection of the two.
@@ -1343,6 +1355,7 @@ impl Modem {
     /// JM".
     fn answer(&mut self, cm: Menu) {
         self.far_menu = Some(cm);
+        self.far_octets.clone_from(&self.last_octets);
         let jm = match (self.menu.pcm, self.menu.access) {
             (Some(pcm), access) => {
                 cm.joint_pcm(self.menu.modulations, self.menu.protocol, pcm, access.unwrap_or_default())

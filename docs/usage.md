@@ -392,6 +392,30 @@ and the call is retrained as V.34.
 The log shows `V.90 phase 2`, `V.90 phase 3: training`, `V.90 phase 3: Jd`,
 `V.90 phase 3: DIL`, `V.90 phase 4`, `V.90 data`.
 
+### What the far end said it is
+
+The mode card of the **scopes** tab shows the far end under the rate bar. A
+modem sends no name in the handshake, so the lines come from what it does
+send:
+
+- **far end:** the modulations of its V.8 menu, K56flex from its V.8 bis
+  list, the protocol and the line.
+- **far JM** (or **far CM** when BinModem answers): the octets of that menu
+  as they were on the line.
+- **far maker:** the T.35 country code and the provider code of its V.8 bis
+  non-standard block, when it sends one.
+- **far guess:** who made the far end, with the reason. It is a deduction
+  from what only one maker does: V.ARC is BinModem, x2 and HST are
+  U.S. Robotics, the K56flex block is a Rockwell or Lucent design, and the
+  digital half of V.90 is an access server. No line shows when nothing
+  points at a maker.
+- **far SIP:** on a SIP line, the name of the SIP software that answered
+  (the `Server` or `User-Agent` header). This is frequently a gateway, not
+  the modem. The transcript has the same name.
+
+A call that starts without V.8 has no menu, so the first three lines do not
+show.
+
 ### The scope on a PCM call
 
 PCM has no I and Q to plot. Thus the constellation scope plots each sample
