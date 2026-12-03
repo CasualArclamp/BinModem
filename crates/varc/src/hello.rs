@@ -434,6 +434,22 @@ pub const NARROW: f64 = 16_000.0;
 /// | 3000 | 1900 Hz | 100 to 3700 Hz |
 pub const FITS: [(f64, f64, f64); 3] = [(0.4625, 0.25, 0.05), (3.0 / 7.0, 0.25, 0.1), (0.375, 0.2375, 0.2)];
 
+/// The same for a wide line between two sound cards, where the survey of
+/// [`crate::survey`] says how much of the band the cards pass. At 192 kHz
+/// they are 76 800 and 72 000 baud, where the carrier as it is built is
+/// 64 000.
+///
+/// | Baud at 192 kHz | Carrier | Band |
+/// |---|---|---|
+/// | 76 800 | 43.0 kHz | 1.9 to 84.1 kHz |
+/// | 72 000 | 41.4 kHz | 1.8 to 81.0 kHz |
+///
+/// Neither goes below a hundredth of the rate or above 0.44 of it. A
+/// lead between two cards loses 5 to 10 dB with a band that does, by
+/// what the cards' own filters do at the edges, which is spread over more
+/// symbols than an equaliser reaches and which the survey does not see.
+pub const WIDE_FITS: [(f64, f64, f64); 2] = [(0.4, 43_000.0 / 192_000.0, 0.07), (0.375, 0.215_625, 0.1)];
+
 /// The probe's tones, as shares of the sample rate: two in the middle of
 /// the band, which any line passes and the rest are measured against; two
 /// at the bottom; three at the top. At 8 kHz: 1800 and 3000 Hz, 100 and

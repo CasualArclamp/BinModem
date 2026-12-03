@@ -23,6 +23,12 @@
 //!   listens for that second; the two seconds overlap by all but the
 //!   fraction that the last message took to cross.
 //!
+//! - **Then each end says what it chose.** What an end measured is what
+//!   it wants the far end to send with, and the handshake is over. So
+//!   after its second each end sends one tone in eight of its comb, and
+//!   which eighth is the choice: a number from nought to seven. The far
+//!   end sees seven-eighths of the comb go out and which eighth is left.
+//!
 //! The level is the modulation's own, so the ratio of the two in a slot is
 //! what a signal that filled the whole band at that level would have
 //! there.
@@ -41,6 +47,13 @@ const TOP: usize = 246;
 /// seconds.
 pub const SECONDS: f64 = 1.0;
 
+/// Looks with the far end's comb in them that an end waits for past its
+/// second, and how long it waits for them at the most, in seconds. The
+/// end that sent the handshake's last message starts before the other by
+/// as long as that message took, which can be most of a second.
+const ENOUGH: usize = 6;
+const LONGEST: f64 = 2.0;
+
 /// Bins either side of a slot's own that are counted with it: the main
 /// lobe of the window.
 const LOBE: usize = 4;
@@ -48,6 +61,16 @@ const LOBE: usize = 4;
 /// How far above the even slots the far end's slots have to stand, in the
 /// middle of the band, for a stretch of line to be taken as its comb.
 const PRESENT: f64 = 20.0;
+
+/// How many things an end can say with its comb after the survey.
+pub const CHOICES: usize = 8;
+
+/// How much of what arrives in the far end's slots has to be in one
+/// eighth of them for that eighth to be what the far end chose.
+const CHOSEN: f64 = 0.9;
+
+/// Looks in a row that have to say the same choice.
+const AGREED: usize = 3;
 
 /// The slots an end sends in.
 fn sends(calling: bool) -> impl Iterator<Item = usize> {
@@ -74,6 +97,12 @@ pub struct Survey {
     heard: usize,
     /// Each stretch looked at: the power in each slot.
     looks: Vec<Vec<f64>>,
+    /// Once this end has said its choice: what each look since made of
+    /// the far end's.
+    votes: Option<Vec<Option<u8>>>,
+    level: f64,
+    /// Looks so far that had the far end's comb in them.
+    clear: usize,
 }
 
 /// What a survey found, by the slots the far end sent in.
@@ -101,15 +130,7 @@ impl Survey {
         let times = (fs_out / send_hz).round().max(1.0) as usize;
         let slots: Vec<usize> = sends(calling).collect();
         let amplitude = level * (2.0 / slots.len() as f64).sqrt();
-        let length = 2 * SLOTS * times;
-        let mut period = vec![0.0; length];
-        for (i, &slot) in slots.iter().enumerate() {
-            // Newman's phases: a comb that does not pile up into a peak.
-            let phase = PI * (i * i) as f64 / slots.len() as f64;
-            for (n, out) in period.iter_mut().enumerate() {
-                *out += amplitude * (TAU * (slot * n) as f64 / length as f64 + phase).sin();
-            }
-        }
+        let period = comb(&slots, amplitude, 2 * SLOTS * times);
         // A sixth of a second at a look, so that slots are sixteen bins
         // apart and more, and the window's skirts are below the noise of a
         // line good for 75 dB.
@@ -134,7 +155,47 @@ impl Survey {
             held: Vec::with_capacity(size),
             heard: 0,
             looks: Vec::new(),
+            votes: None,
+            level,
+            clear: 0,
         }
+    }
+
+    /// From now on send only the eighth of the comb that says `choice`,
+    /// and listen for which eighth the far end sends. What the survey
+    /// found is to be asked for before this.
+    pub fn choose(&mut self, choice: u8) {
+        let all: Vec<usize> = sends(self.calling).collect();
+        let slots: Vec<usize> =
+            all.iter().copied().enumerate().filter(|(i, _)| i % CHOICES == usize::from(choice) % CHOICES).map(|(_, s)| s).collect();
+        // Each tone twice as tall as it was: an eighth of the tones, and
+        // half the power.
+        let amplitude = 2.0 * self.level * (2.0 / all.len() as f64).sqrt();
+        self.period = comb(&slots, amplitude, self.period.len());
+        self.at = 0;
+        self.votes = Some(Vec::new());
+        self.held.clear();
+    }
+
+    /// What the far end chose, once enough looks in a row have said so.
+    pub fn chosen(&self) -> Option<u8> {
+        let votes = self.votes.as_ref()?;
+        let last = votes.len().checked_sub(AGREED).map(|from| &votes[from..])?;
+        last.iter().all(|vote| vote.is_some() && *vote == last[0]).then_some(last[0]).flatten()
+    }
+
+    /// What one look makes of the far end's choice.
+    fn vote(&self, look: &[f64]) -> Option<u8> {
+        let far: Vec<usize> = sends(!self.calling).collect();
+        let mut by = [0.0; CHOICES];
+        for (i, &slot) in far.iter().enumerate() {
+            by[i % CHOICES] += look[slot];
+        }
+        let total: f64 = by.iter().sum();
+        let (most, power) = by.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
+        // The even slots, as much of them as an eighth of the comb is.
+        let even: f64 = (2..=TOP).step_by(2).map(|s| look[s]).sum::<f64>() / (TOP / 2) as f64 * (far.len() / CHOICES) as f64;
+        (power > CHOSEN * total && power > PRESENT * even).then_some(most as u8)
     }
 
     /// The next sample of this end's comb.
@@ -155,42 +216,55 @@ impl Survey {
         let mut re: Vec<f64> = self.held.iter().zip(&self.window).map(|(x, w)| x * w).collect();
         let mut im = vec![0.0; size];
         self.fft.process(&mut re, &mut im);
-        let look = (0..=TOP + 1)
+        let look: Vec<f64> = (0..=TOP + 1)
             .map(|slot| {
                 let bin = (slot as f64 * self.rate / (2 * SLOTS) as f64 / self.fs * size as f64).round() as usize;
                 (bin.saturating_sub(LOBE)..=(bin + LOBE).min(size / 2)).map(|b| re[b] * re[b] + im[b] * im[b]).sum()
             })
             .collect();
-        self.looks.push(look);
+        match self.votes.is_some() {
+            true => {
+                let vote = self.vote(&look);
+                self.votes.as_mut().expect("just seen").push(vote);
+            }
+            false => {
+                self.clear += usize::from(self.clearness(&look) > PRESENT);
+                self.looks.push(look);
+            }
+        }
         // The next look starts half a look on.
         self.held.drain(..size / 2);
     }
 
-    /// Whether this end has sent and listened for as long as a survey is.
+    /// Whether this end has sent and listened for as long as a survey is,
+    /// and has seen enough of the far end's comb or waited long enough
+    /// for it.
     pub fn done(&self) -> bool {
-        self.heard as f64 >= SECONDS * self.fs
+        let heard = self.heard as f64;
+        heard >= SECONDS * self.fs && (self.clear >= ENOUGH || heard >= LONGEST * self.fs)
+    }
+
+    /// How far the far end's comb stands clear of the even slots in a
+    /// look, in the middle of the band.
+    fn clearness(&self, look: &[f64]) -> f64 {
+        let middle = |slots: &mut dyn Iterator<Item = usize>| -> f64 { slots.filter(|&s| s > TOP / 8 && s < TOP / 2).map(|s| look[s]).sum() };
+        let far = sends(!self.calling).count();
+        let even = middle(&mut (2..=TOP).step_by(2)) * far as f64 / (TOP / 2) as f64;
+        // No line is clearer than 90 dB; one with no noise at all is not
+        // to have its looks told apart by what the arithmetic left.
+        (middle(&mut sends(!self.calling)) / even.max(1e-300)).min(1e9)
     }
 
     /// What was found, or nothing if the far end's comb was not heard: a
     /// far end that sends none.
     pub fn found(&self) -> Option<Surveyed> {
         let far: Vec<usize> = sends(!self.calling).collect();
-        let middle = |look: &[f64], slots: &mut dyn Iterator<Item = usize>| -> f64 {
-            slots.filter(|&s| s > TOP / 8 && s < TOP / 2).map(|s| look[s]).sum()
-        };
         // The looks with all of the comb in them and nothing else: a look
         // that the comb started or stopped in, the far end's or the echo
         // of this end's own, has the splash of that in every slot. So the
         // looks are judged by how far the comb stands clear of the even
         // slots, and those near the clearest are the ones kept.
-        let clear: Vec<f64> = self
-            .looks
-            .iter()
-            .map(|look| {
-                let even = middle(look, &mut (2..=TOP).step_by(2)) * far.len() as f64 / (TOP / 2) as f64;
-                middle(look, &mut far.iter().copied()) / even.max(1e-300)
-            })
-            .collect();
+        let clear: Vec<f64> = self.looks.iter().map(|look| self.clearness(look)).collect();
         let clearest = clear.iter().copied().fold(0.0, f64::max);
         let whole: Vec<&Vec<f64>> = self
             .looks
@@ -228,7 +302,41 @@ impl Survey {
     }
 }
 
+/// One period of a comb of `slots`, each of `amplitude`, in Newman's
+/// phases: a comb that does not pile up into a peak.
+fn comb(slots: &[usize], amplitude: f64, length: usize) -> Vec<f64> {
+    let mut period = vec![0.0; length];
+    for (i, &slot) in slots.iter().enumerate() {
+        let phase = PI * (i * i) as f64 / slots.len() as f64;
+        for (n, out) in period.iter_mut().enumerate() {
+            *out += amplitude * (TAU * (slot * n) as f64 / length as f64 + phase).sin();
+        }
+    }
+    period
+}
+
 impl Surveyed {
+    /// What a single carrier of `baud` symbols a second about `carrier`
+    /// hertz would have for signal to noise after an equaliser that
+    /// flattens the line, in decibels, and what it would carry in bits a
+    /// second with a code `gap_db` from the limit.
+    ///
+    /// The equaliser lifts the noise wherever it lifts the signal, so the
+    /// noise that is left is the mean over the band of the noise to the
+    /// signal: one poor slot at an edge costs all the symbols something.
+    pub fn carries(&self, baud: f64, carrier: f64, gap_db: f64) -> (f64, f64) {
+        let (from, to) = (carrier - 0.5 * baud, carrier + 0.5 * baud);
+        let used: Vec<usize> = (0..self.hz.len()).filter(|&i| self.hz[i] + 0.5 * self.each_hz > from && self.hz[i] - 0.5 * self.each_hz < to).collect();
+        if used.is_empty() || from < 0.0 {
+            return (f64::MIN, 0.0);
+        }
+        // The same power in less band than the comb was spread over.
+        let denser = self.each_hz * (SLOTS / 4) as f64 / baud;
+        let upside_down = used.iter().map(|&i| 10f64.powf(-self.snr_db[i] / 10.0)).sum::<f64>() / used.len() as f64;
+        let snr = denser / upside_down;
+        (10.0 * snr.log10(), baud * (1.0 + snr / 10f64.powf(gap_db / 10.0)).log2())
+    }
+
     /// The gain where the line passes most, in decibels: the slot that
     /// nine in ten are below, so that one odd slot is not it.
     pub fn middle_gain_db(&self) -> f64 {
@@ -293,7 +401,7 @@ impl Surveyed {
         let (from, to, room) = self.best();
         let quiet = self.noise_db.iter().copied().fold(f64::MAX, f64::min);
         format!(
-            "the whole line probed: it passes {} to {} within 3 dB and is {:.0} dB down at its best; {:.0} dB of signal              to noise there, and the noise at its least is {:.0} dB below full scale in a hertz; {} to {} could carry              {:.0} bit/s at the most",
+            "the whole line probed: it passes {} to {} within 3 dB and is {:.0} dB down at its best; {:.0} dB of signal to noise there, and the noise at its least is {:.0} dB below full scale in a hertz; {} to {} could carry {:.0} bit/s at the most",
             hertz(low.max(0.0)),
             hertz(high),
             -self.middle_gain_db(),
@@ -418,5 +526,52 @@ mod tests {
         let peak = said.iter().fold(0.0f64, |a, x| a.max(x.abs()));
         assert!((power.sqrt() - 0.2).abs() < 0.002, "level {:.4}", power.sqrt());
         assert!(peak < 0.2 * 2.2, "peak {peak:.3}");
+    }
+
+    #[test]
+    fn each_end_hears_what_the_other_chose() {
+        let fs = 96_000.0;
+        for (says, hears, late) in [(0u8, 7u8, 0.0), (3, 1, 0.6), (5, 5, 0.3)] {
+            let mut caller = Survey::new(true, fs, fs, fs, fs, 0.1, 0.1);
+            let mut host = Survey::new(false, fs, fs, fs, fs, 0.1, 0.1);
+            let mut noise = Noise(9);
+            let wait = (late * fs) as usize;
+            let (mut caller_chose, mut host_chose) = (false, false);
+            for n in 0..(3.0 * fs) as usize {
+                let from_caller = caller.say();
+                let from_host = if n < wait { 0.0 } else { host.say() };
+                // One pair of wires: each hears its own comb as loud as
+                // the other's.
+                caller.hear(0.5 * from_host + 0.5 * from_caller + 1e-4 * noise.gaussian());
+                if n >= wait {
+                    host.hear(0.5 * from_caller + 0.5 * from_host + 1e-4 * noise.gaussian());
+                }
+                if caller.done() && !caller_chose {
+                    assert!(caller.found().is_some());
+                    caller.choose(says);
+                    caller_chose = true;
+                }
+                if host.done() && !host_chose {
+                    assert!(host.found().is_some());
+                    host.choose(hears);
+                    host_chose = true;
+                }
+                // Nobody hears a choice in the whole comb.
+                if !host_chose {
+                    assert_eq!(caller.chosen(), None, "at {n}");
+                }
+            }
+            assert_eq!(caller.chosen(), Some(hears));
+            assert_eq!(host.chosen(), Some(says));
+        }
+    }
+
+    #[test]
+    fn a_carrier_is_worth_less_where_the_line_is_poor_at_an_edge() {
+        let (found, _) = across(96_000.0, 0.5, Some(30_000.0), 1e-5, 0.0, 0.0);
+        let found = found.unwrap();
+        let (narrow, _) = found.carries(32_000.0, 21_000.0, 6.0);
+        let (wide, _) = found.carries(40_000.0, 22_000.0, 6.0);
+        assert!(narrow > wide + 1.0, "{narrow} {wide}");
     }
 }
