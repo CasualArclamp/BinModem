@@ -28,7 +28,7 @@
 use varc::dmt::{self, Plan};
 use varc::echo::Canceller;
 use varc::fit::{Fitted, Unfitted};
-use varc::hello::{Agreed, Caps, FITS, Faster, Half, Hello, Line, NARROW, Slower, Twice, Wanted, Watch};
+use varc::hello::{Agreed, Caps, FITS, Faster, Half, Hello, Line, NARROW, Said, Slower, Twice, Wanted, Watch};
 use datapump::v90::ucode::{self, Law};
 use varc::exact;
 use varc::locked;
@@ -150,6 +150,22 @@ enum Turn {
     Both,
 }
 
+/// How far below its made-for level each end of a call on one pair of wires
+/// sends, in decibels, at the least.
+const TWO_WIRE_TRIM_DB: f64 = 6.0;
+
+/// How long a call that took turns goes with no channel loaded before it
+/// trains again, in seconds, at the least; and the most, since each time
+/// that does not help the wait is doubled. A slow modulation is given as
+/// long as it takes to send this many symbols, if that is longer.
+const UNLOADED: f64 = 25.0;
+const UNLOADED_MOST: f64 = 100.0;
+const UNLOADED_SYMBOLS: f64 = 400_000.0;
+
+/// The least time between one training and the next being asked for, in
+/// seconds.
+const BETWEEN_TRAININGS: f64 = 3.0;
+
 /// How often a call's line is looked over: every five milliseconds.
 const LOOKS_A_SECOND: f64 = 200.0;
 
@@ -251,6 +267,26 @@ pub(crate) struct Call {
     refitted: bool,
     /// What the stream may be compressed with: `varc::squeeze`'s bits.
     squeeze: u8,
+    /// The call began with turns, and so trains again with them.
+    turned: bool,
+    /// How loud the line is with both ends on it, as a power.
+    line_power: f64,
+    /// Why this end wants the line trained again, until it has said so; it
+    /// is saying so now; and the far end has said so.
+    again_wanted: Option<&'static str>,
+    again_saying: Option<&'static str>,
+    again_heard: bool,
+    /// Times the line has been trained again, and when it last was, in
+    /// samples.
+    again: u32,
+    again_at: u64,
+    /// Times the channels had given up a table they could not read, when
+    /// last looked.
+    resets: u64,
+    /// Samples with no channel loaded since any was, or since the last
+    /// training; and how many of those bring the next training, in seconds.
+    unloaded: f64,
+    unloaded_most: f64,
     /// Something worth telling whoever is watching, once.
     notes: Vec<String>,
 }
@@ -316,6 +352,16 @@ impl Call {
             built_at: 0,
             refitted: false,
             squeeze: 0,
+            turned: false,
+            line_power: 0.0,
+            again_wanted: None,
+            again_saying: None,
+            again_heard: false,
+            again: 0,
+            again_at: 0,
+            resets: 0,
+            unloaded: 0.0,
+            unloaded_most: UNLOADED,
             notes: Vec::new(),
         }
     }
@@ -399,7 +445,11 @@ impl Call {
         let Some(agreed) = self.agreed.clone() else { return Ok(()) };
         let calling = self.calling;
         let watch = self.watch.get_or_insert_with(|| Watch::new(calling, fs, fs_out, input.len()));
-        if let Some(asked) = watch.hear(input) {
+        let said = watch.hear(input);
+        if said == Some(Said::Again) {
+            self.again_heard = true;
+        }
+        if let Some(Said::Slowed(asked)) = said {
             let asked = if fit_of(asked).is_some() { asked } else { asked.min(self.slowest()) };
             if asked != self.sends_slowed {
                 self.sends_slowed = asked;
@@ -539,8 +589,13 @@ impl Call {
                     self.echo.clear();
                     self.unechoed = true;
                     self.notes.push("V.ARC: no echo of this end on the line: a wire each way, and no canceller".to_owned());
-                } else if let Some(down) = settle(&mut self.echo) {
-                    self.notes.push(format!("V.ARC: this end's echo learned with the line to itself: {down:.0} dB down"));
+                } else {
+                    if let Some(down) = settle(&mut self.echo) {
+                        self.notes.push(format!("V.ARC: this end's echo learned with the line to itself: {down:.0} dB down"));
+                    }
+                    // And worked out exactly from the end of the turn, which
+                    // small steps do not come near in two seconds.
+                    self.echo.iter_mut().for_each(Canceller::fit);
                 }
                 if self.calling {
                     // The answerer's turn now, once this end's own echo
@@ -991,11 +1046,11 @@ impl Call {
                 // 6 dB down. Found the hard way: each end learned its echo
                 // alone, at full level and cleanly, and the moment the two
                 // spoke together the line clipped.
+                // And stays there at the least: see `trim_at_least`.
                 for channel in &mut station.channels {
-                    channel.trim_db = 6.0;
-                    channel.tx.trim(6.0);
+                    channel.trim_at_least(TWO_WIRE_TRIM_DB);
                 }
-                self.trim_said = 6.0 * station.channels.len() as f64;
+                self.trim_said = TWO_WIRE_TRIM_DB * station.channels.len() as f64;
             }
             self.station = Some(station);
             self.until_look = 0;
@@ -1006,10 +1061,20 @@ impl Call {
             // Only where there was a handshake: without one there is no far
             // end known to be keeping the same turns.
             let turns = agreed.two_wire && self.far.is_some();
+            self.turned = turns;
             self.turn = if turns { Turn::Quiet { waited: 0.0, still: 0.0 } } else { Turn::Both };
             self.muted = turns;
             self.loud = self.spoke;
             self.agreed = Some(agreed);
+        }
+        // The line with this end's own echo taken out of it, where it has
+        // one. The canceller learns in the turns as at any other time.
+        let mut cleaned = std::mem::take(&mut self.cleaned);
+        cleaned.clear();
+        if self.echo.is_empty() {
+            cleaned.extend_from_slice(input);
+        } else {
+            cleaned.extend(self.echo.iter_mut().zip(input).map(|(canceller, &x)| canceller.clean(x)));
         }
         if self.turn != Turn::Both {
             self.take_turns(fs, input);
@@ -1017,45 +1082,67 @@ impl Call {
             // Not while the numbers of the call are the data: they are not
             // sound, and the modes that use them say for themselves when
             // they do not arrive.
-            self.slow_down(fs, fs_out, input)?;
+            let power: f64 = input.iter().map(|x| x * x).sum();
+            self.line_power += (power - self.line_power) / (0.05 * fs);
+            if let Err(why) = self.slow_down(fs, fs_out, &cleaned).and_then(|()| self.train_again()) {
+                self.cleaned = cleaned;
+                return Err(why);
+            }
         }
         if self.unechoed && self.turn == Turn::Both {
-            // The turns are over and this end has no echo. It starts again
-            // as an end on a wire each way: at its full level, and with a
-            // receiver that did not hear the turns.
+            // The turns are over and this end has no echo. It goes on as an
+            // end on a wire each way: at its full level. Its receivers did
+            // not hear the turns, and are as they were made.
             self.unechoed = false;
             if let Some(agreed) = self.agreed.as_mut() {
                 agreed.two_wire = false;
             }
-            self.station = None;
-            self.watch = None;
-            self.deaf = 0;
-            self.unheard = 0.0;
-            self.heard_once = false;
-            self.read_before = 0;
-            self.trim_said = 0.0;
-            return Ok(true);
-        }
-        let station = self.station.as_mut().expect("just built");
-        if self.echo.is_empty() {
-            station.hear(input);
-        } else {
-            self.cleaned.clear();
-            for ((canceller, &x), channel) in self.echo.iter_mut().zip(input).zip(station.channels.iter_mut()) {
-                self.cleaned.push(canceller.clean(x));
-                // The receiver's own stage is told what the echo is of,
-                // and to start again if the echo has moved.
-                channel.rx.echo_under(canceller.under_now());
-            }
-            if self.echo.iter().map(|c| c.moved).sum::<u64>() != self.echo_moved {
-                self.echo_moved = self.echo.iter().map(|c| c.moved).sum();
-                for channel in &mut station.channels {
-                    channel.rx.echo_again();
+            // Only the level a call on one pair of wires starts at is given
+            // back. After that the level is what the far end asked for.
+            for channel in self.station.iter_mut().flat_map(|s| s.channels.iter_mut()) {
+                channel.trim_at_least(0.0);
+                if self.again == 0 {
+                    channel.trim_db = 0.0;
+                    channel.tx.trim(0.0);
                 }
             }
-            station.line(input);
-            station.hear(&self.cleaned);
+            if self.again == 0 {
+                self.trim_said = 0.0;
+            }
+            self.watch = None;
+            self.unheard = 0.0;
         }
+        // Nothing is made of the line during the turns. A receiver that
+        // listened then measured the far end with the line to itself, which
+        // on a good lead is 70 dB, and asked for a table to suit; the far
+        // end took the table up, and with both ends talking nothing of it
+        // could be read. Worse, the answerer said so in its own turn, and
+        // the caller took up a table before the call had begun.
+        let listening = self.turn == Turn::Both;
+        let station = self.station.as_mut().expect("just built");
+        if listening {
+            if !self.echo.is_empty() {
+                for (canceller, channel) in self.echo.iter().zip(station.channels.iter_mut()) {
+                    // The receiver's own stage is told what the echo is of,
+                    // and to start again if the echo has moved.
+                    channel.rx.echo_under(canceller.under_now());
+                }
+                if self.echo.iter().map(|c| c.moved).sum::<u64>() != self.echo_moved {
+                    self.echo_moved = self.echo.iter().map(|c| c.moved).sum();
+                    for channel in &mut station.channels {
+                        channel.rx.echo_again();
+                    }
+                    // An echo somewhere new is an echo not learned, and it
+                    // is learned well only with the line to itself.
+                    if self.turned {
+                        self.again_wanted.get_or_insert("this end's echo moved");
+                    }
+                }
+                station.line(input);
+            }
+            station.hear(&cleaned);
+        }
+        self.cleaned = cleaned;
         self.samples += 1;
         if self.until_look > 0 {
             self.until_look -= 1;
@@ -1063,7 +1150,7 @@ impl Call {
         }
         let every = (fs / LOOKS_A_SECOND) as u32;
         self.until_look = every.saturating_sub(1);
-        if station.channels.iter().any(|c| c.rx.health().locked) {
+        if !listening || station.channels.iter().any(|c| c.rx.health().locked) {
             self.deaf = 0;
         } else {
             self.deaf += u64::from(every.max(1));
@@ -1082,6 +1169,45 @@ impl Call {
             let enough = if canceller.held() { 24.0 } else { 30.0 };
             canceller.hold(health.steady && health.snr_db >= enough && channel.rx.echo_left_db().is_some());
         }
+        // A fit that has been taken up.
+        for canceller in &mut self.echo {
+            if let Some(down) = canceller.take_fit() {
+                self.notes.push(format!("V.ARC: this end's echo worked out exactly from its turn: {down:.0} dB down"));
+                self.echo_said = self.echo_said.max((down / 10.0).floor() * 10.0);
+            }
+        }
+        // A call that took turns and has no channel loaded, for long enough
+        // that the tables are not coming: train again. The wait doubles
+        // each time, so a line that will not load is not spent training.
+        let any_loaded = station.channels.iter().any(|c| c.loaded());
+        // A channel that stopped reading the far end: if the echo moved,
+        // that is what did it, so look for the echo now.
+        let resets: u64 = station.channels.iter().map(|c| c.tally.resets).sum();
+        if resets != self.resets {
+            self.resets = resets;
+            self.echo.iter_mut().for_each(Canceller::look_again);
+        }
+        if listening && self.turned && !self.numbers() {
+            if any_loaded {
+                self.unloaded = 0.0;
+                if self.samples.saturating_sub(self.again_at) as f64 > 30.0 * fs {
+                    self.unloaded_most = UNLOADED;
+                }
+            } else {
+                self.unloaded += f64::from(every.max(1));
+            }
+            let baud = match self.agreed.as_ref() {
+                Some(agreed) => self.baud(agreed.hear_hz, self.hears_slowed).min(self.baud(agreed.send_hz, self.sends_slowed)),
+                None => 0.0,
+            };
+            let slow = if baud > 0.0 { UNLOADED_SYMBOLS / baud } else { 0.0 };
+            if self.unloaded > self.unloaded_most.max(slow) * fs && self.again_wanted.is_none() && self.again_saying.is_none() {
+                self.unloaded = 0.0;
+                self.unloaded_most = (2.0 * self.unloaded_most).min(UNLOADED_MOST);
+                self.again_wanted = Some("no tables agreed");
+            }
+        }
+        let station = self.station.as_mut().expect("just built");
         // The echo, as it goes down: said each time it is 10 dB further.
         if let Some(canceller) = self.echo.first() {
             let down = canceller.down_db();
@@ -1143,6 +1269,123 @@ impl Call {
             }
         }
         Ok(true)
+    }
+
+    /// Train the line again on the same call: tell the far end, and then
+    /// start as the call started, with turns if it started with them.
+    /// Nothing for a call whose numbers are the data.
+    pub fn retrain(&mut self) {
+        if self.greets() && !self.numbers() && self.station.is_some() {
+            self.again_wanted.get_or_insert("asked for");
+        }
+    }
+
+    /// Times the line has been trained again.
+    pub fn retrains(&self) -> u32 {
+        self.again
+    }
+
+    /// One sample of training again: saying so, hearing it said, and
+    /// starting. The far end is told in the handshake's signal, which it
+    /// hears when it reads nothing of the modulation.
+    fn train_again(&mut self) -> Result<(), String> {
+        if self.again_heard {
+            self.again_heard = false;
+            // Not twice for the one asking: it is said three times over.
+            if (self.samples.saturating_sub(self.again_at) as f64) < BETWEEN_TRAININGS * self.fs && self.again > 0 {
+                return Ok(());
+            }
+            self.again_wanted = None;
+            self.again_saying = None;
+            return self.start_again("the far end asked");
+        }
+        if let Some(why) = self.again_saying {
+            if !self.watch.as_ref().is_some_and(Watch::saying) {
+                self.again_saying = None;
+                return self.start_again(why);
+            }
+            return Ok(());
+        }
+        let Some(why) = self.again_wanted else { return Ok(()) };
+        let soon = self.again > 0 && (self.samples.saturating_sub(self.again_at) as f64) < BETWEEN_TRAININGS * self.fs;
+        if let (false, Some(watch)) = (soon, self.watch.as_mut().filter(|watch| !watch.saying())) {
+            watch.tell_again();
+            self.again_wanted = None;
+            self.again_saying = Some(why);
+            self.notes.push(format!("V.ARC: asking the far end to train again ({why})"));
+        }
+        Ok(())
+    }
+
+    /// Start the line again on the same call. Both halves of each channel
+    /// are made new, so nothing measured or agreed is kept; what was written
+    /// and not acknowledged is kept, and sent again. A call that took turns
+    /// takes them again, with new cancellers.
+    fn start_again(&mut self, why: &str) -> Result<(), String> {
+        let Some(agreed) = self.agreed.clone() else { return Ok(()) };
+        let channels = self.station.as_ref().map_or(0, |s| s.channels.len());
+        for c in 0..channels as u8 {
+            let tx = self.sender(&agreed, c, self.sends_slowed)?;
+            let rx = self.receiver(&agreed, c, self.hears_slowed)?;
+            if let Some(channel) = self.station.as_mut().and_then(|s| s.channels.get_mut(usize::from(c))) {
+                channel.start_again(tx, rx);
+            }
+        }
+        if self.turned {
+            if let Some(agreed) = self.agreed.as_mut() {
+                agreed.two_wire = true;
+            }
+            for channel in self.station.iter_mut().flat_map(|s| s.channels.iter_mut()) {
+                channel.trim_at_least(TWO_WIRE_TRIM_DB);
+            }
+            self.echo = (0..channels).map(|_| Canceller::new(self.fs)).collect();
+            self.echo_said = 0.0;
+            self.echo_moved = 0;
+            self.echoed = 0.0;
+            self.unechoed = false;
+            // Quiet is known by how loud the line was with both ends on it.
+            self.spoke = self.line_power;
+            self.loud = self.line_power;
+            self.turn = Turn::Quiet { waited: 0.0, still: 0.0 };
+            self.muted = true;
+        }
+        self.watch = None;
+        self.deaf = 0;
+        self.unloaded = 0.0;
+        self.again += 1;
+        self.again_at = self.samples;
+        self.notes.push(format!("V.ARC: training again ({why})"));
+        Ok(())
+    }
+
+    /// The state of each channel in one line, for a trace of a call: the
+    /// table arriving and its signal to noise, the table going, what has
+    /// been counted, and the echo.
+    pub fn trace(&self) -> String {
+        let mut out = String::new();
+        for (c, channel) in self.station.iter().flat_map(|s| s.channels.iter()).enumerate() {
+            let health = channel.rx.health();
+            let tally = channel.tally;
+            out += &format!(
+                "ch{c} rx id {:?} {:.0} bit/s {} {:.1} dB · tx id {} {:.0} bit/s · asked {:?} · words {} failed {} mended {} lost {} asked {}",
+                channel.rx.id(),
+                channel.rx.rates().1,
+                if health.steady { "steady" } else if health.locked { "training" } else { "hunting" },
+                health.snr_db,
+                channel.tx.id(),
+                channel.tx.rates().1,
+                channel.waiting_for(),
+                tally.words,
+                tally.failed,
+                tally.corrected,
+                tally.lost,
+                tally.proposals,
+            );
+        }
+        for canceller in &self.echo {
+            out += &format!(" · echo {:.1} dB{}", canceller.down_db(), if canceller.fitted() { " fitted" } else { "" });
+        }
+        out
     }
 
     pub fn seconds(&self) -> f64 {

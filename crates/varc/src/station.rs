@@ -281,6 +281,9 @@ pub struct Tally {
     pub corrected: u64,
     /// Tables this end has asked the far end to send with.
     pub proposals: u64,
+    /// Times this end gave up a table it could read nothing with and asked
+    /// for the starting table.
+    pub resets: u64,
 }
 
 /// One line each way: a transmitter, a receiver, and the tables between
@@ -300,6 +303,8 @@ pub struct Channel<T, R> {
     starved_since: Option<u64>,
     /// The far end is to be asked for the starting table until it sends it.
     wants_reset: bool,
+    /// Samples since a whole frame last arrived.
+    silent_for: u64,
     /// When a table was last proposed, so that asking again waits to see
     /// what the last one did.
     proposed_at: u64,
@@ -320,6 +325,8 @@ pub struct Channel<T, R> {
     /// end said it was too loud; and when that last changed.
     pub trim_db: f64,
     trimmed_at: u64,
+    /// The least it is ever trimmed by: see [`Self::trim_at_least`].
+    least_trim_db: f64,
     /// The level is not this end's to change: see [`Self::level_is_fixed`].
     level_fixed: bool,
     /// The far end is to be told the level changed until it has been.
@@ -347,6 +354,7 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
             trouble: 0,
             starved_since: None,
             wants_reset: false,
+            silent_for: 0,
             proposed_at: 0,
             tally: Tally::default(),
             heard: (0.0, 0.0, 0, 0),
@@ -356,6 +364,7 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
             there: None,
             trim_db: 0.0,
             trimmed_at: 0,
+            least_trim_db: 0.0,
             level_fixed: false,
             level_owed: false,
             foreign: Vec::new(),
@@ -373,6 +382,7 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
         self.trouble = 0;
         self.starved_since = None;
         self.wants_reset = false;
+        self.silent_for = 0;
     }
 
     /// Send with another transmitter from here on, at the level this
@@ -381,6 +391,18 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
     pub fn send_with(&mut self, mut tx: T) {
         tx.trim(self.trim_db);
         self.tx = tx;
+    }
+
+    /// Start the channel again with a new transmitter and a new receiver,
+    /// at the level it had. Nothing measured or agreed is kept. Nor are the
+    /// frames in hand: they were made up for a table that carried a
+    /// thousand times what the starting table does, and the tables that the
+    /// line now waits on would wait behind the end of one of them. What they
+    /// held of the stream is sent again by the retransmission.
+    pub fn start_again(&mut self, tx: T, rx: R) {
+        self.send_with(tx);
+        self.listen_with(rx);
+        self.packer.start_again();
     }
 
     /// Whether both directions of this channel are running on tables made
@@ -458,8 +480,14 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
         }
         self.rx.feed(input);
         if let Some(table) = self.rx.proposal() {
-            let mark = self.next_mark;
-            self.next_mark = if mark + 1 >= MARKS { 1 } else { mark + 1 };
+            // Never the mark now arriving. Marks are few and are used
+            // again, and a table offered under the mark in use takes the
+            // place of the table in use: this end then reads with the new
+            // one what the far end still sends with the old, and the far
+            // end, sending under that mark already, ignores the offer.
+            let after = |mark: u8| if mark + 1 >= MARKS { 1 } else { mark + 1 };
+            let mark = if self.rx.id() == Some(self.next_mark) { after(self.next_mark) } else { self.next_mark };
+            self.next_mark = after(mark);
             self.rx.expect(mark, table.clone());
             self.offered = Some((mark, table));
             self.proposed_at = now;
@@ -492,10 +520,31 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
         // choosing means it chose too high. Two seconds between changes of
         // mind, so that the last change has been heard before the next.
         let own = self.offered.as_ref().is_some_and(|(mark, _)| self.rx.id() == Some(*mark));
-        if own && self.starved_since.is_some_and(|since| now - since > fs as u64) {
+        // A far end that is heard says what it hears once a second, so a
+        // channel on which no frame has arrived for this long is not being
+        // read, whatever its codewords say. And with a table that has no
+        // check octets they say nothing: there is no codeword to fail, and
+        // a block of noise seldom looks enough like a frame to fail as one.
+        // A call sat for good on a table of twenty bits a symbol that its
+        // line bore ten of. Nor does the table have to be one this end still
+        // has on offer: a table taken up late, after this end had given it
+        // up, was read by nobody and mended by nothing.
+        self.silent_for += 1;
+        let unread = self.rx.id().is_some_and(|id| id != 0) && self.silent_for > (2.5 * fs) as u64;
+        if unread {
+            self.tally.resets += 1;
+            self.silent_for = 0;
+            self.starved_since = None;
+            self.trouble = 0;
+            self.offered = None;
+            self.wants_reset = true;
+            self.tx.reset();
+            self.rx.remeasure(if own { 3.0 } else { 0.0 });
+        } else if own && self.starved_since.is_some_and(|since| now - since > fs as u64) {
             // A second of nothing readable. The table was far too high, not
             // a little, and the far end may be as deaf as this one: start
             // again from the starting table, both ways.
+            self.tally.resets += 1;
             self.starved_since = None;
             self.trouble = 0;
             self.offered = None;
@@ -510,6 +559,7 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
             self.wants_reset = false;
         }
         while let Some((kind, body)) = self.unpacker.pop() {
+            self.silent_for = 0;
             match kind {
                 TABLE => {
                     if let Some((&mark, rest)) = body.split_first()
@@ -576,6 +626,26 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
         self.level_fixed = fixed;
     }
 
+    /// Send this many decibels below the made-for level at the least,
+    /// whatever room the far end reports; and at that from now, if it was
+    /// sending higher.
+    ///
+    /// For one pair of wires. What the far end hears there is both ends
+    /// together, and what it reports is its own converter. That says
+    /// nothing of this end's: two signals at the level one is made for do
+    /// not fit in one converter, or in one mixer. On a sound card shared by
+    /// two ends each end was told there was room and took back the 6 dB the
+    /// call had started it down by. The two together then reached full scale
+    /// where they were added, a few times a second, for 20 ms to 60 ms at a
+    /// time, and a line good for 68 dB read 25 dB through each of those.
+    pub fn trim_at_least(&mut self, db: f64) {
+        self.least_trim_db = db.max(0.0);
+        if self.trim_db < self.least_trim_db {
+            self.trim_db = self.least_trim_db;
+            self.tx.trim(self.trim_db);
+        }
+    }
+
     fn mind_the_level(&mut self, report: Report, now: u64, fs: f64) {
         if self.level_fixed {
             return;
@@ -595,7 +665,7 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
         } else {
             0.0
         };
-        let trim = (self.trim_db + change).clamp(0.0, MOST_TRIM_DB);
+        let trim = (self.trim_db + change).clamp(self.least_trim_db, MOST_TRIM_DB);
         // Half a decibel is as fine as a report says anything.
         if (trim - self.trim_db).abs() < 0.5 {
             return;

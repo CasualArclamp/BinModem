@@ -69,6 +69,8 @@ const ACK: u8 = 0b0100;
 const NAK: u8 = 0b1000;
 /// Not a V.8 bis message: see [`Watch`].
 const SLOWED: u8 = 0b1110;
+/// Not a V.8 bis message: "train again". See [`Watch::tell_again`].
+const AGAIN: u8 = 0b1101;
 
 /// The selection in an MS when the two ends have no mode in common.
 const NO_MODE: u8 = 0xff;
@@ -212,6 +214,9 @@ enum Message {
     /// Later in a call: the far end listens for the modulation slowed by
     /// two to this power. See [`Watch`].
     Slowed(u8),
+    /// Later in a call: the far end starts the line again, and this end is
+    /// to do the same. See [`Watch::tell_again`].
+    Again,
 }
 
 impl Message {
@@ -224,6 +229,7 @@ impl Message {
             Self::Ack => vec![first(ACK)],
             Self::Nak => vec![first(NAK)],
             Self::Slowed(by) => vec![first(SLOWED), *by],
+            Self::Again => vec![first(AGAIN)],
         }
     }
 
@@ -238,6 +244,7 @@ impl Message {
             (ACK, 0) => Some(Self::Ack),
             (NAK, 0) => Some(Self::Nak),
             (SLOWED, 1) => Some(Self::Slowed(body[0])),
+            (AGAIN, 0) => Some(Self::Again),
             _ => None,
         }
     }
@@ -1052,6 +1059,15 @@ pub struct Watch {
     voice: Voice,
 }
 
+/// What a [`Watch`] heard the far end say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// It listens for the modulation slowed by two to this power.
+    Slowed(u8),
+    /// It starts the line again, and this end is to do the same.
+    Again,
+}
+
 impl std::fmt::Debug for Watch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Watch").field("saying", &self.saying()).finish_non_exhaustive()
@@ -1066,16 +1082,30 @@ impl Watch {
         Self { ears: (0..channels.max(1)).map(|_| Ear::new(fs_in, listens)).collect(), voice: Voice::new(fs_out, carrier) }
     }
 
-    /// A frame as it arrived. What the far end says it is listening for,
-    /// if this frame finished its saying so.
-    pub fn hear(&mut self, input: &[f64]) -> Option<u8> {
-        let mut asked = None;
+    /// A frame as it arrived. What the far end said, if this frame
+    /// finished its saying so.
+    pub fn hear(&mut self, input: &[f64]) -> Option<Said> {
+        let mut said = None;
         for (ear, &x) in self.ears.iter_mut().zip(input) {
-            if let Some(Message::Slowed(by)) = ear.hear(x) {
-                asked = Some(by);
+            match ear.hear(x) {
+                Some(Message::Slowed(by)) => said = Some(Said::Slowed(by)),
+                Some(Message::Again) => said = Some(Said::Again),
+                _ => {}
             }
         }
-        asked
+        said
+    }
+
+    /// Tell the far end that this end starts the line again, and that it is
+    /// to do the same: three times over, as [`Watch::tell`] does.
+    pub fn tell_again(&mut self) {
+        self.voice.bits.clear();
+        self.voice.bits.extend(std::iter::repeat_n(false, 16));
+        self.voice.bits.extend(flags(2));
+        for _ in 0..3 {
+            self.voice.bits.extend(Message::Again.frame());
+            self.voice.bits.extend(flags(1));
+        }
     }
 
     /// Tell the far end this end is listening for the modulation slowed by
@@ -1873,7 +1903,26 @@ mod tests {
         }
         assert!(!deaf.saying());
         assert!(said_for < 48_000, "{said_for} samples");
-        assert!(!heard.is_empty() && heard.iter().all(|&by| by == 2), "{heard:?}");
+        assert!(!heard.is_empty() && heard.iter().all(|&said| said == Said::Slowed(2)), "{heard:?}");
+    }
+
+    #[test]
+    fn an_end_asks_for_the_line_to_be_trained_again() {
+        // As above: said through the far end's modulation, and heard once
+        // for each time it is said.
+        let (mut asks, mut far) = (Watch::new(false, 48_000.0, 48_000.0, 1), Watch::new(true, 48_000.0, 48_000.0, 1));
+        asks.tell_again();
+        let mut seed = 9u64;
+        let mut heard = Vec::new();
+        for _ in 0..(3.0 * 48_000.0) as usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let hiss = 0.18 * (((seed >> 11) as f64 / (1u64 << 53) as f64) - 0.5) * 3.46;
+            let said = asks.say();
+            heard.extend(far.hear(&[0.3 * said + hiss]));
+            assert_eq!(asks.hear(&[hiss + said]), None);
+        }
+        assert!(!asks.saying());
+        assert_eq!(heard, vec![Said::Again; 3]);
     }
 
     #[test]

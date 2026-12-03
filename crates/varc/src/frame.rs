@@ -172,6 +172,15 @@ impl Packer {
         self.urgent.push_back(encode_frame(kind, body));
     }
 
+    /// Forget the ordinary frames that are waiting, and what is left of a
+    /// frame that was part-sent: for a line that is starting again, where
+    /// the far end has forgotten the first part of that frame. Whatever
+    /// sends the ordinary frames has to send them again for itself.
+    pub fn start_again(&mut self) {
+        self.ordinary.clear();
+        self.carried.clear();
+    }
+
     /// Octets waiting in ordinary frames, overheads included.
     pub fn backlog(&self) -> usize {
         self.carried.len() + self.ordinary.iter().map(Vec::len).sum::<usize>()

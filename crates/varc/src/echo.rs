@@ -35,6 +35,17 @@
 //! second, 35 dB in ten and 43 dB in a minute, and it goes on improving, 3 dB
 //! for each doubling, until the step reaches its floor.
 //!
+//! **The fit.** Small steps are the wrong tool when this end has the line to
+//! itself. Its signal does not fill the band evenly, and the stepped rule
+//! learns the faint parts of the band slowly: on a real sound card it had
+//! the echo 28 dB down after two seconds alone. The same two seconds hold
+//! enough to work the filter out exactly, as the least-squares answer to
+//! "which filter turns what was sent into what was heard". On that sound card
+//! the answer leaves the echo 67 dB down. So [`Canceller::fit`] does that
+//! with the last third of a second, on a thread of its own because it is
+//! some hundred million multiplications, and the filter that comes back is
+//! kept as it is: nothing learned with the far end talking is as good.
+//!
 //! It works on samples and knows nothing of what the modulation is.
 
 use dsp::Fft;
@@ -50,6 +61,21 @@ const FURTHEST: f64 = 0.34;
 /// converter there is.
 const SMALLEST_STEP: f64 = 2e-5;
 
+/// How much of the line the fit is worked out from, in seconds, and how long
+/// after it is asked for the answer is taken up. The wait is counted in
+/// samples and the answer is waited for if it is late, so a call runs the
+/// same way however fast the machine is.
+const FIT_SPAN: f64 = 0.3;
+const FIT_WAIT: f64 = 0.25;
+
+/// What is added to the diagonal before the fit is solved, against its mean.
+/// The signal leaves parts of the band empty, and there the answer is free:
+/// this keeps it small where nothing says what it is.
+const FIT_FLOOR: f64 = 1e-6;
+
+/// A fit this good is kept as it is: the filter learns no more.
+const FIT_KEPT_DB: f64 = 35.0;
+
 /// How much the best lag has to stand above the rest before it is believed,
 /// as a ratio of powers.
 const SURE: f64 = 40.0;
@@ -59,10 +85,30 @@ pub struct Canceller {
     taps: Vec<f64>,
     /// What was sent, twice over so that any stretch of it is one slice.
     sent: Vec<f64>,
+    /// What was heard, kept the same way: the sample heard just before the
+    /// sample sent at the same place.
+    heard: Vec<f64>,
     /// Where the next sample sent will go in the first copy.
     at: usize,
-    /// How long the history is: the furthest lag and the filter.
+    /// How long the history is: the furthest lag, the filter, and the
+    /// stretch a fit is worked out from.
     kept: usize,
+    /// The furthest lag, in samples.
+    furthest: usize,
+    /// Samples a fit is worked out from.
+    span: usize,
+    /// A fit being worked out: samples until it is taken up, and where it
+    /// arrives.
+    fitting: Option<(usize, std::sync::mpsc::Receiver<Fit>)>,
+    /// How far down the last fit left the echo over its own stretch, in
+    /// decibels, until somebody has asked.
+    fit_db: Option<f64>,
+    /// The filter is a fit good enough to keep as it is.
+    frozen: bool,
+    /// The lag the echo was last found at, to the sample; and what that was
+    /// when the fit was asked for.
+    lag: Option<usize>,
+    fit_lag: Option<usize>,
     /// Samples between one being sent and its reaching the filter's newest
     /// tap, once that is known.
     delay: Option<usize>,
@@ -101,14 +147,23 @@ impl Canceller {
     pub fn new(fs: f64) -> Self {
         let taps = (SPAN * fs).round() as usize;
         let furthest = (FURTHEST * fs) as usize;
-        let kept = furthest + taps + 1;
+        let span = (FIT_SPAN * fs) as usize;
+        let kept = furthest + taps + 1 + span;
         // Twice the furthest lag, so that half of it lines up at any lag.
         let probe = (2 * furthest).next_power_of_two();
         Self {
             taps: vec![0.0; taps],
             sent: vec![0.0; 2 * kept],
+            heard: vec![0.0; 2 * kept],
             at: 0,
             kept,
+            furthest,
+            span,
+            fitting: None,
+            fit_db: None,
+            frozen: false,
+            lag: None,
+            fit_lag: None,
             delay: None,
             energy: 0.0,
             learned: 0,
@@ -175,6 +230,67 @@ impl Canceller {
         self.learned = self.learned.max(enough);
     }
 
+    /// Work the filter out exactly from the last third of a second, for an
+    /// end that has had the line to itself for that long. The answer is
+    /// taken up a quarter of a second later. Nothing happens if the echo has
+    /// not been found.
+    pub fn fit(&mut self) {
+        let Some(delay) = self.delay else { return };
+        let (taps, span) = (self.taps.len(), self.span);
+        // The newest sample is one before `at` in the second copy.
+        let end = self.at + self.kept;
+        let heard = self.heard[end - span..end].to_vec();
+        // Under the filter when the first of those was heard, to under it
+        // when the last was.
+        let sent = self.sent[end - span - delay - taps..end - delay - 1].to_vec();
+        let now = self.taps.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Fit::solve(&sent, &heard, &now));
+        });
+        let wait = (FIT_WAIT * span as f64 / FIT_SPAN) as usize;
+        self.fitting = Some((wait.max(1), rx));
+        self.fit_lag = self.lag;
+    }
+
+    /// Look for the echo again now, and not when the next look is due: for
+    /// when whatever is behind this has stopped reading the far end, which
+    /// is what an echo that moved does. The answer takes most of a second.
+    pub fn look_again(&mut self) {
+        if self.probe_len >= self.probe_sent.len() {
+            self.probe_len = 0;
+        }
+    }
+
+    /// How far down the fit left the echo, in decibels, once: when a fit
+    /// that was asked for has been taken up.
+    pub fn take_fit(&mut self) -> Option<f64> {
+        self.fit_db.take()
+    }
+
+    /// Whether the filter is a fit that is kept as it is.
+    pub fn fitted(&self) -> bool {
+        self.frozen
+    }
+
+    /// Take up a fit that is due.
+    fn take_up(&mut self) {
+        let Some((left, rx)) = self.fitting.as_mut() else { return };
+        *left -= 1;
+        if *left > 0 {
+            return;
+        }
+        let fit = rx.recv().ok();
+        self.fitting = None;
+        // Not if the echo has moved since: the fit is of the old one.
+        if let Some(fit) = fit.filter(|fit| fit.taps.len() == self.taps.len() && fit.better) {
+            self.taps = fit.taps;
+            self.fit_db = Some(fit.down_db);
+            self.frozen = fit.down_db >= FIT_KEPT_DB;
+            self.settle();
+        }
+    }
+
     /// Whether it has been told to hold still.
     pub fn held(&self) -> bool {
         self.held
@@ -207,6 +323,9 @@ impl Canceller {
         if self.probe_len < self.probe_heard.len() {
             self.probe_heard[self.probe_len] = heard;
         }
+        self.heard[self.at] = heard;
+        self.heard[self.at + self.kept] = heard;
+        self.take_up();
         let Some(range) = self.under() else {
             self.power_in += (heard * heard - self.power_in) / 4096.0;
             self.power_out = self.power_in;
@@ -217,7 +336,7 @@ impl Canceller {
         let left = heard - echo;
         // Only while this end is sending is there anything to learn from,
         // and not while it has been told to hold still.
-        if self.energy > 1e-9 && !self.held {
+        if self.energy > 1e-9 && !self.held && !self.frozen {
             let n = self.taps.len() as f64;
             let step = (n / (self.learned as f64 + n)).max(SMALLEST_STEP);
             let push = step * left / (self.energy + 1e-9);
@@ -295,7 +414,7 @@ impl Canceller {
             hi[k] = -im;
         }
         fft.process(&mut hr, &mut hi);
-        let furthest = self.kept - self.taps.len() - 1;
+        let furthest = self.furthest;
         let (lag, peak) =
             hr[..furthest].iter().map(|c| c * c).enumerate().fold((0, 0.0), |best, (i, p)| if p > best.1 { (i, p) } else { best });
         let mean = hr[..furthest].iter().map(|c| c * c).sum::<f64>() / furthest as f64;
@@ -307,10 +426,14 @@ impl Canceller {
         // after.
         let lead = self.taps.len() / 4;
         let delay = lag.saturating_sub(lead).max(1);
+        // A filter that is a fit learns no more, so it has the echo only
+        // where the echo was to the sample.
+        let slid = self.frozen && self.fit_lag.is_some_and(|was| was != lag);
+        self.lag = Some(lag);
         match self.delay {
             // A sample or two either way is the same echo: the filter has
             // it, wherever under itself it lies.
-            Some(old) if old.abs_diff(delay) <= lead / 2 => {}
+            Some(old) if old.abs_diff(delay) <= lead / 2 && !slid => {}
             was => {
                 if was.is_some() {
                     self.moved += 1;
@@ -319,9 +442,88 @@ impl Canceller {
                 self.taps.fill(0.0);
                 self.learned = 0;
                 self.held = false;
+                self.frozen = false;
+                self.fitting = None;
                 self.since_summed = u32::MAX / 2;
             }
         }
+    }
+}
+
+/// A filter worked out by least squares, and what it does.
+struct Fit {
+    taps: Vec<f64>,
+    /// How far down it takes the echo over the stretch it was fitted to.
+    down_db: f64,
+    /// Whether that is further than the filter in use took it.
+    better: bool,
+}
+
+impl Fit {
+    /// The filter `w` that makes `heard[n]` from `sent[n..n + w.len()]`
+    /// with the least left over, where `sent` is one filter's length longer
+    /// than `heard`, less one. `now` is the filter in use.
+    fn solve(sent: &[f64], heard: &[f64], now: &[f64]) -> Self {
+        let (n, taps) = (heard.len(), now.len());
+        debug_assert_eq!(sent.len(), n + taps - 1);
+        // The filter's samples against each other, summed over the stretch.
+        // The first row is summed; each later entry is the one up and to
+        // the left with a product gone from the start and one come in at
+        // the end.
+        let mut r = vec![0.0; taps * taps];
+        for (j, entry) in r[..taps].iter_mut().enumerate() {
+            *entry = sent[..n].iter().zip(&sent[j..j + n]).map(|(a, b)| a * b).sum();
+        }
+        for i in 1..taps {
+            for j in i..taps {
+                r[i * taps + j] = r[(i - 1) * taps + j - 1] - sent[i - 1] * sent[j - 1] + sent[n + i - 1] * sent[n + j - 1];
+            }
+        }
+        // And against what was heard.
+        let p: Vec<f64> = (0..taps).map(|i| heard.iter().zip(&sent[i..i + n]).map(|(y, x)| y * x).sum()).collect();
+        let mean = (0..taps).map(|i| r[i * taps + i]).sum::<f64>() / taps as f64;
+        let left = |w: &[f64]| -> f64 {
+            heard.iter().enumerate().map(|(k, y)| y - w.iter().zip(&sent[k..k + taps]).map(|(a, b)| a * b).sum::<f64>()).map(|e| e * e).sum()
+        };
+        let before = left(now);
+        let all: f64 = heard.iter().map(|y| y * y).sum();
+        if mean <= 0.0 || all <= 0.0 {
+            return Self { taps: now.to_vec(), down_db: 0.0, better: false };
+        }
+        for i in 0..taps {
+            r[i * taps + i] += FIT_FLOOR * mean;
+        }
+        // Cholesky, in the upper half: r = u' u, a row at a time.
+        for i in 0..taps {
+            for k in 0..i {
+                let f = r[k * taps + i] / r[k * taps + k];
+                if f != 0.0 {
+                    let (above, below) = r.split_at_mut(i * taps);
+                    let from = &above[k * taps + i..k * taps + taps];
+                    for (to, x) in below[i..taps].iter_mut().zip(from) {
+                        *to -= f * x;
+                    }
+                }
+            }
+            if r[i * taps + i] <= 0.0 {
+                return Self { taps: now.to_vec(), down_db: 0.0, better: false };
+            }
+        }
+        // That left u' d u with d on the diagonal of r. Forwards, then back.
+        let mut w = p;
+        for i in 0..taps {
+            for k in 0..i {
+                w[i] -= r[k * taps + i] / r[k * taps + k] * w[k];
+            }
+        }
+        for i in (0..taps).rev() {
+            w[i] /= r[i * taps + i];
+            for k in i + 1..taps {
+                w[i] -= r[i * taps + k] / r[i * taps + i] * w[k];
+            }
+        }
+        let after = left(&w);
+        Self { down_db: 10.0 * (all / after.max(1e-300)).log10(), better: after < before, taps: w }
     }
 }
 
@@ -386,6 +588,52 @@ mod tests {
         let (later, _) = left_over(48_000.0, 3000, 1.0, 30.0);
         assert!(later < soon - 6.0, "{soon:.1} dB after 4 s, {later:.1} dB after 30");
         assert!(later < -36.0, "{later:.1} dB after 30 s");
+    }
+
+    /// What is left of an echo with a tail, of a signal that does not fill
+    /// the band, after two seconds alone on the line: by small steps, and
+    /// then with the fit. In decibels below the echo, over 50 ms.
+    fn alone(fit: bool) -> (f64, Canceller) {
+        let fs = 48_000.0;
+        let delay = 3900;
+        let shape: Vec<f64> = (0..40).map(|i| 0.8 * (-(i as f64) / 6.0).exp() * (0.9 * i as f64).cos()).collect();
+        let mut canceller = Canceller::new(fs);
+        let (mut ours, mut hiss) = (Noise(3), Noise(9));
+        let mut line = std::collections::VecDeque::from(vec![0.0; delay + shape.len()]);
+        // Nothing near nought or near half the rate, as a carrier with its
+        // band about it has nothing there.
+        let mut past = [0.0; 4];
+        let (mut residue, mut echoed) = (0.0, 0.0);
+        let total = (2.4 * fs) as usize;
+        for n in 0..total {
+            let echo: f64 = shape.iter().enumerate().map(|(i, s)| s * line[delay + i]).sum();
+            let out = canceller.clean(echo + 1e-5 * hiss.gaussian());
+            if n + 2400 >= total {
+                residue += out * out;
+                echoed += echo * echo;
+            }
+            past.rotate_right(1);
+            past[0] = 0.1 * ours.gaussian();
+            let sending = past[0] - past[2] + 0.5 * (past[1] - past[3]);
+            canceller.sent(sending);
+            line.pop_back();
+            line.push_front(sending);
+            if fit && n == (2.0 * fs) as usize {
+                canceller.fit();
+            }
+        }
+        (10.0 * (residue / echoed).log10(), canceller)
+    }
+
+    #[test]
+    fn a_fit_takes_out_what_small_steps_leave() {
+        let (stepped, _) = alone(false);
+        let (fitted, mut canceller) = alone(true);
+        assert!(canceller.fitted());
+        let said = canceller.take_fit().expect("a fit was taken up");
+        assert!(said > 60.0, "the fit says {said:.1} dB");
+        assert!(fitted < -60.0, "{fitted:.1} dB left after the fit");
+        assert!(fitted < stepped - 15.0, "{stepped:.1} dB by steps, {fitted:.1} dB fitted");
     }
 
     #[test]

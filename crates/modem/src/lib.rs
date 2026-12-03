@@ -3406,6 +3406,11 @@ impl Modem {
         }
     }
 
+    /// The state of a V.ARC call's channels in one line, for a trace.
+    pub fn varc_trace(&self) -> String {
+        self.varc.as_ref().map_or_else(String::new, varc::Call::trace)
+    }
+
     /// One frame of a V.ARC call: a sample of each channel as the sound
     /// card heard it, at the card's own rate `fs`, and a sample of each to
     /// send. Silence out when there is no V.ARC call.
@@ -4309,6 +4314,12 @@ impl Modem {
     /// modulations fall back to whatever retrain they have. Does nothing
     /// outside data mode.
     pub fn retrain(&mut self) {
+        // A V.ARC call has no pump: it starts its line again, with the
+        // turns that learn each end's echo if it began with them.
+        if let Some(call) = self.varc.as_mut() {
+            call.retrain();
+            return;
+        }
         match self.pump.as_mut() {
             Some(Pump::V34(m)) => {
                 m.retrain();
@@ -4332,6 +4343,9 @@ impl Modem {
     /// One is a line that changed. A handful is a line that cannot hold what
     /// the two ends keep agreeing on, and is worth seeing on the panel.
     pub fn retrains(&self) -> u32 {
+        if let Some(call) = self.varc.as_ref() {
+            return call.retrains();
+        }
         match self.pump.as_ref() {
             Some(Pump::V32(m)) => m.renegotiations() + m.retrains(),
             Some(Pump::V34(m)) => m.renegotiations() + m.retrains(),
