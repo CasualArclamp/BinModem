@@ -228,6 +228,14 @@ fn the_single_carrier_modes_connect_too() {
         in_order(&pair.notes, &["V.8: both ends have V.ARC", "V.ARC: agreed on", "V.ARC: loaded"]);
         let rate = pair.caller.rate().unwrap_or(0);
         assert!(rate > least, "{name}: {rate} bit/s");
+        // The carrier is fitted to what the probe of the whole line found:
+        // a lead that passes everything gets the fastest fit, each way.
+        if carrier == "VARCQ" {
+            in_order(&pair.notes, &["caller: V.ARC: by the probe, 19200 baud", "V.ARC: loaded"]);
+            in_order(&pair.notes, &["host: V.ARC: by the probe, 19200 baud", "V.ARC: loaded"]);
+            assert_eq!(pair.caller.varc_bauds(), (19_200, 19_200));
+            assert_eq!(pair.host.varc_bauds(), (19_200, 19_200));
+        }
         pair.at_host.clear();
         type_at(&mut pair.caller, "the quick brown fox");
         pair.run(1.0);
@@ -1167,8 +1175,8 @@ fn a_baud_a_code_and_a_grid_can_be_chosen_by_hand() {
     assert_eq!(pair.caller.state(), State::Data, "{}", said(&pair.at_caller));
     // What the caller hears is what it asked for: half the baud a 48 kHz
     // line would give it, sixteen points, half of every word checks.
-    assert_eq!(pair.caller.varc_bauds(), (8_000, 16_000));
-    assert_eq!(pair.host.varc_bauds(), (16_000, 8_000));
+    assert_eq!(pair.caller.varc_bauds(), (8_000, 19_200));
+    assert_eq!(pair.host.varc_bauds(), (19_200, 8_000));
     // The grid is whatever the symbol diagram was last given.
     pair.caller.varc_points();
     pair.run(0.5);
@@ -1187,11 +1195,12 @@ fn a_baud_a_code_and_a_grid_can_be_chosen_by_hand() {
     assert_eq!(said(&pair.at_caller), "as asked");
 }
 
-/// The single-carrier modes fill the band of whatever card they are on: a
-/// third of its rate in baud for the carrier, two-thirds for the levels.
+/// The single-carrier modes fill the band of whatever card they are on:
+/// two-thirds of its rate in baud for the levels, and for the carrier the
+/// fastest fit, two-fifths of the rate, on a lead that passes everything.
 #[test]
 fn the_single_carrier_modes_run_at_the_cards_own_rate() {
-    for (carrier, fs, baud) in [("VARCQ", 48_000.0, 16_000), ("VARCP", 48_000.0, 32_000), ("VARCQ", 192_000.0, 64_000)] {
+    for (carrier, fs, baud) in [("VARCQ", 48_000.0, 19_200), ("VARCP", 48_000.0, 32_000), ("VARCQ", 192_000.0, 76_800)] {
         let (mut caller, mut host) = dialled(&format!("AT+MS={carrier}"), &format!("AT+MS={carrier}"));
         through_v8(&mut caller, &mut host);
         let (mut from_caller, mut from_host) = ([0.0], [0.0]);

@@ -28,7 +28,7 @@
 use varc::dmt::{self, Plan};
 use varc::echo::Canceller;
 use varc::fit::{Fitted, Unfitted};
-use varc::hello::{Agreed, Caps, FITS, Faster, Half, Hello, Line, NARROW, Said, Slower, Twice, Wanted, Watch};
+use varc::hello::{Agreed, Caps, FITS, WIDE_FITS, Faster, Half, Hello, Line, NARROW, Said, Slower, Twice, Wanted, Watch};
 use datapump::v90::ucode::{self, Law};
 use varc::exact;
 use varc::locked;
@@ -97,9 +97,47 @@ const SLOWEST: u8 = 3;
 /// fastest first.
 const FIT: u8 = 16;
 
-/// Which fit a speed is, if it is one.
-fn fit_of(speed: u8) -> Option<usize> {
-    speed.checked_sub(FIT).map(usize::from).filter(|fit| *fit < FITS.len())
+/// From this on it is a fit of the carrier to a wide line, by its place
+/// in [`WIDE_FITS`].
+const WIDE: u8 = 32;
+
+/// Which fit a speed is, if it is one: its baud and its carrier as shares
+/// of the line's rate, and its excess bandwidth.
+fn fit_of(speed: u8) -> Option<(f64, f64, f64)> {
+    if speed >= WIDE {
+        return WIDE_FITS.get(usize::from(speed - WIDE)).copied();
+    }
+    speed.checked_sub(FIT).and_then(|fit| FITS.get(usize::from(fit)).copied())
+}
+
+/// How long an end goes on saying which fit it chose after it has heard
+/// the far end's choice, and how long it waits to hear one, in seconds.
+const CHOICE_HELD: f64 = 0.4;
+const CHOICE_WAIT: f64 = 1.5;
+
+/// The gap from the limit that the fits are compared with, in decibels.
+const CHOICE_GAP_DB: f64 = 6.0;
+
+/// The fit of a single carrier that carries most on the line a survey
+/// found, at `hz` samples a second: one more than its place in
+/// [`WIDE_FITS`], or nought for the carrier as it is built; its baud; and
+/// the signal to noise the survey gives it.
+fn fit_for(found: &Surveyed, hz: f64) -> (u8, f64, f64) {
+    let built = (1.0 / 3.0, BUILT_CARRIER, 0.0);
+    let mut best = (0, 0.0, 0.0, 0.0);
+    for (i, &(baud, carrier, _)) in std::iter::once(&built).chain(WIDE_FITS.iter()).enumerate() {
+        let (snr, carries) = found.carries(baud * hz, carrier * hz, CHOICE_GAP_DB);
+        if carries > best.3 {
+            best = (i as u8, baud * hz, snr, carries);
+        }
+    }
+    (best.0, best.1, best.2)
+}
+
+/// The speed to try after one that was not heard: the next fit of its
+/// kind, and after the last of them the carrier as it is built.
+fn fit_after(speed: u8) -> u8 {
+    if fit_of(speed + 1).is_some() { speed + 1 } else { 0 }
 }
 
 /// How many times slowed a speed is.
@@ -110,6 +148,9 @@ fn times(speed: u8) -> u32 {
 /// The rate the single-carrier modes are built for. They are then run at
 /// whatever rate the line has, sample for sample: see [`Call::sender`].
 const BUILT_FOR: f64 = 48_000.0;
+
+/// The carrier of V.ARC/QAM as it is built, as a share of the line's rate.
+const BUILT_CARRIER: f64 = 10_500.0 / BUILT_FOR;
 
 /// How long a receiver that has never heard the far end waits before it asks
 /// for the modulation slower, in seconds, by how slowed it is already. A
@@ -247,6 +288,13 @@ pub(crate) struct Call {
     /// straight after the handshake, and what it found.
     survey: Option<Survey>,
     surveyed: Option<Surveyed>,
+    /// Since this end said which fit of a single carrier it chose from
+    /// its survey, and since it heard the far end's, in samples.
+    choosing: Option<(u64, Option<u64>)>,
+    /// The fits the two ends chose from their surveys: what this end is
+    /// to send with, and what it asked for. One more than a place in
+    /// [`WIDE_FITS`]; nought for the carrier as it is built.
+    wide: Option<(u8, u8)>,
     samples: u64,
     /// Samples since any channel last heard the far end.
     deaf: u64,
@@ -347,6 +395,8 @@ impl Call {
             far: None,
             survey: None,
             surveyed: None,
+            choosing: None,
+            wide: None,
             samples: 0,
             deaf: 0,
             first_loaded: None,
@@ -501,8 +551,7 @@ impl Call {
             // From a fit, the next narrower fit, and after the last of them
             // the carrier as it is built; from there, by halves.
             let slowed = match fit_of(self.hears_slowed) {
-                Some(fit) if fit + 1 < FITS.len() => self.hears_slowed + 1,
-                Some(_) => 0,
+                Some(_) => fit_after(self.hears_slowed),
                 None => (self.hears_slowed + 1).min(self.slowest()),
             };
             if slowed != self.hears_slowed {
@@ -743,7 +792,7 @@ impl Call {
             // was chosen, with its carrier in the middle of the line's
             // band, and brought to the line's rate. See `varc::fit`.
             VarcMode::Qam if fit_of(slowed).is_some() => {
-                let (baud, carrier, rolloff) = FITS[fit_of(slowed).unwrap_or(0)];
+                let (baud, carrier, rolloff) = fit_of(slowed).unwrap_or(FITS[0]);
                 let shape = Shape::fitted(sc::BAUD * carrier / baud, rolloff).coloured(colour);
                 Box::new(Fitted::new(Box::new(sc::Tx::new(shape)), BUILT_FOR, 3.0 * baud * fs, fs))
             }
@@ -778,7 +827,7 @@ impl Call {
                 if agreed.hear_times * slow > 1 { Box::new(Slower::slowed(rx, agreed.hear_times * slow, slow)) } else { rx }
             }
             VarcMode::Qam if fit_of(slowed).is_some() => {
-                let (baud, carrier, rolloff) = FITS[fit_of(slowed).unwrap_or(0)];
+                let (baud, carrier, rolloff) = fit_of(slowed).unwrap_or(FITS[0]);
                 let shape = Shape::fitted(sc::BAUD * carrier / baud, rolloff).coloured(colour);
                 Box::new(Unfitted::new(Box::new(sc::Rx::new(shape)), BUILT_FOR, 3.0 * baud * fs, fs))
             }
@@ -818,7 +867,7 @@ impl Call {
     /// slowed by two to the `slowed`; nought for the other modes.
     fn baud(&self, hz: f64, slowed: u8) -> f64 {
         if let (VarcMode::Qam, Some(fit)) = (self.mode, fit_of(slowed)) {
-            return FITS[fit].0 * hz;
+            return fit.0 * hz;
         }
         let fastest = match self.mode {
             // A level in each sample of the call.
@@ -875,6 +924,11 @@ impl Call {
         if self.mode == VarcMode::Qam && self.station.is_none() && !self.refitted {
             self.sends_slowed = if agreed.send_fit > 0 { FIT + agreed.send_fit - 1 } else { 0 };
             self.hears_slowed = if agreed.hear_fit > 0 { FIT + agreed.hear_fit - 1 } else { 0 };
+            // On a wide line, what each end chose from its survey.
+            if let Some((sends, hears)) = self.wide {
+                self.sends_slowed = if sends > 0 { WIDE + sends - 1 } else { 0 };
+                self.hears_slowed = if hears > 0 { WIDE + hears - 1 } else { 0 };
+            }
             self.refitted = true;
         }
         if let Some(slowed) = self.slowed_for(agreed.send_hz, agreed.send_baud, narrow) {
@@ -1062,12 +1116,53 @@ impl Call {
             if !survey.done() {
                 return Ok(self.samples.is_multiple_of((fs / LOOKS_A_SECOND).max(1.0) as u64));
             }
-            self.surveyed = survey.found();
-            self.survey = None;
-            self.notes.push(match self.surveyed.as_ref() {
-                Some(found) => format!("V.ARC: {}", found.told()),
-                None => "V.ARC: the far end sent no probe of the whole line".to_owned(),
-            });
+            let hz = self.agreed.as_ref().map_or(fs, |agreed| agreed.hear_hz);
+            let single = self.agreed.as_ref().is_some_and(|agreed| agreed.wanted == Wanted::Qam);
+            match self.choosing {
+                None => {
+                    self.surveyed = survey.found();
+                    self.notes.push(match self.surveyed.as_ref() {
+                        Some(found) => format!("V.ARC: {}", found.told()),
+                        None => "V.ARC: the far end sent no probe of the whole line".to_owned(),
+                    });
+                    // A single carrier is fitted to what was found: this
+                    // end says which fit it wants to hear, in its comb.
+                    if let (true, Some(found)) = (single, self.surveyed.as_ref()) {
+                        let (fit, baud, snr) = fit_for(found, hz);
+                        self.notes.push(format!(
+                            "V.ARC: by the probe, {baud:.0} baud is what this end hears most with ({snr:.0} dB); asking for it"
+                        ));
+                        survey.choose(fit);
+                        self.choosing = Some((self.samples, None));
+                        return Ok(true);
+                    }
+                    self.survey = None;
+                }
+                Some((since, heard)) => {
+                    let heard = heard.or_else(|| survey.chosen().map(|_| self.samples));
+                    self.choosing = Some((since, heard));
+                    // Go on saying it for a while after the far end's
+                    // choice is heard: it began later than this end, or
+                    // earlier, and has to hear this one too.
+                    let over = heard.is_some_and(|at| (self.samples - at) as f64 > CHOICE_HELD * fs);
+                    let late = (self.samples - since) as f64 > CHOICE_WAIT * fs;
+                    if !over && !late {
+                        return Ok(self.samples.is_multiple_of((fs / LOOKS_A_SECOND).max(1.0) as u64));
+                    }
+                    let mine = self.surveyed.as_ref().map_or(0, |found| fit_for(found, hz).0);
+                    self.wide = Some(match survey.chosen() {
+                        Some(theirs) if usize::from(theirs) <= WIDE_FITS.len() => (theirs, mine),
+                        // A far end that says nothing, or something this
+                        // build does not know: the carrier as it is built,
+                        // both ways.
+                        _ => {
+                            self.notes.push("V.ARC: the far end chose no baud; the carrier as it is built".to_owned());
+                            (0, 0)
+                        }
+                    });
+                    self.survey = None;
+                }
+            }
         }
         if self.station.is_none() {
             let agreed = match self.agreed.clone() {
@@ -1496,7 +1591,7 @@ impl Call {
             return hello.stage();
         }
         if self.survey.is_some() {
-            return "V.ARC: probing the whole line";
+            return if self.choosing.is_some() { "V.ARC: choosing the baud" } else { "V.ARC: probing the whole line" };
         }
         match self.turn {
             Turn::Quiet { .. } => return "V.ARC: waiting for the line to go quiet",

@@ -1185,8 +1185,8 @@ receiver then says "the far end sent no probe of the whole line", and the
 call continues.
 
 The result is a line in the transcript, and `Modem::varc_survey` gives the
-gain, the noise and the signal to noise at each tone. The call does not
-use the result yet. The selection of the symbol rate is the next step.
+gain, the noise and the signal to noise at each tone. V.ARC/QAM selects
+its baud from the result. See the section on the baud of a wide line.
 
 Measured on the Realtek lead at 192 kHz, two `varc-link --modem` ends:
 
@@ -1258,6 +1258,76 @@ The use in the call:
 On the Realtek lead at 192 kHz the rate goes from 1 264 000 bit/s to
 1 309 750 bit/s each way at 68.3 dB. In 60 s, 7.0 million octets arrive
 each way and none is incorrect.
+
+
+### The baud of a wide line comes from the probe
+
+V.ARC/QAM as it is built has a baud of one third of the sample rate and an
+excess bandwidth of 0.2. At 192 kHz that is 64 000 baud between 3.6 kHz
+and 80.4 kHz. The probe shows that the lead passes 0 Hz to 88 kHz. The
+call now uses that result.
+
+The fits for a wide line (`hello::WIDE_FITS`), as shares of the sample
+rate:
+
+| Baud at 192 kHz | Carrier | Excess bandwidth | Band |
+|---|---|---|---|
+| 76 800 | 43.0 kHz | 0.07 | 1.9 kHz to 84.1 kHz |
+| 72 000 | 41.4 kHz | 0.1 | 1.8 kHz to 81.0 kHz |
+| 64 000 (as built) | 42.0 kHz | 0.2 | 3.6 kHz to 80.4 kHz |
+
+The modulation does not change. It runs at three times the baud, and the
+resampler of `fit.rs` brings it to the rate of the line, as on a call at
+8 kHz.
+
+How an end chooses:
+
+- For each fit, the end calculates the signal to noise after an equaliser
+  that makes the line flat (`Surveyed::carries`). The noise that stays is
+  the mean of the noise to signal across the band. Thus one poor slot at
+  an edge has a cost for all symbols.
+- The end takes the fit with the highest baud times bits in a symbol, at a
+  gap of 6 dB.
+
+How an end tells the other:
+
+- The handshake is complete at this time, thus the comb of the probe
+  carries the choice.
+- After its probe, each end sends only each eighth tone of its comb. The
+  choice is the number of the first tone, 0 to 7. 0 is the carrier as it
+  is built.
+- An end reads the choice when 90% of the power in the slots of the far
+  end is in one eighth, in three looks in sequence.
+- An end continues for 0.4 s after it reads the choice of the far end.
+  It waits 1.5 s at most. With no choice from the far end, the two
+  directions use the carrier as it is built.
+- An end now also waits for six clear looks at the comb of the far end, to
+  2 s at most. One end starts as much as 0.8 s before the other.
+- Each direction has its own fit. A retrain keeps the fits.
+
+What the lead showed, each fit forced at the two ends:
+
+| Baud | Band | Figure | Rate each way |
+|---|---|---|---|
+| 64 000 | 3.6 kHz to 80.4 kHz | 68.3 dB | 1 310 000 bit/s |
+| 72 000 | 1.8 kHz to 81.0 kHz | 67.2 dB | 1 450 000 bit/s |
+| 76 800 | 1.9 kHz to 84.1 kHz | 65.8 dB | 1 516 000 bit/s |
+| 76 800 | 0.9 kHz to 83.1 kHz | 61.9 dB | 1 418 000 bit/s |
+| 78 000 | 2.6 kHz to 84.5 kHz | 64.4 dB | 1 497 000 bit/s |
+| 80 000 | 2.0 kHz to 86.0 kHz | 61.0 dB | 1 438 000 bit/s |
+| 82 286 | 0.8 kHz to 87.2 kHz | 55.3 dB | 1 350 000 bit/s |
+
+- The figure decreases quickly when the band goes below 1.9 kHz or above
+  85 kHz. The noise there is not the cause: a recording shows only 5 dB
+  more noise at 1 kHz than at 5 kHz.
+- The probable cause is the filters of the sound cards at the two edges.
+  Their effect is longer than the equaliser. The probe does not see it:
+  for 82 286 baud it gave 65 dB.
+- Thus the list has no fit below one hundredth of the rate or above 0.44
+  of it. This limit comes from one lead only.
+
+With the selection, the lead runs at 1 510 000 bit/s each way at 65.9 dB.
+In 60 s, 7.9 million octets arrive each way and none is incorrect.
 
 ## Modulation and coding
 
