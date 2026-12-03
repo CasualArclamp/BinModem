@@ -36,6 +36,7 @@ use varc::octets;
 use varc::link::{Receiver, Report, Sender};
 use varc::sc::{self, Shape};
 use varc::station::Station;
+use varc::survey::{Survey, Surveyed};
 
 use crate::Role;
 
@@ -242,6 +243,10 @@ pub(crate) struct Call {
     hello: Option<Hello>,
     agreed: Option<Agreed>,
     far: Option<Caps>,
+    /// The survey of the whole of a wide line, while it is being made
+    /// straight after the handshake, and what it found.
+    survey: Option<Survey>,
+    surveyed: Option<Surveyed>,
     samples: u64,
     /// Samples since any channel last heard the far end.
     deaf: u64,
@@ -340,6 +345,8 @@ impl Call {
             hello: None,
             agreed: None,
             far: None,
+            survey: None,
+            surveyed: None,
             samples: 0,
             deaf: 0,
             first_loaded: None,
@@ -427,6 +434,12 @@ impl Call {
     }
 
     /// What there is to tell about the call since this was last asked.
+    /// What the survey of the whole line found, on a call between two
+    /// sound cards on a wide line whose far end sent its comb.
+    pub fn surveyed(&self) -> Option<&Surveyed> {
+        self.surveyed.as_ref()
+    }
+
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
     }
@@ -907,7 +920,8 @@ impl Call {
                     output.fill(0.0);
                 }
             }
-            (None, None) => output.fill(0.0),
+            // The survey's comb, between the handshake and the modulation.
+            (None, None) => output.fill(self.survey.as_mut().map_or(0.0, Survey::say)),
         }
         for (canceller, &sample) in self.echo.iter_mut().zip(output.iter()) {
             canceller.sent(sample);
@@ -969,6 +983,7 @@ impl Call {
             self.station = None;
             self.hello = None;
             self.agreed = None;
+            self.survey = None;
             self.fs = fs;
             self.fs_out = fs_out;
         }
@@ -1026,7 +1041,33 @@ impl Call {
             ));
             said.extend(agreed.notes.iter().map(|note| format!("V.ARC: {note}")));
             self.notes.push(said.join("\n"));
+            // Two sound cards on a wide line: the handshake was in the
+            // voice band and has said nothing of the rest. Each end now
+            // sends a comb over all of its band and measures the other's.
+            let wide = self.line() == Line::Sound
+                && theirs.is_some_and(|theirs| theirs.line == Line::Sound)
+                && agreed.hear_hz > NARROW
+                && agreed.send_hz > NARROW;
+            if wide {
+                // On one pair of wires both combs are in one converter,
+                // as both modulations will be.
+                let level = varc::sc::LEVEL * if agreed.two_wire { 10f64.powf(-TWO_WIRE_TRIM_DB / 20.0) } else { 1.0 };
+                self.survey = Some(Survey::new(self.calling, fs, agreed.hear_hz, fs_out, agreed.send_hz, level, level));
+            }
             self.agreed = Some(agreed);
+        }
+        if let Some(survey) = self.survey.as_mut() {
+            survey.hear(input.iter().sum::<f64>() / input.len().max(1) as f64);
+            self.samples += 1;
+            if !survey.done() {
+                return Ok(self.samples.is_multiple_of((fs / LOOKS_A_SECOND).max(1.0) as u64));
+            }
+            self.surveyed = survey.found();
+            self.survey = None;
+            self.notes.push(match self.surveyed.as_ref() {
+                Some(found) => format!("V.ARC: {}", found.told()),
+                None => "V.ARC: the far end sent no probe of the whole line".to_owned(),
+            });
         }
         if self.station.is_none() {
             let agreed = match self.agreed.clone() {
@@ -1453,6 +1494,9 @@ impl Call {
     pub fn phase(&self) -> &'static str {
         if let Some(hello) = self.hello.as_ref() {
             return hello.stage();
+        }
+        if self.survey.is_some() {
+            return "V.ARC: probing the whole line";
         }
         match self.turn {
             Turn::Quiet { .. } => return "V.ARC: waiting for the line to go quiet",

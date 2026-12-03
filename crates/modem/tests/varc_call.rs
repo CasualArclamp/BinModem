@@ -963,6 +963,15 @@ fn on_one_pair_of_wires_each_end_takes_its_own_echo_out() {
     // Each end had the line to itself first and said how that went.
     let told = caller.take_line_notes().join("\n") + &host.take_line_notes().join("\n");
     assert_eq!(told.matches("learned with the line to itself").count(), 2, "{told}");
+    // And before that, each looked at the whole of the line, which the
+    // handshake in the voice band had not: the far end 6 dB down, and
+    // nothing in the way to the top of the band.
+    assert_eq!(told.matches("the whole line probed").count(), 2, "{told}");
+    for end in [&caller, &host] {
+        let found = end.varc_survey().expect("a survey");
+        assert!((found.middle_gain_db() + 6.0).abs() < 0.5, "{:.1} dB", found.middle_gain_db());
+        assert!(found.band(3.0).1 > 22_000.0, "to {:.0} Hz", found.band(3.0).1);
+    }
     eprintln!("two-wire: {rate} bit/s, echo {:.1} dB down", echo[0].0);
 }
 

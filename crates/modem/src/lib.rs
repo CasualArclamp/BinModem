@@ -3406,6 +3406,12 @@ impl Modem {
         }
     }
 
+    /// What a V.ARC call's survey of the whole of a wide line found: the
+    /// gain, the noise and the signal to noise at each of its tones.
+    pub fn varc_survey(&self) -> Option<&::varc::survey::Surveyed> {
+        self.varc.as_ref().and_then(varc::Call::surveyed)
+    }
+
     /// The state of a V.ARC call's channels in one line, for a trace.
     pub fn varc_trace(&self) -> String {
         self.varc.as_ref().map_or_else(String::new, varc::Call::trace)
