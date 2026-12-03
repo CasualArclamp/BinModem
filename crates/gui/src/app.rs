@@ -639,9 +639,9 @@ struct Calm {
     /// Where the strongest bin was last said to be.
     peak_hz: f64,
     hz_per_bin: f64,
-    /// The receiver's signal to noise and how far it misses by, as the
-    /// call card's bar shows them: averaged a little, so the bar does not
-    /// flicker with each symbol.
+    /// The receiver's signal to noise, averaged over five seconds, and how
+    /// far it misses by, as the call card's bar shows them: averaged a
+    /// little, so the bar does not flicker with each symbol.
     snr_db: Option<f32>,
     reception: Option<f64>,
 }
@@ -653,6 +653,14 @@ impl Calm {
     /// The same for the call card's bar, which has to keep up with a call
     /// going bad: a small amount of averaging only.
     const BAR_SECONDS: f32 = 0.4;
+
+    /// The same for the signal to noise that is shown as a number: a
+    /// figure to read, which a line's own bumps move by a decibel or two
+    /// several times a second. A change of more than [`Self::SNR_JUMP_DB`]
+    /// is taken at once, so that a call that starts, trains again or goes
+    /// bad does not take five seconds to say so.
+    const SNR_SECONDS: f32 = 5.0;
+    const SNR_JUMP_DB: f32 = 6.0;
 
     /// Take a frame in; what the averaged spectrum says of itself.
     fn update(&mut self, f: &Frame, dt: f32) -> Option<scopes::Measured> {
@@ -667,8 +675,11 @@ impl Calm {
         follow(&mut self.level_db, f.rx_level_db, fresh);
         // A reading that comes or goes starts again from the new one.
         let bar = 1.0 - (-dt / Self::BAR_SECONDS).exp();
+        let slow = 1.0 - (-dt / Self::SNR_SECONDS).exp();
         self.snr_db = match (self.snr_db, f.snr_db) {
-            (Some(was), Some(now)) if now.is_finite() && was.is_finite() => Some(was + (now - was) * bar),
+            (Some(was), Some(now)) if now.is_finite() && was.is_finite() && (now - was).abs() <= Self::SNR_JUMP_DB => {
+                Some(was + (now - was) * slow)
+            }
             (_, now) => now,
         };
         self.reception = match (self.reception, f.reception) {
@@ -6180,7 +6191,7 @@ the page comes as packets, with no line signal".into());
                             if q >= 50 { theme::good() } else { theme::warn() }
                         }
                         _ if f.snr_db.is_some() => {
-                            let db = f.snr_db.unwrap_or(0.0);
+                            let db = self.calm.snr_db.or(f.snr_db).unwrap_or(0.0);
                             text.push_str(&format!(" · error {db:.1} dB down"));
                             if db >= 12.0 { theme::good() } else { theme::warn() }
                         }
