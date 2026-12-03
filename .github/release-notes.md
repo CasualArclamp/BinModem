@@ -50,6 +50,10 @@ Version 6.3.0 makes V.ARC/QAM faster on a wide line, and keeps the single-carrie
 
 - The "after EC" switch of the waterfall, the spectrum and the line scope now works on a V.ARC call on one pair of wires. It shows the line with the echo of this end removed.
 
+### The window: a steady signal to noise figure
+
+- The signal to noise figure of the call card is now an average over 5 s. A change of more than 6 dB shows immediately.
+
 ### Tests
 
 Two ends on the Realtek lead at 192 kHz for 60 s, 0 octets incorrect in each run:
