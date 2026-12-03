@@ -155,7 +155,7 @@ fn describe(name: &str, end: &End) -> String {
 }
 
 /// A call to oneself through a whole modem, as the window would place it.
-fn through_the_modem(audio: &Wide, mode: &str, dial: &str, seconds: f64) -> ExitCode {
+fn through_the_modem(audio: &Wide, mode: &str, dial: &str, seconds: f64, trials: Trials) -> ExitCode {
     let carrier = match mode {
         "dmt" => "VARC",
         "qam" => "VARCQ",
@@ -184,6 +184,10 @@ fn through_the_modem(audio: &Wide, mode: &str, dial: &str, seconds: f64) -> Exit
     let mut reported = Instant::now();
     let (mut peak, mut longest) = (0.0f32, Duration::ZERO);
     let mut turn = Instant::now();
+    let (mut retrain_at, mut skip_at) = (trials.retrain_at, trials.skip_at);
+    let trace = std::env::var("VARC_TRACE").is_ok();
+    let mut traced = Instant::now();
+    let mut dump = std::env::var("VARC_DUMP").ok().and_then(|path| std::fs::File::create(path).ok()).map(std::io::BufWriter::new);
     while started.elapsed().as_secs_f64() < seconds {
         heard.clear();
         audio.receive(&mut heard);
@@ -205,6 +209,12 @@ fn through_the_modem(audio: &Wide, mode: &str, dial: &str, seconds: f64) -> Exit
                 modem.wide_hear(fs, f64::from(audio.output_rate), &[f64::from(frame[0]), f64::from(frame[1])]);
             } else {
                 modem.wide_step(fs, &[f64::from(frame[0]), f64::from(frame[1])], &mut out);
+                if let Some(file) = dump.as_mut() {
+                    use std::io::Write;
+                    let _ = file.write_all(&frame[0].to_le_bytes());
+                    let _ = file.write_all(&frame[1].to_le_bytes());
+                    let _ = file.write_all(&(out[0] as f32).to_le_bytes());
+                }
                 send.push(out[0] as f32);
                 send.push(out[1] as f32);
             }
@@ -216,6 +226,20 @@ fn through_the_modem(audio: &Wide, mode: &str, dial: &str, seconds: f64) -> Exit
                 send.push(out[0] as f32);
                 send.push(out[1] as f32);
             }
+        }
+        // A trial of what a sound card that ran dry does: five milliseconds
+        // that were to be sent are not, and everything after them reaches
+        // the line that much sooner than this end believes.
+        if skip_at.is_some_and(|at| started.elapsed().as_secs_f64() >= at) {
+            skip_at = None;
+            let gone = (2 * audio.output_rate as usize / 200).min(send.len());
+            send.drain(..gone);
+            println!("{:6.2}s  ** {} frames to send were dropped, as a sound card that ran dry would", started.elapsed().as_secs_f64(), gone / 2);
+        }
+        if retrain_at.is_some_and(|at| started.elapsed().as_secs_f64() >= at) {
+            retrain_at = None;
+            modem.retrain();
+            println!("{:6.2}s  ** asked to train again", started.elapsed().as_secs_f64());
         }
         audio.transmit(&send);
         for note in modem.take_line_notes() {
@@ -252,6 +276,10 @@ fn through_the_modem(audio: &Wide, mode: &str, dial: &str, seconds: f64) -> Exit
             println!("{:6.2}s  the call ended", started.elapsed().as_secs_f64());
             break;
         }
+        if trace && traced.elapsed() >= Duration::from_millis(250) {
+            traced = Instant::now();
+            println!("{:6.2}s  :: {}", started.elapsed().as_secs_f64(), modem.varc_trace());
+        }
         if reported.elapsed() >= Duration::from_secs(1) {
             let span = reported.elapsed().as_secs_f64();
             reported = Instant::now();
@@ -276,9 +304,19 @@ fn through_the_modem(audio: &Wide, mode: &str, dial: &str, seconds: f64) -> Exit
     if arrived > 0 && wrong == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
+/// Things done to a call through the modem part of the way in, to see it
+/// get over them.
+#[derive(Clone, Copy, Default)]
+struct Trials {
+    /// Ask for the line to be trained again, this many seconds in.
+    retrain_at: Option<f64>,
+    /// Drop 5 ms of what is sent, once, this many seconds in.
+    skip_at: Option<f64>,
+}
+
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: varc-link --list\n       varc-link --in NAME --out NAME (--loop | --oneway | --modem) [--mode dmt|qam|pcm] [--seconds N] [--level RMS] [--gap DB] [--csv FILE]"
+        "usage: varc-link --list\n       varc-link --in NAME --out NAME (--loop | --oneway | --modem) [--mode dmt|qam|pcm] [--seconds N] [--level RMS] [--gap DB] [--csv FILE]\n       with --modem: [--dial ATA|ATD1|ATDLOOP] [--retrain-at SECONDS] [--skip-at SECONDS]"
     );
     ExitCode::from(2)
 }
@@ -294,6 +332,7 @@ fn main() -> ExitCode {
     let mut level = None;
     let mut gap = None;
     let mut csv = None;
+    let mut trials = Trials::default();
     let mut mode = String::from("dmt");
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -326,13 +365,15 @@ fn main() -> ExitCode {
                 Some(name) => mode = name,
                 None => return usage(),
             },
-            "--seconds" | "--level" | "--gap" => {
+            "--seconds" | "--level" | "--gap" | "--retrain-at" | "--skip-at" => {
                 let Some(number) = value().and_then(|v| v.parse::<f64>().ok()) else {
                     return usage();
                 };
                 match arg.as_str() {
                     "--seconds" => seconds = number,
                     "--level" => level = Some(number),
+                    "--retrain-at" => trials.retrain_at = Some(number),
+                    "--skip-at" => trials.skip_at = Some(number),
                     _ => gap = Some(number),
                 }
             }
@@ -362,7 +403,7 @@ fn main() -> ExitCode {
         }
     };
     if as_modem {
-        return through_the_modem(&audio, &mode, &dial, seconds);
+        return through_the_modem(&audio, &mode, &dial, seconds, trials);
     }
     let oneway = oneway.unwrap_or(false);
     println!(

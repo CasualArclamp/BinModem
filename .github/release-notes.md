@@ -11,34 +11,38 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.2.4
+## What's new in 6.2.5
 
-Version 6.2.4 shows what the far end said it is, and the symbol rate of a V.34 call, on the mode card of the scopes tab (PR 151).
+Version 6.2.5 makes a V.ARC call on one pair of wires connect on a real sound card lead, and lets a V.ARC call train its line again.
 
-### The far end on the mode card
+### V.ARC: the echo canceller
 
-A modem sends no name in the handshake. The new lines come from what it does send. They show for each modulation that starts with V.8.
+Two BinModem windows on one lead (Speakers to Line In, 192 kHz) did not connect. They stayed at "exchanging tables".
 
-- **far end:** the modulations of its V.8 menu, K56flex from its V.8 bis list, the protocol and the line.
-- **far JM** (or **far CM** when BinModem answers): the octets of that menu as they were on the line.
-- **far maker:** the T.35 country code and the provider code of its V.8 bis non-standard block, when it sends one.
-- **far guess:** who made the far end, with the reason. It is a deduction from what only one maker does: V.ARC is BinModem, x2 and HST are U.S. Robotics, the K56flex block is a Rockwell or Lucent design, and the digital half of V.90 is an access server. No line shows when nothing points at a maker.
-- **far SIP:** on a SIP line, the name of the SIP software that answered (the `Server` or `User-Agent` header). This is frequently a gateway, not the modem. The transcript has the same name.
+- Each end now solves an exact fit of its echo at the end of its turn. The echo goes 62 dB down. It was 28 dB down.
+- A receiver does not measure the far end while the far end has the line to itself.
+- An end on one pair of wires stays 6 dB below its full level. Two signals at full level hit the limit of the Windows mixer.
+- A receiver that cannot read the table in use goes back to the starting table after 2.5 s.
 
-The panel of the far modem has the first four as rows too.
+### V.ARC: retrain
 
-### V.34: the symbol rate on the mode card
-
-The head of the mode card now shows the symbol rate of a V.34 call, for example **3200 Bd**, as it does for the other modulations. Phase 2 selects this rate for each call.
+- The **Retrain** button works on a V.ARC call. The call starts its line again in approximately 6 s and loses no data.
+- The call does the same by itself when its echo moves (a sound underrun does this), or when no table is agreed for 25 s.
+- The far end must be 6.2.5 or later to follow a retrain.
 
 ### Tests
 
-- Live V.92 call to Netstalgia Online: far JM `C1 65 13 10 2A 47 8D`, far maker T.35 B5 provider 00 94, far guess "an access server with K56flex", far SIP nsdiald.
-- Live V.34 call to a bulletin board on a telephone line: far JM `C1 45 13 10 2A 0D 07`, and the SIP name of the gateway of the carrier.
+Two ends on the Realtek lead at 192 kHz, 0 octets incorrect in each run:
+
+- V.ARC/QAM: 1 166 000 bit/s each way, connection at 14 s. V.ARC/PCM: 976 000 bit/s. V.ARC/DMT: 1 180 000 bit/s.
+- A retrain on request: full rate again after 6 s.
+- 5 ms of sound output lost: the call finds the moved echo in 2.4 s, and has full rate again after 9 s (19 s for DMT).
 
 ### Not tested
 
-- The lines on an incoming call.
-- The guess rules for V.ARC, HST, x2 and a K56flex caller on a live call.
+- The Retrain button in the window on a live V.ARC call. The same function is tested from `varc-link`.
+- A lead between two machines.
 
-The [6.2.3 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.2.3) lists the earlier changes.
+[docs/design/v-arc.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/design/v-arc.md) has the detail.
+
+The [6.2.4 release](https://github.com/CasualArclamp/BinModem/releases/tag/v6.2.4) lists the earlier changes.

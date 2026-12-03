@@ -6455,7 +6455,8 @@ the page comes as packets, with no line signal".into());
         // on a call that is up. And a retrain by hand beside them. V.34's is
         // the full one (11.5), back through phase 2; the button is there only
         // on a V.34 call that is up, since that is the only place a retrain
-        // means anything.
+        // means anything. A V.ARC call has one too: it starts its line again,
+        // with the turns that learn each end's echo if it began with them.
         if let Source::Live(session) = &self.source {
             let v90 = f.modulation == "V.90";
             let v92 = f.modulation == "V.92";
@@ -6487,13 +6488,19 @@ the page comes as packets, with no line signal".into());
                         session.choose_v34_symbol_rate(rate);
                     }
                 }
+                let varc = f.modulation.starts_with("V.ARC");
                 if ui
-                    .add_enabled(connected && f.modulation == "V.34", egui::Button::new("Retrain"))
-                    .on_hover_text(
+                    .add_enabled(connected && (f.modulation == "V.34" || varc), egui::Button::new("Retrain"))
+                    .on_hover_text(if varc {
+                        "V.ARC: tell the far end, and start the line again on the same \
+                         call. On one pair of wires each end learns its echo again with \
+                         the line to itself, which takes about 5 s. The call also does \
+                         this by itself when its echo moves, as after a sound underrun"
+                    } else {
                         "V.34 11.5: send the retrain tone and go back through \
                          phase 2, measuring the line again and training on \
-                         what it will carry now -- on the same call",
-                    )
+                         what it will carry now -- on the same call"
+                    })
                     .clicked()
                 {
                     session.retrain();

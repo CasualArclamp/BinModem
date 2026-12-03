@@ -1033,6 +1033,60 @@ echo as the canceller has learned it.
 |---|---|
 | ![](../images/v-arc/scopes-two-wire.png) | ![](../images/v-arc/scopes-lead.png) |
 
+### The real lead: an exact fit, and a way back
+
+Two ends on one machine used the Realtek lead (Speakers to Line In) at
+192 kHz. The two ends share the mixer of Windows, thus each hears its own
+signal 81.4 ms later, 7 dB down. The call did not connect in 100 s. One end
+stayed on a table of 20 bits with no check octets, and the other end stayed
+on the starting table. Four faults caused this.
+
+| Fault | What the call does now |
+|---|---|
+| The small steps of the canceller left the echo 28 dB down after the turn of 2 s. The line is linear: an exact fit of the same 768 taps gives 67 dB. | At the end of its turn each end solves the least-squares fit of the last 0.3 s (`Canceller::fit`, `Fit::solve`). A thread does the work. The canceller keeps the answer still while the echo stays where it is. |
+| A receiver measured the far end while the far end had the line to itself. It read 73 dB and asked for a table that it could not read when both ends sent. | The station does not hear the line during the turns. It measures the far end only when both ends send. |
+| An end that saw room at the converter went back to its full level. Two signals at full level hit the limit of the mixer, and bursts of noise came out. | An end on one pair of wires stays 6 dB down or more (`trim_at_least`). |
+| A receiver on a table that it could not read had no way to say so. | A receiver that reads no whole frame for 2.5 s on a table that is not the starting table goes back to the starting table and measures again (`Tally::resets`). |
+
+A table mark was also used again while the far end still sent with it. The
+next mark now skips the mark that arrives.
+
+**The line is trained again on the same call.** The call starts its line
+again in three conditions (`Call::start_again`):
+
+- The delay search finds this end's echo at a different delay. A sound
+  underrun does this: 5 ms of lost output moved the echo from 81.4 ms to
+  76.4 ms.
+- No table is agreed for 25 s (100 s at most between two such trainings).
+- The user asks: the Retrain button in the window, or `Modem::retrain`.
+
+An end that starts again tells the far end with the message `AGAIN` (code
+`1101`) in the voice of the handshake, 300 bit/s under the modulation. The
+far end then starts again also. Each end makes new transmitters, receivers
+and cancellers and takes its turn again. The link layer keeps its state,
+thus no octet is lost or sent twice. A build before 6.2.5 does not know
+`AGAIN` and does not start again.
+
+Measured on the lead, two `varc-link --modem` ends, 192 kHz:
+
+| | Before | Now |
+|---|---|---|
+| Echo after the turn | 27 to 28 dB down | 62 to 63 dB down |
+| QAM | no connection in 100 s | connects at 14 s, 1 166 000 bit/s each way, 66 to 67.5 dB, 5.4 million octets each way in 45 s, 0 incorrect |
+| PCM | | 976 000 bit/s each way, 0 incorrect |
+| Multicarrier | | connects at 22 s, 1 180 000 bit/s each way, 0 incorrect |
+| Retrain on request at 25 s | not possible | full rate again after 6 s |
+| 5 ms of output lost | no recovery | found in 2.4 s; full rate again after 9 s (QAM, PCM) or 19 s (multicarrier) |
+
+`varc-link` has two flags for these tests: `--retrain-at S` asks for a
+retrain after S seconds, and `--skip-at S` drops 5 ms of output one time.
+`VARC_TRACE=1` prints the state of the call each 250 ms. `VARC_DUMP=<file>`
+writes what the end heard and sent.
+
+Not done: the figure of the receiver decreases by approximately 2 dB in one
+minute, and 1.5% of the words on the largest table fail. The link sends
+those words again. A lead between two machines is not tested.
+
 ## Modulation and coding
 
 There is no list of modes to pick from. The receiver measures the line and
