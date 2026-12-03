@@ -42,6 +42,7 @@ use crate::frame::Layout;
 use crate::interp::{Interp, bessel_i0};
 use crate::link::{Arrived, Bin, Health, POINTS_KEPT, Receiver, Sender, Table};
 use crate::map::{BitReader, BitWriter, MAX_BITS, pam_level, pam_slice, qam_point, qam_slice};
+use crate::cells::{self, Cells};
 use crate::trellis::{self, Grid, Near};
 
 /// Symbols a second.
@@ -150,6 +151,21 @@ fn coded_gap_db(rate: Option<f64>) -> Option<f64> {
     }
 }
 
+/// The same for the low-density code of [`crate::ldpc`], which is used
+/// with no Reed-Solomon code over it: a block that it does not read it
+/// knows it has not read. It reads every block of two hundred at 2.2 dB
+/// from the limit (`cells::tests::what_the_code_wants_of_a_line`), and
+/// this is that and the same two decibels in hand.
+const LDPC_GAP_DB: f64 = 4.2;
+
+/// The fewest bits a frame of the low-density code is asked to carry:
+/// thirteen a symbol. Below that a block of it is a long time on a slow
+/// line, and the trellis code is what a narrow line has always had.
+const LDPC_LEAST: u16 = 104;
+
+/// Groups in a block of the low-density code: one codeword.
+const LDPC_GROUPS: usize = cells::BLOCK / GROUP;
+
 /// Which single-carrier mode, at what sample rate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
@@ -227,11 +243,27 @@ impl Shape {
     /// grid. Such a table has two entries: whole bits a symbol, and
     /// eighths of a bit over.
     pub fn coded(&self, table: &Table) -> Option<u16> {
-        if self.real || table.bits.len() < 2 {
+        if self.real || table.bits.len() != 2 {
             return None;
         }
         let frame = 8 * u16::from(table.bits[0]) + u16::from(table.bits[1] & 7);
         Some(frame.clamp(trellis::LEAST, trellis::MOST))
+    }
+
+    /// The same where `table` is one for the low-density code of
+    /// [`crate::ldpc`]: a third entry says so.
+    pub fn ldpc(&self, table: &Table) -> Option<u16> {
+        if self.real || table.bits.len() != 3 || table.bits[2] != 1 {
+            return None;
+        }
+        let frame = 8 * u16::from(table.bits[0]) + u16::from(table.bits[1] & 7);
+        Some(frame.clamp(cells::LEAST, cells::MOST))
+    }
+
+    /// The table for the low-density code at `frame` data bits to eight
+    /// symbols.
+    pub fn ldpc_table(frame: u16, parity: u8) -> Table {
+        Table { parity, bits: vec![(frame / 8) as u8, (frame % 8) as u8, 1] }
     }
 
     /// The table for the trellis code at `frame` data bits to eight
@@ -243,13 +275,13 @@ impl Shape {
     /// What a table carries, in eighths of a bit a symbol: for telling
     /// whether one table asks more of a line than another.
     fn weight(&self, table: &Table) -> u16 {
-        self.coded(table).unwrap_or(8 * u16::from(self.bits_of(table)))
+        self.coded(table).or(self.ldpc(table)).unwrap_or(8 * u16::from(self.bits_of(table)))
     }
 
     /// Bits a group carries with `table`, before what a coded block's last
     /// symbols give up.
     fn table_group_bits(&self, table: &Table) -> usize {
-        match self.coded(table) {
+        match self.coded(table).or(self.ldpc(table)) {
             Some(frame) => GROUP / trellis::FRAME * usize::from(frame),
             None => self.group_bits(self.bits_of(table)),
         }
@@ -257,6 +289,9 @@ impl Shape {
 
     /// Bits a block carries with `table`.
     fn block_bits(&self, table: &Table) -> usize {
+        if let Some(frame) = self.ldpc(table) {
+            return Cells::block_bits(frame);
+        }
         match self.coded(table) {
             Some(frame) => Grid::block_bits(frame, self.block(table) * GROUP),
             None => self.block(table) * self.group_bits(self.bits_of(table)),
@@ -277,6 +312,9 @@ impl Shape {
 
     /// Groups in each block sent with `table`.
     fn block(&self, table: &Table) -> usize {
+        if self.ldpc(table).is_some() {
+            return LDPC_GROUPS;
+        }
         let per = self.table_group_bits(table);
         let mut groups = 1;
         while groups < GROUPS && groups * per / 8 < BLOCK_OCTETS {
@@ -385,8 +423,10 @@ pub struct Tx {
     /// Data symbols made and waiting their turn: a polarity block's worth,
     /// or a whole block of the trellis code.
     queue: VecDeque<Complex>,
-    /// The grid of the table in use, where it is one for the trellis code.
+    /// The grid of the table in use, where it is one for the trellis code,
+    /// or for the low-density code.
     grid: Option<Grid>,
+    cells: Option<Cells>,
     /// The running sum of every level sent, which the polarity holds down.
     sum: f64,
     /// The symbols under the pulse, newest first.
@@ -424,6 +464,7 @@ impl Tx {
             wanting: false,
             queue: VecDeque::new(),
             grid: None,
+            cells: None,
             sum: 0.0,
             recent: VecDeque::from(vec![Complex::ZERO; 2 * HALF_SPAN]),
             phase: 0,
@@ -475,6 +516,8 @@ impl Tx {
             if self.queue.is_empty() {
                 if bits == 0 {
                     self.queue.push_back(Complex::ZERO);
+                } else if let Some(cells) = self.cells.as_ref() {
+                    self.queue.extend(cells.encode(&mut self.reader));
                 } else if let Some(grid) = self.grid.as_ref() {
                     // A block is coded whole, and the queue runs out
                     // exactly where a block begins.
@@ -498,6 +541,7 @@ impl Tx {
             if let Some((id, table)) = self.next.take() {
                 self.id = id;
                 self.grid = self.shape.coded(&table).map(Grid::new);
+                self.cells = self.shape.ldpc(&table).map(Cells::new);
                 self.table = table;
                 self.queue.clear();
             }
@@ -550,9 +594,10 @@ impl Sender for Tx {
     fn adopt(&mut self, id: u8, mut table: Table) {
         let least = if self.shape.real { 1 } else { 2 };
         let bits = self.shape.bits_of(&table).max(least);
-        table.bits = match self.shape.coded(&table) {
-            Some(frame) => Shape::coded_table(frame, table.parity).bits,
-            None => vec![bits],
+        table.bits = match (self.shape.coded(&table), self.shape.ldpc(&table)) {
+            (_, Some(frame)) => Shape::ldpc_table(frame, table.parity).bits,
+            (Some(frame), _) => Shape::coded_table(frame, table.parity).bits,
+            _ => vec![bits],
         };
         self.next = Some((id & 3, table));
     }
@@ -644,6 +689,10 @@ pub struct Rx {
     /// the block is decoded whole when it has all arrived.
     grid: Option<Grid>,
     heard_block: Vec<[Near; 8]>,
+    /// The same for the low-density code: its grid, and each symbol of
+    /// the block as it arrived.
+    cells: Option<Cells>,
+    heard_cells: Vec<Complex>,
     groups_in: usize,
     arrived: VecDeque<Arrived>,
 
@@ -725,7 +774,9 @@ impl Rx {
             writer: BitWriter::default(),
             block: Vec::with_capacity(DC_BLOCK),
             grid: None,
+            cells: None,
             heard_block: Vec::new(),
+            heard_cells: Vec::new(),
             groups_in: 0,
             arrived: VecDeque::new(),
             noise: 1.0,
@@ -823,6 +874,16 @@ impl Rx {
                     tables.push((true, table));
                 }
             }
+            // And with the low-density code, on a line good for enough
+            // bits that a block of it is soon over, and with no code over
+            // it.
+            if let (false, None, true) = (self.shape.real, self.fixed.0, rate.is_some_and(|rate| rate > 0.995)) {
+                let gap = 10f64.powf((LDPC_GAP_DB + extra) / 10.0);
+                let frame = (8.0 * (1.0 + snr / gap).log2()).floor().min(f64::from(cells::MOST)) as u16;
+                if frame >= LDPC_LEAST {
+                    tables.push((true, Shape::ldpc_table(frame, 0)));
+                }
+            }
             for (fits, table) in tables {
                 let net = self.shape.net(&table);
                 // A code the line bears beats one it does not, whatever
@@ -918,6 +979,7 @@ impl Rx {
         self.noise = 1.0;
         self.block.clear();
         self.heard_block.clear();
+        self.heard_cells.clear();
         self.groups_in = 0;
         self.writer = BitWriter::default();
     }
@@ -988,20 +1050,30 @@ impl Rx {
         {
             self.grid = Some(Grid::new(frame));
             self.heard_block.clear();
+            self.heard_cells.clear();
         }
         let coded = frame.and(self.grid.as_ref());
+        // Or on the low-density code's.
+        let frame = if in_sync { None } else { table.as_ref().and_then(|t| self.shape.ldpc(t)) };
+        if let Some(frame) = frame
+            && self.cells.as_ref().is_none_or(|cells| cells.frame_bits() != frame)
+        {
+            self.cells = Some(Cells::new(frame));
+            self.heard_cells.clear();
+        }
+        let celled = frame.and(self.cells.as_ref());
 
         // The diagram shows the data. The sync word is on the smallest grid
         // whatever the data is on, so it is shown only until there is data.
-        if let Some(grid) = coded {
+        if let Some((size, reach)) = coded.map(|g| (g.size(), g.reach())).or(celled.map(|c| (c.size(), c.reach()))) {
             // As many bits as say how many points there are, near enough.
-            let shown = (grid.size() as f64).log2().round() as u8;
+            let shown = (size as f64).log2().round() as u8;
             if shown != self.shown {
                 self.shown = shown;
                 self.points.clear();
             }
             if self.points.len() < POINTS_KEPT {
-                self.points.push((seen.re / grid.reach(), seen.im / grid.reach()));
+                self.points.push((seen.re / reach, seen.im / reach));
             }
         } else if bits > 0 && (!in_sync || table.is_none()) {
             if bits != self.shown {
@@ -1031,6 +1103,7 @@ impl Rx {
                     let (near, point) = grid.nearest(seen);
                     (0, point, Some(near))
                 }
+                None if celled.is_some() => (0, celled.map_or(seen, |cells| cells.nearest(seen)), None),
                 None => {
                     let (value, point) = self.shape.slice(seen, bits);
                     (value, point, None)
@@ -1057,7 +1130,7 @@ impl Rx {
             }
             if self.stage == Stage::Training && self.trained >= SETTLE {
                 self.measured += e2;
-            } else if steady && !faded && near.is_none() {
+            } else if steady && !faded && near.is_none() && celled.is_none() {
                 // Not on the trellis code's grid, where one point in
                 // thirty is taken for its neighbour and the distance to the
                 // nearest says less than there is: there the noise is
@@ -1093,6 +1166,8 @@ impl Rx {
             }
             if let Some(near) = near {
                 self.heard_block.push(near);
+            } else if celled.is_some() {
+                self.heard_cells.push(seen);
             } else if !in_sync {
                 self.data(value, bits);
             }
@@ -1169,10 +1244,25 @@ impl Rx {
             }
             self.heard_block.clear();
         }
+        // A block of the low-density code. One it could not read is
+        // handed on as all holes: every codeword over it fails, or with
+        // none, every frame in it.
+        let mut unread = false;
+        if let (Some(cells), Some(_)) = (self.cells.as_ref(), table.and_then(|t| self.shape.ldpc(t))) {
+            if self.heard_cells.len() == cells::BLOCK {
+                let (off, read) = cells.decode(&self.heard_cells, self.noise, &mut self.writer);
+                unread = !read;
+                if self.stage == Stage::Steady {
+                    self.noise += (off - self.noise) * (cells::BLOCK as f64 / 8192.0).min(1.0);
+                }
+            }
+            self.heard_cells.clear();
+        }
         match table.and_then(|t| self.shape.layout(t)) {
             Some(layout) => {
                 let line = self.writer.finish(layout.capacity());
-                self.arrived.push_back(Arrived::Octets { line, layout, erased: None });
+                let erased = unread.then(|| vec![true; layout.capacity()]);
+                self.arrived.push_back(Arrived::Octets { line, layout, erased });
             }
             None => {
                 self.writer = BitWriter::default();
@@ -1184,6 +1274,7 @@ impl Rx {
     fn end_of_sync(&mut self) {
         self.block.clear();
         self.heard_block.clear();
+        self.heard_cells.clear();
         self.groups_in = 0;
         self.writer = BitWriter::default();
         if !self.whole_sync {
@@ -1672,8 +1763,10 @@ mod tests {
             let bits = pair.a.channels[0].tx.table().bits[0];
             let expect = ((1.0 + 10f64.powf((at_slicer - GAP_DB) / 10.0)).log2()).floor() as u8;
             let b = &pair.b.channels[0];
+            // That is what a bare grid would carry. A code carries one
+            // more, or two.
             assert!(
-                bits.abs_diff(expect) <= 1,
+                bits >= expect.saturating_sub(1) && bits <= expect + 2,
                 "{bits} bits at {snr} dB {ppm} ppm, expected {expect}: {:?}, clipped {}, losses {}, got {}",
                 b.tally,
                 pair.a.channels[0].tx.clipped,
@@ -1715,6 +1808,33 @@ mod tests {
         // that it reads wrong is sent again; but only the odd one.
         let tally = pair.b.channels[0].tally;
         assert!(tally.failed * 50 < tally.words, "{tally:?}");
+    }
+
+    /// A line as good as a sound card lead: the receiver asks for the
+    /// low-density code, which carries three-quarters of a bit a symbol
+    /// more than the trellis code would, and the stream arrives whole.
+    #[test]
+    fn a_line_at_66_db_gets_the_low_density_code() {
+        let shape = Shape::qam(48_000.0).unwrap();
+        let mut pair = Pair::new(shape.clone(), 64.2, 0.0, 0.0);
+        let (to_b, to_a) = (stream(5, 900_000), stream(6, 300_000));
+        pair.a.write(&to_b);
+        pair.b.write(&to_a);
+        pair.run(40.0);
+        let rx = &pair.b.channels[0].rx;
+        assert!((rx.snr_db() - 66.0).abs() < 1.0, "measured {:.1} dB", rx.snr_db());
+        let table = pair.a.channels[0].tx.table().clone();
+        let frame = shape.ldpc(&table).expect("a table for the low-density code");
+        // 66 dB less 4.2 is 20.5 bits a symbol.
+        assert!((160..=166).contains(&frame), "{frame} bits to eight symbols");
+        assert_eq!(shape.coded(&table), None);
+        // What the trellis code would have been asked for.
+        let trellis = Shape::coded_table(158, 0);
+        assert!(shape.net(&table) > 1.025 * shape.net(&trellis), "{} against {}", shape.net(&table), shape.net(&trellis));
+        assert!(pair.at_b == to_b, "{} of {} octets", pair.at_b.len(), to_b.len());
+        assert!(pair.at_a == to_a);
+        let tally = pair.b.channels[0].tally;
+        assert!(tally.failed * 100 < tally.words, "{tally:?}");
     }
 
     /// A table for the trellis code says how many bits a frame of eight

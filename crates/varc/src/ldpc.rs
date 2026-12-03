@@ -199,7 +199,7 @@ impl Code {
         let mut total = sure.to_vec();
         // What each check last told each of its bits.
         let mut told: Vec<Vec<f32>> = self.rows.iter().map(|row| vec![0.0; row.len() * SIDE]).collect();
-        let mut asked = vec![0.0f32; COLUMNS];
+        let mut asked = [0.0f32; COLUMNS];
         for _ in 0..TURNS {
             for (row, told) in self.rows.iter().zip(&mut told) {
                 let width = row.len();

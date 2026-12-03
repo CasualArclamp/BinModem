@@ -1201,6 +1201,64 @@ Measured on the Realtek lead at 192 kHz, two `varc-link --modem` ends:
 V.ARC/QAM uses 77 kHz of this band and gets 68 dB. The comb has few tones,
 thus it shows less distortion than a full signal does.
 
+
+### The low-density code on a good line
+
+The trellis code is 4.5 dB from the limit of the line. A long code is
+nearer. On a line good for 13 bits or more in each symbol, V.ARC/QAM now
+uses a low-density parity-check code (`ldpc.rs`) on its own grid
+(`cells.rs`).
+
+The code:
+
+- A codeword has 7936 bits, and 6696 of them are data. The rate is 27/32.
+- The check matrix has 5 rows and 32 columns of circulants of size 248.
+  It is our own matrix, made from a seed. The search permits no cycle of
+  length 4 and keeps the cycles of length 6 few.
+- The parity part has the staircase form of IEEE 802.11n, thus the sender
+  calculates the parity directly.
+- The receiver uses layered min-sum, with a scale of 0.8 and 40 turns at
+  most. At Eb/N0 3.6 dB no codeword in 400 failed.
+
+The grid:
+
+- The code protects only 4 bits of each symbol, as in 10GBASE-T
+  (IEEE 802.3an). Two Gray bits on each axis tell a point from its
+  neighbours.
+- The other bits select a cell of 16 points. Cells are 4 steps apart,
+  thus these bits need no code.
+- The shell mapper of V.34 shapes the cells, in frames of 8 symbols. Above
+  80 such bits in a frame, each listed cell becomes a tile of 4, 16 or 64
+  cells.
+- A block is 1984 symbols, which is one codeword and 8 groups.
+- The receiver calculates how sure each coded bit is, reads the codeword,
+  and then takes the nearest point of the known kind.
+
+Measured in `cells::tests::what_the_code_wants_of_a_line`, as decibels
+above the limit where no block of 200 failed:
+
+| Bits in each symbol | Low-density code | Trellis code |
+|---|---|---|
+| 8 | 2.6 dB | 4.5 dB |
+| 10, 15, 20 | 2.2 dB | 4.5 dB |
+
+At 6 bits the code needs 4 dB, thus a narrow line keeps the trellis code.
+
+The use in the call:
+
+- The receiver adds the low-density table as one more candidate and keeps
+  the table with the highest net rate. The gap for it is 4.2 dB: the
+  2.2 dB above and 2 dB in hand.
+- The table has no Reed-Solomon code over it. The decoder knows when it
+  did not read a block. The link then sees each frame of that block as
+  lost and asks for it again.
+- A table for this code has three entries: the bits of a frame divided by
+  8, the remainder, and 1. A build before this one cannot read it.
+
+On the Realtek lead at 192 kHz the rate goes from 1 264 000 bit/s to
+1 309 750 bit/s each way at 68.3 dB. In 60 s, 7.0 million octets arrive
+each way and none is incorrect.
+
 ## Modulation and coding
 
 There is no list of modes to pick from. The receiver measures the line and
