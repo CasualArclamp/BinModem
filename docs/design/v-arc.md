@@ -1083,9 +1083,76 @@ retrain after S seconds, and `--skip-at S` drops 5 ms of output one time.
 `VARC_TRACE=1` prints the state of the call each 250 ms. `VARC_DUMP=<file>`
 writes what the end heard and sent.
 
-Not done: the figure of the receiver decreases by approximately 2 dB in one
-minute, and 1.5% of the words on the largest table fail. The link sends
-those words again. A lead between two machines is not tested.
+A lead between two machines is not tested.
+
+### Wide lines: the round grid, and a clock that stays still
+
+Version 6.3.0 makes three changes to the single-carrier modes. The first is
+for V.ARC/QAM only.
+
+**The trellis code and the shell mapper on all lines.** The coded grid
+stopped at 12.5 bits for each symbol, because each point was in a list
+that was sorted by energy. A line of 67 dB carries 20 bits, and that grid
+has 2.6 million points. Thus the lead used a square grid with no trellis
+code.
+
+- Above 100 bits for each frame of eight symbols, each point of the listed
+  grid becomes a tile of 4, 16, 64 or more points of its own subset
+  (`Grid::tiled` in `trellis.rs`).
+- Two more bits for each symbol select the point in the tile, for each time
+  the tile is divided in four.
+- The rings of the shell mapper are then rings of tiles. The trellis code
+  and the shell mapper do not change.
+- The largest grid is 24.5 bits for each symbol (`trellis::MOST` is 196).
+- In white noise the wide grids read as the listed grids do: no block
+  incorrect in 1000 at 4.5 dB above the limit of Shannon, at 15, 18 and
+  20 bits (`what_the_code_wants_of_a_line`).
+
+A build before 6.3.0 cannot read a table above 12.5 bits. The two ends must
+have the same version for V.ARC/QAM on a wide line.
+
+**The sample clock does not slide.** On the lead, the figure of the receiver
+decreased from 67 dB to 64 dB in one minute, and 1.5% of the words failed.
+The recording of the line showed no such decrease. The cause was in the
+timing loop.
+
+- The loop that brings the clocks together left the rate 0.14 parts in a
+  million incorrect. The two ends were on one sound card, thus the correct
+  value was zero.
+- The steady loop is very slow by design, and it needed minutes to find
+  this error. In that time the sync words came 0.3 samples late.
+- Now the lateness of each sync word is put on a straight line
+  (`Rx::slope` in `sc.rs`). The first line uses 16 words, and each
+  subsequent line uses two times as many, to 256.
+- The slope of the line comes off the rate in one step. The sample instant
+  does not move, thus the equaliser sees no step.
+
+This applies to V.ARC/QAM and V.ARC/PCM on each type of line.
+
+**A step down only when it pays.** A receiver asked for a lower table when
+three blocks near together had a failed word. On a fast line a block has
+many words, thus one failed word in 100 was sufficient. A step down is
+0.5 bit for each symbol, which is 3% of the rate. Now the receiver also
+counts the words: it steps down only if one word or more in 25 failed
+(`FAILED_ONE_IN` in `station.rs`).
+
+Measured on the lead, two `varc-link --modem` ends, 192 kHz, 60 s:
+
+| | 6.2.5 | 6.3.0 |
+|---|---|---|
+| QAM rate each way | 1 166 000 bit/s | 1 264 000 bit/s |
+| QAM figure of the receiver | 67 dB, then 64 dB after one minute | 68.3 dB, steady |
+| QAM words that failed | 1.5% | 0 of 30 000 at one end, 22 of 41 000 at the other |
+| QAM octets in 60 s, each way | approximately 5.1 million | 6.7 million, 0 incorrect |
+| PCM | 976 000 bit/s | 976 000 bit/s, 0 words failed |
+| Multicarrier | 1 180 000 bit/s | 1 180 000 bit/s, 0 words failed |
+
+A retrain on request and 5 ms of lost output were tested again with QAM.
+The call had its full rate again each time, with 0 octets incorrect.
+
+Not done: V.ARC/PCM has no code and stays at 976 000 bit/s. A stronger code
+(LDPC with soft decisions) can add approximately 8% to QAM. A lead between
+two machines is not tested.
 
 ## Modulation and coding
 

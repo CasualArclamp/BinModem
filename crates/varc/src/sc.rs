@@ -124,6 +124,11 @@ const FADED: f64 = 0.8;
 /// mode's and still leaves the largest constellation's corners in hand.
 pub const LEVEL: f64 = 0.2;
 
+/// Sync words in the first run a slide is measured over, and in the
+/// longest: one second and sixteen at 16 000 baud.
+const SLIDE_FIRST: u32 = 16;
+const SLIDE_LAST: u32 = 256;
+
 /// As [`crate::dmt::GAP_DB`].
 pub const GAP_DB: f64 = 8.0;
 
@@ -643,6 +648,10 @@ pub struct Rx {
     arrived: VecDeque<Arrived>,
 
     noise: f64,
+    /// How the sync words of a measured line have been arriving: how many
+    /// in this run, how many the run is to be, and the sums a straight
+    /// line through their lateness is fitted from.
+    slide: (u32, u32, [f64; 4]),
     /// The power under the equaliser as it has been lately, once the line
     /// is measured: what a gap is told by.
     level: f64,
@@ -720,6 +729,7 @@ impl Rx {
             groups_in: 0,
             arrived: VecDeque::new(),
             noise: 1.0,
+            slide: (0, SLIDE_FIRST, [0.0; 4]),
             level: 0.0,
             measured: 0.0,
             trained: 0,
@@ -1249,6 +1259,7 @@ impl Rx {
             _ if self.quiet == 0 => (1.0, 0.5),
             _ => (0.5, 0.1),
         };
+        self.slope(offset);
         self.interp.nudge(now * offset);
         self.interp.adjust_step(slow * offset / (SUPER * self.shape.sps) as f64);
 
@@ -1268,6 +1279,43 @@ impl Rx {
                 self.better = 0;
             }
         }
+    }
+
+    /// Take out of the sample clock whatever rate the sync words of a
+    /// measured line are sliding at.
+    ///
+    /// The loop that brings the clocks together leaves the rate a little
+    /// wrong, a seventh of a part in a million on a line whose two ends
+    /// share one clock, and the gentle loop that follows takes minutes to
+    /// find that. Meanwhile the words arrive later and later, a third of a
+    /// sample after ten seconds, and the equaliser reads 3 dB worse for
+    /// it. So the lateness of each word is put on a straight line, over a
+    /// run of words that doubles each time, and the slope of the line
+    /// comes off the rate in one go. Nothing moves the sampling instant:
+    /// the equaliser sees no step.
+    fn slope(&mut self, offset: f64) {
+        if self.stage != Stage::Steady {
+            self.slide = (0, SLIDE_FIRST, [0.0; 4]);
+            return;
+        }
+        let (count, run, sums) = &mut self.slide;
+        let x = f64::from(*count);
+        sums[0] += x;
+        sums[1] += offset;
+        sums[2] += x * offset;
+        sums[3] += x * x;
+        *count += 1;
+        if *count < *run {
+            return;
+        }
+        let n = f64::from(*count);
+        let slope = (n * sums[2] - sums[0] * sums[1]) / (n * sums[3] - sums[0] * sums[0]);
+        // The whole of it while the runs are short and the error is the
+        // start's; half when the runs are long and what is found is as
+        // much noise as slide.
+        let share = if *run < SLIDE_LAST { 1.0 } else { 0.5 };
+        self.slide = (0, (2 * *run).min(SLIDE_LAST), [0.0; 4]);
+        self.interp.adjust_step(share * slope / (SUPER * self.shape.sps) as f64);
     }
 
     /// Turn the constellation the right way up, by the sync word.
@@ -1552,6 +1600,20 @@ mod tests {
         let (least, most) = read.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
         assert!(least > 72.0, "fell to {least:.1} dB");
         assert!(most - least < 6.0, "swung from {least:.1} to {most:.1} dB");
+    }
+
+    #[test]
+    fn a_line_on_one_clock_is_not_left_sliding() {
+        // The fault this guards against: the loop that pulls the clocks
+        // together left the rate a seventh of a part in a million out, the
+        // gentle loop after it took minutes to notice, and a line good for
+        // 67 dB read 64 after half a minute.
+        let mut pair = Pair::new(Shape::qam(48_000.0).unwrap(), 70.0, 0.0, 0.0);
+        pair.run(25.0);
+        let rx = &pair.b.channels[0].rx;
+        assert_eq!(rx.stage(), Stage::Steady);
+        assert!(rx.clock_ppm().abs() < 0.02, "the clock is {:+.3} parts in a million out", rx.clock_ppm());
+        assert!(rx.timing.abs() < 0.05, "the words are {:+.3} samples late", rx.timing);
     }
 
     #[test]
