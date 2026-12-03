@@ -26,6 +26,13 @@ Version 6.3.0 makes V.ARC/QAM faster on a wide line, and keeps the single-carrie
 - The receiver left its sample clock 0.14 parts in a million incorrect after the start. The figure then decreased by 3 dB in one minute and 1.5% of the words failed. The receiver now measures this error and removes it.
 - A receiver asks for a lower table only when one word or more in 25 fails.
 
+### V.ARC: a probe of the whole line
+
+- The handshake is in the voice band, and a wide line had no line probe. Each end now measures the whole band for 1 s after the handshake.
+- The transcript shows the result: the band that the line passes, the signal to noise, the noise, and the most that the line can carry.
+- The probe runs between two sound cards when each direction is faster than 16 kHz. The call does not use the result yet.
+- On the Realtek lead: 0 Hz to 88 kHz within 3 dB, 76 dB at its best, and a limit of 2 080 000 bit/s each way.
+
 ### Tests
 
 Two ends on the Realtek lead at 192 kHz for 60 s, 0 octets incorrect in each run:

@@ -1154,6 +1154,53 @@ Not done: V.ARC/PCM has no code and stays at 976 000 bit/s. A stronger code
 (LDPC with soft decisions) can add approximately 8% to QAM. A lead between
 two machines is not tested.
 
+### The whole line is probed after the handshake
+
+The handshake is in the voice band. Its line probe is seven tones for a
+line of 8 kHz, and a wide line had no probe. A card at 192 kHz has a band
+of 96 kHz, and nothing measured it before the modulation started. Now each
+end measures the whole band one time, immediately after the handshake
+(`survey.rs`).
+
+- The band of each direction, from zero to half its rate, has 256 slots.
+- The caller sends a tone in each fourth slot from slot 1. The answerer
+  sends a tone in each fourth slot from slot 3. No end sends in the even
+  slots.
+- The two ends send at the same time, on one pair of wires or on two. The
+  tones of one end do not fall on the tones of the other end.
+- In the slots of the far end, the receiver measures how much of each tone
+  arrives. This is the gain of the line.
+- In the even slots, the receiver measures the noise. The second harmonic
+  of a tone and the sum of two tones fall in even slots, thus distortion
+  counts as noise.
+- The level is the level of the modulation. On one pair of wires it is
+  6 dB down.
+- Each end sends and listens for 1 s. No clock is necessary, because a
+  tone does not change with time. The receiver keeps only the stretches
+  where the comb is clear of the even slots.
+
+The probe runs when the two ends are sound cards and each direction is
+faster than 16 kHz. A far end before this version sends no comb. The
+receiver then says "the far end sent no probe of the whole line", and the
+call continues.
+
+The result is a line in the transcript, and `Modem::varc_survey` gives the
+gain, the noise and the signal to noise at each tone. The call does not
+use the result yet. The selection of the symbol rate is the next step.
+
+Measured on the Realtek lead at 192 kHz, two `varc-link --modem` ends:
+
+| | Answerer | Caller |
+|---|---|---|
+| Band within 3 dB | 0 Hz to 88.1 kHz | 375 Hz to 88.9 kHz |
+| Gain at its best | -7 dB | -7 dB |
+| Signal to noise at its best | 76 dB | 76 dB |
+| Noise at its least | -153 dB of full scale in 1 Hz | -154 dB |
+| Limit of Shannon for the best band | 2 086 000 bit/s | 2 075 000 bit/s |
+
+V.ARC/QAM uses 77 kHz of this band and gets 68 dB. The comb has few tones,
+thus it shows less distortion than a full signal does.
+
 ## Modulation and coding
 
 There is no list of modes to pick from. The receiver measures the line and
