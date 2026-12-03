@@ -46,6 +46,10 @@ Version 6.3.0 makes V.ARC/QAM faster on a wide line, and keeps the single-carrie
 - At 192 kHz the selection is 76 800, 72 000 or 64 000 baud. The baud was always 64 000.
 - On the lead at 192 kHz the selection is 76 800 baud, and the rate goes from 1 309 750 bit/s to 1 510 000 bit/s each way.
 
+### The window: "after EC" for V.ARC
+
+- The "after EC" switch of the waterfall, the spectrum and the line scope now works on a V.ARC call on one pair of wires. It shows the line with the echo of this end removed.
+
 ### Tests
 
 Two ends on the Realtek lead at 192 kHz for 60 s, 0 octets incorrect in each run:

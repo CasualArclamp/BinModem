@@ -2354,13 +2354,13 @@ impl Modem {
     }
 
     /// The last sample from the line with this end's echo taken out, on a
-    /// V.32 or V.34 call: what the receiver heard. `None` with no canceller
-    /// running.
+    /// V.32 or V.34 call, or a V.ARC call on one pair of wires: what the
+    /// receiver heard. `None` with no canceller running.
     pub fn echo_cancelled(&self) -> Option<f64> {
         match self.pump.as_ref() {
             Some(Pump::V32(m)) => Some(m.echo_cancelled()),
             Some(Pump::V34(m)) => Some(m.echo_cancelled()),
-            _ => None,
+            _ => self.varc.as_ref().and_then(varc::Call::echo_cancelled),
         }
     }
 
