@@ -19,6 +19,9 @@ the XID in 1.3 s.
 The code is in `crates/datapump/src/v34/link.rs` and
 `crates/datapump/src/v34/training.rs`.
 
+For the channel below the messages, see
+[v34-auxiliary-channel.md](v34-auxiliary-channel.md).
+
 ## Framing
 
 The auxiliary channel has no framing. Each message is an HDLC frame on the
