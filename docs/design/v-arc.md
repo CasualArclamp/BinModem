@@ -1235,7 +1235,7 @@ The grid:
   and then takes the nearest point of the known kind.
 
 Measured in `cells::tests::what_the_code_wants_of_a_line`, as decibels
-above the limit where no block of 200 failed:
+above the limit where no block failed (200 blocks; 60 blocks at 8 bits):
 
 | Bits in each symbol | Low-density code | Trellis code |
 |---|---|---|
