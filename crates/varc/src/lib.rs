@@ -4,6 +4,7 @@
 // number is wanted for itself as well as for the several arrays it indexes.
 #![allow(clippy::needless_range_loop)]
 
+pub mod cells;
 pub mod dmt;
 pub mod echo;
 pub mod exact;
@@ -12,6 +13,7 @@ pub mod octets;
 pub mod frame;
 pub mod hello;
 pub mod interp;
+pub mod ldpc;
 pub mod link;
 pub mod locked;
 pub mod lz;
