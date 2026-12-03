@@ -1185,8 +1185,8 @@ receiver then says "the far end sent no probe of the whole line", and the
 call continues.
 
 The result is a line in the transcript, and `Modem::varc_survey` gives the
+gain, the noise and the signal to noise at each tone. V.ARC/QAM selects
 its baud from the result. See the section on the baud of a wide line.
-use the result yet. The selection of the symbol rate is the next step.
 
 Measured on the Realtek lead at 192 kHz, two `varc-link --modem` ends:
 
