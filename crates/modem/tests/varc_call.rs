@@ -933,14 +933,21 @@ fn on_one_pair_of_wires_each_end_takes_its_own_echo_out() {
     let (mut from_caller, mut from_host) = ([0.0], [0.0]);
     let (mut at_caller, mut at_host) = (Vec::new(), Vec::new());
     let mut typed = false;
+    // The line as the caller gets it over the last second, and as its
+    // receiver is given it.
+    let (mut came, mut cleaned) = (0.0, 0.0);
     let echo = |line: &std::collections::VecDeque<f64>| -> f64 {
         shape.iter().enumerate().map(|(i, s)| s * line[delay + i]).sum()
     };
-    for _ in 0..(45.0 * FS) as usize {
+    for n in 0..(45.0 * FS) as usize {
         // The far end arrives 6 dB down; the echo is the louder.
         let to_caller = [0.5 * from_host[0] + echo(&line_caller)];
         let to_host = [0.5 * from_caller[0] + echo(&line_host)];
         caller.varc_step(FS, &to_caller, &mut from_caller);
+        if n >= (44.0 * FS) as usize {
+            came += to_caller[0] * to_caller[0];
+            cleaned += caller.echo_cancelled().expect("a canceller on one pair of wires").powi(2);
+        }
         host.varc_step(FS, &to_host, &mut from_host);
         line_caller.pop_back();
         line_caller.push_front(from_caller[0]);
@@ -956,6 +963,9 @@ fn on_one_pair_of_wires_each_end_takes_its_own_echo_out() {
     }
     assert_eq!(caller.state(), State::Data, "{}", said(&at_caller));
     assert_eq!(said(&at_host), "both ways down one pair");
+    // What is shown as the line after the echo canceller is the far end
+    // alone: the echo was seven-tenths of the power that came.
+    assert!(cleaned < 0.35 * came && cleaned > 0.25 * came, "{cleaned} of {came}");
     let echo = caller.varc_echo();
     assert_eq!(echo.len(), 1);
     let found = echo[0].1.expect("a delay");
@@ -1211,6 +1221,8 @@ fn the_single_carrier_modes_run_at_the_cards_own_rate() {
         }
         assert_eq!(caller.state(), State::Data, "{carrier} at {fs} Hz");
         assert_eq!(caller.varc_bauds(), (baud, baud), "{carrier} at {fs} Hz");
+        // A wire each way has no echo and no canceller to look past.
+        assert_eq!(caller.echo_cancelled(), None);
         // Several bits a symbol on a line with no noise in it.
         let rate = caller.rate().unwrap_or(0);
         assert!(rate > 4 * baud, "{carrier} at {fs} Hz: {rate} bit/s at {baud} baud");

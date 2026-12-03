@@ -1447,6 +1447,10 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
     // A V.ARC call's frames, at the sound card's own rate, and what of them
     // the scopes are shown at the modem's.
     let mut wide_heard: Vec<f32> = Vec::with_capacity(16_384);
+    // What the scopes are shown of a wide line, a sample for each of
+    // `from_line`, and whether it is the line after the echo canceller.
+    let mut wide_shown: Vec<f32> = Vec::with_capacity(16_384);
+    let mut wide_cancelled = false;
     let mut wide_send: Vec<f32> = Vec::with_capacity(16_384);
     let mut wide_sent: Vec<f32> = Vec::with_capacity(4096);
     let mut wide_owed = 0.0f64;
@@ -2240,6 +2244,9 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                 wide_spectrum = Some((wide.rate, Spectrum::new(FFT_SIZE, f64::from(wide.rate))));
             }
             wide_heard.clear();
+            wide_shown.clear();
+            wide_cancelled = false;
+            let after = session.after_echo_canceller();
             wide_send.clear();
             wide_sent.clear();
             wide.receive(&mut wide_heard);
@@ -2258,13 +2265,24 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                     wide_send.push(out[0] as f32);
                     wide_send.push(out[1] as f32);
                 }
+                // The line as it came, or with this end's echo taken out
+                // of it: what the receiver of a call on one pair of wires
+                // is given.
+                let shown = match (after, modem.echo_cancelled()) {
+                    (true, Some(cleaned)) => {
+                        wide_cancelled = true;
+                        cleaned
+                    }
+                    _ => f64::from(frame[0]),
+                };
                 if let Some((_, spectrum)) = wide_spectrum.as_mut() {
-                    spectrum.push(f64::from(frame[0]));
+                    spectrum.push(shown);
                 }
                 wide_owed += FS;
                 if wide_owed >= rate {
                     wide_owed -= rate;
                     from_line.push(frame[0]);
+                    wide_shown.push(shown as f32);
                     wide_sent.push(out[0] as f32);
                 }
             }
@@ -2480,6 +2498,11 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
             // The line as it came, or as the receiver hears it with this
             // end's echo taken out, which is the signal the demodulator gets.
             let shown = match (after_echo_canceller, modem.echo_cancelled()) {
+                // A wide line was stepped above, at its own rate.
+                _ if on_wide => {
+                    cancelled_shown = wide_cancelled;
+                    wide_shown.get(n).map_or(heard, |&s| f64::from(s))
+                }
                 (true, Some(cleaned)) => {
                     cancelled_shown = true;
                     cleaned

@@ -1661,6 +1661,13 @@ impl Call {
             .unwrap_or_default()
     }
 
+    /// The last sample of the first channel with this end's echo taken
+    /// out, which is what the receiver was given. `None` on a line with a
+    /// wire each way: there is no canceller.
+    pub fn echo_cancelled(&self) -> Option<f64> {
+        if self.echo.is_empty() { None } else { self.cleaned.first().copied() }
+    }
+
     /// The first channel's echo, as its canceller has learned it: the
     /// line's answer to one sample sent. Empty on a line with a wire each
     /// way, and until the echo has been found.
