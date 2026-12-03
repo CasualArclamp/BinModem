@@ -299,6 +299,11 @@ pub struct Channel<T, R> {
     offered: Option<(u8, Table)>,
     lost_run: usize,
     trouble: u32,
+    /// Codewords since this end last weighed its table, how many of them
+    /// failed, and when it weighed.
+    words_lately: u64,
+    failed_lately: u64,
+    weighed_at: u64,
     /// Since when nearly every codeword has been beyond repair, if they are.
     starved_since: Option<u64>,
     /// The far end is to be asked for the starting table until it sends it.
@@ -336,6 +341,9 @@ pub struct Channel<T, R> {
     foreign: Vec<(u8, u8, Table)>,
 }
 
+/// A table is too high when one codeword in this many fails.
+const FAILED_ONE_IN: u64 = 25;
+
 impl<T: Sender, R: Receiver> Channel<T, R> {
     pub fn new(tx: T, rx: R) -> Self {
         Self::numbered(tx, rx, 0)
@@ -352,6 +360,9 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
             offered: None,
             lost_run: 0,
             trouble: 0,
+            words_lately: 0,
+            failed_lately: 0,
+            weighed_at: 0,
             starved_since: None,
             wants_reset: false,
             silent_for: 0,
@@ -501,6 +512,8 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
                     self.tally.words += report.words as u64;
                     self.tally.failed += report.failed as u64;
                     self.tally.corrected += report.corrected as u64;
+                    self.words_lately += report.words as u64;
+                    self.failed_lately += report.failed as u64;
                     self.lost_run = 0;
                     self.trouble = if report.failed > 0 { self.trouble + 4 } else { self.trouble.saturating_sub(1) };
                     if report.failed * 4 >= report.words * 3 {
@@ -551,9 +564,21 @@ impl<T: Sender, R: Receiver> Channel<T, R> {
             self.wants_reset = true;
             self.tx.reset();
             self.rx.remeasure(3.0);
-        } else if self.trouble >= 12 && own && now - self.proposed_at > (2.0 * fs) as u64 {
+        } else if self.trouble >= 12 && own && now - self.proposed_at.max(self.weighed_at) > (2.0 * fs) as u64 {
+            // A step down is half a bit a symbol, which is three parts in
+            // a hundred of what a wide line carries. A line with a burst
+            // of noise now and then loses fewer codewords than that, the
+            // link sends them again, and a lower table would lose nearly
+            // as many: one codeword in twenty-five is where a step down
+            // begins to pay.
+            let many = self.failed_lately * FAILED_ONE_IN >= self.words_lately;
             self.trouble = 0;
-            self.rx.back_off(1.5);
+            self.words_lately = 0;
+            self.failed_lately = 0;
+            self.weighed_at = now;
+            if many {
+                self.rx.back_off(1.5);
+            }
         }
         if self.rx.id() == Some(0) {
             self.wants_reset = false;

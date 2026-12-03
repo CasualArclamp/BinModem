@@ -26,6 +26,13 @@
 //! receiver has a sync word to say which way up it is, so this is the plain
 //! two-dimensional code, with sixty-four states.
 //!
+//! **Wide lines.** A grid for twenty bits a symbol has two million points,
+//! which is too many to put in a list by energy. Past [`LISTED`] bits a
+//! frame each point of the listed grid becomes a tile of 4, 16, 64 and so
+//! on points of its own subset, and two more bits a symbol for each
+//! quartering say which point of the tile. The rings are then rings of
+//! tiles. The code and the shell mapper do not know the difference.
+//!
 //! A block of symbols is coded for itself: the code starts from nothing
 //! and its last four symbols steer it back to nothing, so the receiver
 //! knows where every block's run begins and ends.
@@ -56,8 +63,16 @@ pub const TAIL: usize = 4;
 /// Symbols in a shell mapper's frame.
 pub const FRAME: usize = 8;
 
-/// The most data bits a frame may carry: twelve and a half a symbol.
-pub const MOST: u16 = 100;
+/// The most data bits a frame may carry with every point in a list:
+/// twelve and a half a symbol.
+pub const LISTED: u16 = 100;
+
+/// Bits a frame gains each time a point becomes four: two a symbol.
+const QUARTER: u16 = 2 * FRAME as u16;
+
+/// The most data bits a frame may carry: twenty-four and a half a symbol,
+/// which wants a line of 80 dB.
+pub const MOST: u16 = LISTED + 6 * QUARTER;
 
 /// The fewest: three a symbol, which is two for the code and one beside.
 pub const LEAST: u16 = 24;
@@ -95,7 +110,7 @@ fn subset(x: i32, y: i32) -> usize {
 /// subset's points, by its place among them, and how far off it is.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Near {
-    pub rank: u16,
+    pub rank: u32,
     pub distance: f32,
 }
 
@@ -109,6 +124,9 @@ pub struct Grid {
     shell_bits: u32,
     /// Bits that pick a point within its ring, each symbol.
     inner_bits: u32,
+    /// How many times each listed point was quartered into a tile; twice
+    /// this many bits a symbol pick the point of the tile.
+    fine: u32,
     rings: usize,
     /// The points of each subset, innermost first, as odd whole numbers.
     points: [Vec<(i16, i16)>; 8],
@@ -148,11 +166,15 @@ impl Grid {
     /// between [`LEAST`] and [`MOST`].
     pub fn new(frame_bits: u16) -> Self {
         let frame_bits = frame_bits.clamp(LEAST, MOST);
+        // Past what a list holds, each point is quartered until what is
+        // left for the list fits it.
+        let fine = u32::from(frame_bits.saturating_sub(LISTED).div_ceil(QUARTER));
+        let listed = frame_bits - fine as u16 * QUARTER;
         // Two bits a symbol are the code's. Of the rest, three a symbol or
         // so pick the rings, since it is the rings that shape the signal
         // and eight or more of them do nearly all the shaping there is to
         // do; what is left over picks a point inside its ring.
-        let rest = u32::from(frame_bits) - 2 * FRAME as u32;
+        let rest = u32::from(listed) - 2 * FRAME as u32;
         let inner_bits = (rest / FRAME as u32).saturating_sub(3);
         let shell_bits = rest - FRAME as u32 * inner_bits;
         // A fifth more rings than the bits need, so that the mapper has
@@ -171,8 +193,13 @@ impl Grid {
                 points[subset(x, y)].push((x as i16, y as i16));
             }
         }
-        for list in &mut points {
-            list.sort_by_key(|&(x, y)| (i32::from(x) * i32::from(x) + i32::from(y) * i32::from(y), x, y));
+        for (which, list) in points.iter_mut().enumerate() {
+            // By the energy of the middle of the tile, which is the point
+            // itself where there are no tiles.
+            list.sort_by_key(|&(x, y)| {
+                let (mx, my) = Self::middle(which, fine, i32::from(x), i32::from(y));
+                (mx * mx + my * my, x, y)
+            });
             list.truncate(each);
         }
         let side = (2 * half) as usize;
@@ -182,7 +209,13 @@ impl Grid {
             for (place, &(x, y)) in list.iter().enumerate() {
                 let (a, b) = ((i32::from(x) - 1) >> 1, (i32::from(y) - 1) >> 1);
                 rank[(a + half) as usize * side + (b + half) as usize] = place as u16;
-                furthest = furthest.max(i32::from(x).abs()).max(i32::from(y).abs());
+            }
+        }
+        for (which, list) in points.iter().enumerate() {
+            for &(x, y) in list {
+                let (mx, my) = Self::middle(which, fine, i32::from(x), i32::from(y));
+                let edge = if fine == 0 { 0 } else { 4 << fine };
+                furthest = furthest.max((mx / 2).abs() + edge).max((my / 2).abs() + edge);
             }
         }
 
@@ -216,9 +249,14 @@ impl Grid {
         let mut power = 0.0;
         for (ring, used) in used.iter().enumerate() {
             let mut energy = 0.0;
-            for list in &points {
+            // A tile's mean energy is that of its middle and the spread
+            // of its points about it: a step of four each way along each
+            // diagonal, as many as the tile has to a side.
+            let spread = 32.0 * (f64::from(1u32 << (2 * fine)) - 1.0) / 6.0;
+            for (which, list) in points.iter().enumerate() {
                 for &(x, y) in &list[ring << inner_bits..(ring + 1) << inner_bits] {
-                    energy += f64::from(x) * f64::from(x) + f64::from(y) * f64::from(y);
+                    let (mx, my) = Self::middle(which, fine, i32::from(x), i32::from(y));
+                    energy += (f64::from(mx) * f64::from(mx) + f64::from(my) * f64::from(my)) / 4.0 + spread;
                 }
             }
             power += used / all * energy / (8 << inner_bits) as f64;
@@ -236,7 +274,7 @@ impl Grid {
             })
             .collect();
 
-        Self { frame_bits, shell_bits, inner_bits, rings, points, rank, half, scale, reach: f64::from(furthest) * scale, g2, g4, g8, below, home }
+        Self { frame_bits, shell_bits, inner_bits, fine, rings, points, rank, half, scale, reach: f64::from(furthest) * scale, g2, g4, g8, below, home }
     }
 
     /// Data bits a frame carries.
@@ -246,7 +284,7 @@ impl Grid {
 
     /// Points in the grid: twice what the data needs, and a fifth more.
     pub fn size(&self) -> usize {
-        8 * (self.rings << self.inner_bits)
+        (8 * (self.rings << self.inner_bits)) << (2 * self.fine)
     }
 
     /// How far the outermost point is from the middle along an axis, with
@@ -261,9 +299,57 @@ impl Grid {
         (symbols / FRAME * usize::from(frame_bits)).saturating_sub(2 * TAIL)
     }
 
-    /// The point at `rank` of `subset`, at unit power.
-    fn point(&self, subset: usize, rank: usize) -> Complex {
+    /// The three bits of a subset's number: which column of a pair, which
+    /// row, and which colour of the chessboard of pairs.
+    fn bits_of(which: usize) -> (i32, i32, i32) {
+        ((which >> 1 & 1) as i32, ((which >> 1 ^ which) & 1) as i32, (which >> 2 & 1) as i32)
+    }
+
+    /// A point of a subset as a square of its chessboard: every pair of
+    /// whole numbers is one, and a step in either is a step of four along
+    /// a diagonal.
+    fn square_of(which: usize, x: i32, y: i32) -> (i32, i32) {
+        let (alpha, beta, gamma) = Self::bits_of(which);
+        let (a, b) = ((x - 2 * alpha - 1) >> 2, (y - 2 * beta - 1) >> 2);
+        ((a + b - gamma) >> 1, (a - b - gamma) >> 1)
+    }
+
+    /// [`Self::square_of`] backwards.
+    fn point_of(which: usize, u: i32, v: i32) -> (i32, i32) {
+        let (alpha, beta, gamma) = Self::bits_of(which);
+        (4 * (u + v + gamma) + 2 * alpha + 1, 4 * (u - v) + 2 * beta + 1)
+    }
+
+    /// The point of the wide grid for a listed point of a subset and a
+    /// place in its tile: the listed point's square, as many times the
+    /// size as the tile is squares to a side, and the place on from there.
+    fn tiled(which: usize, fine: u32, x: i32, y: i32, place: (i32, i32)) -> (i32, i32) {
+        if fine == 0 {
+            return (x, y);
+        }
+        let (u, v) = Self::square_of(which, x, y);
+        let half = 1 << (fine - 1);
+        Self::point_of(which, (u << fine) + place.0 - half, (v << fine) + place.1 - half)
+    }
+
+    /// Twice the middle of a listed point's tile, which is not a point.
+    fn middle(which: usize, fine: u32, x: i32, y: i32) -> (i32, i32) {
+        if fine == 0 {
+            return (2 * x, 2 * y);
+        }
+        let half = 1 << (fine - 1);
+        let (lx, ly) = Self::tiled(which, fine, x, y, (half - 1, half - 1));
+        let (hx, hy) = Self::tiled(which, fine, x, y, (half, half));
+        (lx + hx, ly + hy)
+    }
+
+    /// The point at `rank` of `subset` and `place` in its tile, at unit
+    /// power.
+    fn point(&self, subset: usize, rank: usize, place: u32) -> Complex {
         let (x, y) = self.points[subset][rank];
+        let mask = (1 << self.fine) - 1;
+        let place = ((place >> self.fine & mask) as i32, (place & mask) as i32);
+        let (x, y) = Self::tiled(subset, self.fine, i32::from(x), i32::from(y), place);
         Complex::new(f64::from(x) * self.scale, f64::from(y) * self.scale)
     }
 
@@ -348,7 +434,8 @@ impl Grid {
                 let (added, next) = step(state, read);
                 state = next;
                 let inner = reader.take(self.inner_bits) as usize;
-                out.push(self.point(usize::from(added | read << 1), ring << self.inner_bits | inner));
+                let place = reader.take(2 * self.fine);
+                out.push(self.point(usize::from(added | read << 1), ring << self.inner_bits | inner, place));
             }
         }
         out
@@ -362,7 +449,8 @@ impl Grid {
             let (added, next) = step(state, read);
             state = next;
             let inner = reader.take(self.inner_bits) as usize;
-            out.push(self.point(usize::from(added | read << 1), ring << self.inner_bits | inner));
+            let place = reader.take(2 * self.fine);
+            out.push(self.point(usize::from(added | read << 1), ring << self.inner_bits | inner, place));
         }
     }
 
@@ -373,7 +461,7 @@ impl Grid {
         let mut out = [Near::default(); 8];
         let mut best = (f64::MAX, Complex::ZERO);
         for (which, near) in out.iter_mut().enumerate() {
-            let (alpha, beta, gamma) = ((which >> 1 & 1) as i32, ((which >> 1 ^ which) & 1) as i32, (which >> 2 & 1) as i32);
+            let (alpha, beta, gamma) = Self::bits_of(which);
             // The subset is a chessboard of squares four steps a side:
             // the nearest square, and if it is the wrong colour, the one
             // next to it on the side the point leans to.
@@ -387,7 +475,7 @@ impl Grid {
                 }
             }
             let (x, y) = (4 * ra + 2 * alpha + 1, 4 * rb + 2 * beta + 1);
-            let found = self.rank_at(x, y).map(|rank| (rank, x, y)).or_else(|| self.inside(which, u, v));
+            let found = self.listed(which, x, y).or_else(|| self.inside(which, u, v));
             let Some((rank, x, y)) = found else {
                 *near = Near { rank: 0, distance: f32::MAX };
                 continue;
@@ -412,18 +500,46 @@ impl Grid {
         (rank != u16::MAX).then_some(rank)
     }
 
+    /// A point of a subset of the wide grid as the receiver counts it: the
+    /// rank of the listed point whose tile it is in, then its place in the
+    /// tile. `None` outside the grid.
+    fn listed(&self, which: usize, x: i32, y: i32) -> Option<(u32, i32, i32)> {
+        if self.fine == 0 {
+            return self.rank_at(x, y).map(|rank| (u32::from(rank), x, y));
+        }
+        let (u, v) = Self::square_of(which, x, y);
+        let half = 1 << (self.fine - 1);
+        let mask = (1 << self.fine) - 1;
+        let (pu, pv) = ((u + half) & mask, (v + half) & mask);
+        let (bx, by) = Self::point_of(which, (u + half) >> self.fine, (v + half) >> self.fine);
+        let rank = self.rank_at(bx, by)?;
+        Some(((u32::from(rank) << self.fine | pu as u32) << self.fine | pv as u32, x, y))
+    }
+
     /// The nearest point of a subset to somewhere outside the grid: every
-    /// point of the subset looked at. Rare, and only at the grid's edge.
-    fn inside(&self, which: usize, u: f64, v: f64) -> Option<(u16, i32, i32)> {
-        self.points[which]
-            .iter()
-            .enumerate()
-            .map(|(rank, &(x, y))| {
-                let (du, dv) = (u - f64::from(x), v - f64::from(y));
-                (du * du + dv * dv, rank as u16, i32::from(x), i32::from(y))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, rank, x, y)| (rank, x, y))
+    /// listed point of the subset looked at, and then the nearest place in
+    /// its tile. Rare, and only at the grid's edge.
+    fn inside(&self, which: usize, u: f64, v: f64) -> Option<(u32, i32, i32)> {
+        let fine = self.fine;
+        let (rank, &(x, y)) = self.points[which].iter().enumerate().min_by_key(|&(_, &(x, y))| {
+            let (mx, my) = Self::middle(which, fine, i32::from(x), i32::from(y));
+            let (du, dv) = (2.0 * u - f64::from(mx), 2.0 * v - f64::from(my));
+            (du * du + dv * dv) as i64
+        })?;
+        if fine == 0 {
+            return Some((rank as u32, i32::from(x), i32::from(y)));
+        }
+        // The place in the tile nearest along each diagonal.
+        let (alpha, beta, gamma) = Self::bits_of(which);
+        let (a, b) = ((u - f64::from(2 * alpha + 1)) / 4.0, (v - f64::from(2 * beta + 1)) / 4.0);
+        let (wu, wv) = ((a + b - f64::from(gamma)) / 2.0, (a - b - f64::from(gamma)) / 2.0);
+        let (bu, bv) = Self::square_of(which, i32::from(x), i32::from(y));
+        let half = 1 << (fine - 1);
+        let side = (1 << fine) - 1;
+        let pu = (wu.round() as i64 - (i64::from(bu) << fine) + i64::from(half)).clamp(0, side) as i32;
+        let pv = (wv.round() as i64 - (i64::from(bv) << fine) + i64::from(half)).clamp(0, side) as i32;
+        let (px, py) = Self::tiled(which, fine, i32::from(x), i32::from(y), (pu, pv));
+        Some((((rank as u32) << fine | pu as u32) << fine | pv as u32, px, py))
     }
 
     /// The bits of one block, from what the receiver made of each of its
@@ -463,7 +579,7 @@ impl Grid {
         }
         let mut state = 0u8;
         let mut reads = vec![0u8; symbols];
-        let mut ranks = vec![0u16; symbols];
+        let mut ranks = vec![0u32; symbols];
         let mut off = 0.0;
         for at in (0..symbols).rev() {
             let step_back = back[at][usize::from(state)];
@@ -474,16 +590,18 @@ impl Grid {
             off += f64::from(near.distance);
             state = from;
         }
-        let mask = (1u16 << self.inner_bits) - 1;
+        let mask = (1u32 << self.inner_bits) - 1;
+        let places = (1u32 << (2 * self.fine)) - 1;
         for frame in 0..symbols / FRAME {
             let at = frame * FRAME;
-            let rings: [usize; FRAME] = std::array::from_fn(|i| usize::from(ranks[at + i] >> self.inner_bits).min(self.rings - 1));
+            let rings: [usize; FRAME] = std::array::from_fn(|i| ((ranks[at + i] >> (2 * self.fine) >> self.inner_bits) as usize).min(self.rings - 1));
             writer.put(self.number_of(&rings) as u32, self.shell_bits);
             for i in at..at + FRAME {
                 if i + TAIL < symbols {
                     writer.put(u32::from(reads[i]), 2);
                 }
-                writer.put(u32::from(ranks[i] & mask), self.inner_bits);
+                writer.put(ranks[i] >> (2 * self.fine) & mask, self.inner_bits);
+                writer.put(ranks[i] & places, 2 * self.fine);
             }
         }
         off / symbols as f64
@@ -605,7 +723,7 @@ mod tests {
     #[test]
     fn a_block_comes_back_as_it_went_and_at_unit_power() {
         let mut noise = Noise(11);
-        for frame_bits in [LEAST, 31, 40, 57, 64, 77, 83, 88, 96, MOST] {
+        for frame_bits in [LEAST, 31, 40, 57, 64, 77, 83, 88, 96, LISTED, 101, 116, 117, 133, 150, 164, 181, MOST] {
             let grid = Grid::new(frame_bits);
             let (mut wrong, mut power, mut blocks) = (0, 0.0, 0.0);
             for symbols in [248, 496, 3968] {
@@ -641,7 +759,7 @@ mod tests {
     #[ignore = "a measurement, not a test"]
     fn what_the_code_wants_of_a_line() {
         let mut noise = Noise(17);
-        for frame_bits in [40u16, 72, 80, 84, 88] {
+        for frame_bits in [40u16, 72, 80, 84, 88, 120, 144, 160] {
             let grid = Grid::new(frame_bits);
             let bits = f64::from(frame_bits) / 8.0;
             // Shannon: the ratio at which this many bits is all there is.
