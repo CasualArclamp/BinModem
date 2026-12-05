@@ -459,9 +459,13 @@ pub struct ScopeApp {
     dial_number: String,
     dial_last: String,
     /// The dialler's contacts (see `contacts`), and the row being edited:
-    /// which one (None for a new one), its name and its number.
+    /// which one (None for a new one), its name, its number and its login.
     contacts: Vec<crate::contacts::Contact>,
-    contact_edit: Option<(Option<usize>, String, String)>,
+    contact_edit: Option<(Option<usize>, String, String, String)>,
+    /// The PPP logins (see `logins`), and the name being typed for a new one
+    /// or a renamed one: which one (None for a new one), and the name.
+    logins: Vec<crate::logins::Login>,
+    login_edit: Option<(Option<usize>, String)>,
     /// Whether the call now up has been noted against its contact.
     call_noted: bool,
     /// The SIP account the line is open on, which is what the next run puts
@@ -797,6 +801,8 @@ impl ScopeApp {
             dial_last: String::new(),
             contacts: crate::contacts::load(),
             contact_edit: None,
+            logins: crate::logins::load(),
+            login_edit: None,
             call_noted: false,
             // Both filled by `recall` below, out of the settings file.
             sip_line: None,
@@ -2515,6 +2521,7 @@ impl ScopeApp {
                 }
 
                 ui.separator();
+                self.login_picker(ui, dim);
                 egui::Grid::new("ppp account")
                     .num_columns(2)
                     .spacing([10.0, 4.0])
@@ -2533,8 +2540,9 @@ impl ScopeApp {
                                 .desired_width(180.0),
                         )
                         .on_hover_text(
-                            "kept between runs in BinModem's settings file, in plain \
-                             text: use one made up for this",
+                            "kept between runs in BinModem's settings file, and in \
+                             logins.txt for the login chosen above, in plain text: use \
+                             one made up for this",
                         );
                         ui.end_row();
                         ui.label(RichText::new("then type").monospace().color(dim));
@@ -2545,6 +2553,7 @@ impl ScopeApp {
                             );
                         ui.end_row();
                     });
+                self.keep_login_in_step();
                 ui.checkbox(&mut self.dialin.serve, "answer calls with a login prompt")
                     .on_hover_text(
                         "a caller gets login: and Password:, then a prompt where ppp \
@@ -3026,6 +3035,7 @@ impl ScopeApp {
                                 .on_disabled_hover_text(why_not);
                             if (call.clicked() || entered) && ready {
                                 self.dial_last.clone_from(&self.dial_number);
+                                self.use_contact_login();
                                 session.type_bytes(dial_command(&self.dial_number).as_bytes());
                             }
                         }
@@ -3155,6 +3165,7 @@ impl ScopeApp {
                     self.dial_number = number;
                     if line.is_some() && missing.is_empty() && !on_a_call {
                         self.dial_last.clone_from(&self.dial_number);
+                        self.use_contact_login();
                         session.type_bytes(dial_command(&self.dial_number).as_bytes());
                     }
                 }
@@ -3188,10 +3199,13 @@ impl ScopeApp {
                     let selected = crate::contacts::key(&contact.number)
                         == crate::contacts::key(&self.dial_number)
                         && !self.dial_number.trim().is_empty();
-                    let under = contact
+                    let mut under = contact
                         .last
                         .as_ref()
                         .map_or_else(|| "not called yet".to_owned(), |l| crate::contacts::describe(l, now));
+                    if let Some(login) = &contact.login {
+                        under.push_str(&format!(" · {login}"));
+                    }
                     let mut text = egui::text::LayoutJob::default();
                     let body = ui.style().text_styles[&egui::TextStyle::Body].clone();
                     let colour = ui.visuals().text_color();
@@ -3212,14 +3226,19 @@ impl ScopeApp {
                         self.contact_edit = None;
                     }
                     if row.secondary_clicked() {
-                        self.contact_edit = Some((Some(i), contact.name.clone(), contact.number.clone()));
+                        self.contact_edit = Some((
+                            Some(i),
+                            contact.name.clone(),
+                            contact.number.clone(),
+                            contact.login.clone().unwrap_or_default(),
+                        ));
                     }
                 }
                 });
             });
 
             let chosen = crate::contacts::find(&self.contacts, &self.dial_number);
-            if let Some((which, name, number)) = self.contact_edit.as_mut() {
+            if let Some((which, name, number, login)) = self.contact_edit.as_mut() {
                 ui.add(egui::TextEdit::singleline(name).desired_width(WIDTH).hint_text("name"));
                 ui.add(
                     egui::TextEdit::singleline(number)
@@ -3227,8 +3246,25 @@ impl ScopeApp {
                         .font(egui::FontId::monospace(13.0))
                         .hint_text("number"),
                 );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PPP login").monospace().color(dim));
+                    egui::ComboBox::from_id_salt("contact login")
+                        .selected_text(if login.is_empty() { "none" } else { login.as_str() })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(login, String::new(), "none");
+                            for l in &self.logins {
+                                ui.selectable_value(login, l.name.clone(), &l.name);
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "the login a call to this contact uses: placing the call \
+                             chooses it in the PPP - network window",
+                        );
+                });
                 let which = *which;
                 let (name, number) = (name.trim().to_owned(), number.trim().to_owned());
+                let login = Some(login.trim().to_owned()).filter(|l| !l.is_empty());
                 ui.horizontal(|ui| {
                     let can_save = !number.is_empty();
                     if ui.add_enabled(can_save, egui::Button::new("Save").small()).clicked() {
@@ -3242,8 +3278,14 @@ impl ScopeApp {
                                 }
                                 self.contacts[i].name = name;
                                 self.contacts[i].number = number.clone();
+                                self.contacts[i].login = login;
                             }
-                            _ => self.contacts.push(crate::contacts::Contact { name, number: number.clone(), last: None }),
+                            _ => self.contacts.push(crate::contacts::Contact {
+                                name,
+                                number: number.clone(),
+                                last: None,
+                                login,
+                            }),
                         }
                         self.dial_number = number.clone();
                         self.contact_edit = None;
@@ -3269,7 +3311,7 @@ impl ScopeApp {
                         .on_hover_text("A new contact, starting from the number on the display")
                         .clicked()
                     {
-                        self.contact_edit = Some((None, String::new(), self.dial_number.trim().to_owned()));
+                        self.contact_edit = Some((None, String::new(), self.dial_number.trim().to_owned(), String::new()));
                     }
                     if let Some(i) = chosen
                         && ui
@@ -3278,7 +3320,7 @@ impl ScopeApp {
                             .clicked()
                     {
                         let c = &self.contacts[i];
-                        self.contact_edit = Some((Some(i), c.name.clone(), c.number.clone()));
+                        self.contact_edit = Some((Some(i), c.name.clone(), c.number.clone(), c.login.clone().unwrap_or_default()));
                     }
                 });
             }
@@ -3288,6 +3330,160 @@ impl ScopeApp {
             eprintln!("contacts: could not save: {e}");
         }
         call
+    }
+
+    /// The PPP login row of the network window: which login the fields
+    /// under it belong to, and New, Rename and Delete.
+    fn login_picker(&mut self, ui: &mut egui::Ui, dim: Color32) {
+        let chosen = crate::logins::find(&self.logins, &self.dialin.login);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("login").monospace().color(dim));
+            let mut pick = chosen;
+            egui::ComboBox::from_id_salt("ppp login")
+                .width(150.0)
+                .selected_text(chosen.map_or("none", |i| self.logins[i].name.as_str()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pick, None, "none");
+                    for (i, l) in self.logins.iter().enumerate() {
+                        let user = if l.account.name.is_empty() { "no user" } else { l.account.name.as_str() };
+                        ui.selectable_value(&mut pick, Some(i), format!("{}  ({user})", l.name));
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "the PPP login the fields below belong to: changes to them are \
+                     kept in that login. None is the fields alone",
+                );
+            if pick != chosen {
+                self.choose_login(pick);
+                self.login_edit = None;
+            }
+            if self.login_edit.is_none() {
+                if ui
+                    .small_button("New")
+                    .on_hover_text("a new login, starting from the fields below")
+                    .clicked()
+                {
+                    self.login_edit = Some((None, String::new()));
+                }
+                if let Some(i) = chosen {
+                    if ui.small_button("Rename").clicked() {
+                        self.login_edit = Some((Some(i), self.logins[i].name.clone()));
+                    }
+                    if ui
+                        .small_button("Delete")
+                        .on_hover_text("forget this login; the fields below stay as they are")
+                        .clicked()
+                    {
+                        let name = self.logins.remove(i).name;
+                        self.dialin.login.clear();
+                        // A contact that named it has nothing to name now.
+                        for c in &mut self.contacts {
+                            if c.login.as_deref().is_some_and(|l| l.trim().eq_ignore_ascii_case(name.trim())) {
+                                c.login = None;
+                            }
+                        }
+                        if let Err(e) = crate::contacts::save(&self.contacts) {
+                            eprintln!("contacts: could not save: {e}");
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        });
+        if let Some((which, name)) = self.login_edit.as_mut() {
+            let which = *which;
+            let mut done = false;
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(name)
+                        .desired_width(150.0)
+                        .hint_text(if which.is_some() { "new name" } else { "name of the new login" }),
+                );
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let typed = name.trim().to_owned();
+                if (ui.add_enabled(!typed.is_empty(), egui::Button::new("Save").small()).clicked() || entered)
+                    && !typed.is_empty()
+                {
+                    let unique = crate::logins::unique_name(&self.logins, &typed, which);
+                    match which {
+                        Some(i) if i < self.logins.len() => {
+                            let old = std::mem::replace(&mut self.logins[i].name, unique.clone());
+                            let mut moved = false;
+                            for c in &mut self.contacts {
+                                if c.login.as_deref().is_some_and(|l| l.trim().eq_ignore_ascii_case(old.trim())) {
+                                    c.login = Some(unique.clone());
+                                    moved = true;
+                                }
+                            }
+                            if moved && let Err(e) = crate::contacts::save(&self.contacts) {
+                                eprintln!("contacts: could not save: {e}");
+                            }
+                        }
+                        _ => self.logins.push(crate::logins::Login {
+                            name: unique.clone(),
+                            account: self.dialin.account.clone(),
+                            command: self.dialin.command.clone(),
+                        }),
+                    }
+                    self.dialin.login = unique;
+                    changed = true;
+                    done = true;
+                }
+                if ui.small_button("Cancel").clicked() {
+                    done = true;
+                }
+            });
+            if done {
+                self.login_edit = None;
+            }
+        }
+        if changed {
+            self.save_logins();
+        }
+    }
+
+    /// Make login `i` the one in use: its account and command go into the
+    /// fields of the network window. None keeps the fields as they are.
+    fn choose_login(&mut self, i: Option<usize>) {
+        match i.and_then(|i| self.logins.get(i)) {
+            Some(l) => {
+                self.dialin.login.clone_from(&l.name);
+                self.dialin.account = l.account.clone();
+                self.dialin.command.clone_from(&l.command);
+            }
+            None => self.dialin.login.clear(),
+        }
+    }
+
+    /// A call is going out to the number on the display: if a contact with a
+    /// PPP login has that number, the login is the one to use.
+    fn use_contact_login(&mut self) {
+        let login = crate::contacts::find(&self.contacts, &self.dial_number)
+            .and_then(|c| self.contacts[c].login.clone())
+            .and_then(|name| crate::logins::find(&self.logins, &name));
+        if login.is_some() {
+            self.choose_login(login);
+        }
+    }
+
+    /// The fields of the network window were typed into: keep what they now
+    /// say in the login they belong to, and write the file.
+    fn keep_login_in_step(&mut self) {
+        let Some(i) = crate::logins::find(&self.logins, &self.dialin.login) else { return };
+        let l = &mut self.logins[i];
+        if l.account != self.dialin.account || l.command != self.dialin.command {
+            l.account = self.dialin.account.clone();
+            l.command.clone_from(&self.dialin.command);
+            self.save_logins();
+        }
+    }
+
+    fn save_logins(&mut self) {
+        if let Err(e) = crate::logins::save(&self.logins) {
+            eprintln!("logins: could not save: {e}");
+        }
     }
 
     /// A call this end placed has come up: note how against its contact.
@@ -3845,6 +4041,10 @@ impl ScopeApp {
         self.modulation = modulation;
         self.protection = protection;
         self.dialin = crate::dialin::Settings::recall(&loaded);
+        // The logins file wins over what the settings file kept of the login
+        // in use, so that a login edited by hand there is what is used.
+        let login = crate::logins::find(&self.logins, &self.dialin.login);
+        self.choose_login(login);
         // The line the last run had open. A name and nothing else: whether
         // the account still exists, and whether anything else has claimed the
         // line since, are questions for `restore_line` when it is asked.
@@ -5004,7 +5204,23 @@ impl ScopeApp {
             Step::Files(open) => self.transfer_open = open,
             Step::Network(open) => self.network_open = open,
             Step::Receive => session.receive_into(self.receive_dir.trim().into()),
-            Step::LogIn => session.log_in(),
+            Step::LogIn(name) => {
+                let found = name.as_deref().map(|n| crate::logins::find(&self.logins, n));
+                match found {
+                    Some(None) => {
+                        eprintln!("script: no PPP login named {}", name.unwrap_or_default());
+                    }
+                    Some(Some(i)) => {
+                        self.choose_login(Some(i));
+                        // The window hands settings to the line thread once a
+                        // frame; this login must not wait for that.
+                        session.set_dialin(self.dialin.clone());
+                        self.dialin_sent = Some(self.dialin.clone());
+                        session.log_in();
+                    }
+                    None => session.log_in(),
+                }
+            }
             Step::Web => {
                 self.carry_web = true;
                 session.carry_web(true);
@@ -7128,7 +7344,8 @@ enum Step {
     Receive,
     /// `@login`: what Log in, then PPP does -- answer the far end's login
     /// prompts with the account in the network window and start PPP.
-    LogIn,
+    /// `@login Netstalgia` chooses that PPP login first.
+    LogIn(Option<String>),
     /// `@web`: carry web traffic, as the box in the network window does.
     Web,
 }
@@ -7141,7 +7358,11 @@ fn script_step(line: &str) -> Step {
         return Step::Receive;
     }
     if line == "@login" {
-        return Step::LogIn;
+        return Step::LogIn(None);
+    }
+    if let Some(name) = line.strip_prefix("@login ") {
+        let name = name.trim();
+        return Step::LogIn((!name.is_empty()).then(|| name.to_owned()));
     }
     if line == "@web" {
         return Step::Web;
@@ -7895,7 +8116,9 @@ mod tests {
         assert_eq!(script_step("@until login: "), Step::Until("login: ".to_owned()));
         assert_eq!(script_step("@tab scopes"), Step::Tab("scopes".to_owned()));
         assert_eq!(script_step("@receive"), Step::Receive);
-        assert_eq!(script_step("@login"), Step::LogIn);
+        assert_eq!(script_step("@login"), Step::LogIn(None));
+        assert_eq!(script_step("@login Home RAS "), Step::LogIn(Some("Home RAS".into())));
+        assert_eq!(script_step("@login  "), Step::LogIn(None));
         assert_eq!(script_step("@web"), Step::Web);
         assert_eq!(script_step("@files off"), Step::Files(false));
         assert_eq!(script_step("@network"), Step::Network(true));
