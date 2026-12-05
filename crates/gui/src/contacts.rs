@@ -12,6 +12,14 @@
 //! placed to that number that came up: the modulation, the rate down and the
 //! rate up, and when, in seconds since 1970. A line with no third field is a
 //! contact never called, or never reached.
+//!
+//! A fourth field, if there is one, names the PPP login (see `logins`) that a
+//! call to this contact uses. A contact with a login and no last call has `-`
+//! in the third field:
+//!
+//! ```text
+//! Home RAS | 555 0100 | - | Home
+//! ```
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +41,8 @@ pub struct Contact {
     pub name: String,
     pub number: String,
     pub last: Option<Last>,
+    /// The name of the PPP login a call to this contact uses.
+    pub login: Option<String>,
 }
 
 /// Where the file lives: the same per-user directory as the settings.
@@ -75,7 +85,8 @@ pub fn parse(text: &str) -> Vec<Contact> {
                 let when = words.next()?.parse().ok()?;
                 Some(Last { mode, down, up, when })
             });
-            Some(Contact { name, number, last })
+            let login = fields.next().filter(|f| !f.is_empty()).map(str::to_owned);
+            Some(Contact { name, number, last, login })
         })
         .collect()
 }
@@ -89,6 +100,12 @@ pub fn render(contacts: &[Contact]) -> String {
         text.push_str(&format!("{} | {}", name.trim(), c.number.trim()));
         if let Some(l) = &c.last {
             text.push_str(&format!(" | {} {} {} {}", l.mode.replace(' ', ""), l.down, l.up, l.when));
+        }
+        if let Some(login) = c.login.as_deref().map(|l| l.replace('|', "/")).filter(|l| !l.trim().is_empty()) {
+            if c.last.is_none() {
+                text.push_str(" | -");
+            }
+            text.push_str(&format!(" | {}", login.trim()));
         }
         text.push('\n');
     }
@@ -159,8 +176,16 @@ mod tests {
                 name: "The Internet".into(),
                 number: "638-782-5442".into(),
                 last: Some(Last { mode: "V.92".into(), down: 56000, up: 42666, when: 1_795_507_202 }),
+                login: None,
             },
-            Contact { name: "Telstra TestFax".into(), number: "1300 368 909".into(), last: None },
+            Contact { name: "Telstra TestFax".into(), number: "1300 368 909".into(), last: None, login: None },
+            Contact { name: "Home RAS".into(), number: "555 0100".into(), last: None, login: Some("Home".into()) },
+            Contact {
+                name: "Netstalgia".into(),
+                number: "1 555 0199".into(),
+                last: Some(Last { mode: "V.90".into(), down: 50666, up: 31200, when: 10 }),
+                login: Some("Netstalgia rory".into()),
+            },
         ];
         assert_eq!(parse(&render(&contacts)), contacts);
     }
@@ -183,6 +208,17 @@ mod tests {
         let contacts = parse("# header\n\nno number |\nGood | 123 | rubbish\n");
         assert_eq!(contacts.len(), 1);
         assert_eq!(contacts[0].last, None);
+    }
+
+    #[test]
+    fn a_file_from_before_logins_reads_with_none() {
+        let contacts = parse("The Internet | 638-782-5442 | V.92 56000 42666 1795507202
+Home | 555 | - | Home RAS
+");
+        assert_eq!(contacts[0].login, None);
+        assert!(contacts[0].last.is_some());
+        assert_eq!(contacts[1].login.as_deref(), Some("Home RAS"));
+        assert_eq!(contacts[1].last, None);
     }
 
     #[test]

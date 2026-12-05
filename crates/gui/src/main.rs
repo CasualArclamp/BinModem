@@ -50,6 +50,7 @@ mod console;
 mod contacts;
 mod engine;
 mod live;
+mod logins;
 mod net;
 mod network;
 mod parent_console;

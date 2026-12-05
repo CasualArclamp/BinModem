@@ -926,8 +926,9 @@ link down.
 
 ### Logging in
 
-The Network window has one account, a name and a password. This end logs in
-with it when it calls. A caller must give it when this end answers.
+The Network window has one account in use, a name and a password. This end
+logs in with it when it calls. A caller must give it when this end answers.
+The next section tells how to keep many accounts.
 
 Tick **answer calls with a login prompt** on the machine that will answer. A
 caller then sees what a dial-up provider showed: a banner, `login:`,
@@ -963,6 +964,49 @@ asks for it over PAP or CHAP.
 The password is kept between runs in the settings file of BinModem, in plain
 text. Thus make a new password for this, and do not use a password that you
 use in a different place.
+
+### PPP logins
+
+BinModem can keep many accounts. Each account is a PPP login with a name, a
+user name, a password and a **then type** command. Use the **login** box above
+the fields in the Network window:
+
+- **New** makes a login from the fields. Type a name for it and click **Save**.
+- Select a login in the box to put its user name, password and command into
+  the fields.
+- Changes to the fields go into the selected login immediately.
+- **Rename** gives the selected login a different name.
+- **Delete** removes the selected login. The fields do not change.
+- **none** detaches the fields from all logins.
+
+The selected login is the account for **Log in, then PPP**, **Bring PPP up**
+and `@login`. It is also the account that a caller must give when this end
+answers.
+
+A contact in the dialler can name a login. Right-click the contact and select
+the login in the **PPP login** box. When you call that contact, BinModem
+selects its login. The line under the contact shows the name of the login.
+
+In a script, `@login Netstalgia` selects the login `Netstalgia`, then logs in.
+`@login` alone uses the selected login.
+
+The logins are in `logins.txt`, in the same folder as `contacts.txt` and the
+settings file. Each line is one login:
+
+    Netstalgia | rory | ppp | hunter 2
+
+The fields are the name, the user name, the command and the password. The
+password is the last field. It is all the text after the third bar, thus it
+can contain a bar or a space.
+
+The passwords are in plain text, the same as the password in the settings
+file. A person who can read the file can read the passwords. Thus make new
+passwords for these accounts.
+
+A contact line in `contacts.txt` can have a fourth field: the name of a login.
+When the contact has no last call, the third field is `-`:
+
+    Home RAS | 555 0100 | - | Home
 
 The transcript says who logged in and how. A link that ends says why:
 
