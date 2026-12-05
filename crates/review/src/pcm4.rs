@@ -33,6 +33,10 @@ const HELD: usize = 200_000;
 
 /// Watches for R and its turn to R-bar (8.6.4): "+ + + - - -" at one level,
 /// frame after frame, and then the same moved by three.
+///
+/// R-bar, steady and with no R before it, is R upside down: V.90 has two
+/// rules for a sign (8.5.7 and 8.6.2), digital modems differ in which one
+/// their TRN1d follows, and the receiver trained on TRN1d. Ri settles it.
 #[derive(Debug, Clone, Default)]
 struct RWatch {
     frame: [f64; INTERVALS],
@@ -48,6 +52,9 @@ enum RSeen {
     Turned(u64),
     /// R is arriving this many symbols late: the frames are somewhere else.
     Moved(usize),
+    /// R-bar with no R before it: the signal is upside down, and from here
+    /// it is turned over and R counts as heard.
+    Inverted,
 }
 
 impl RWatch {
@@ -77,6 +84,20 @@ impl RWatch {
                 // R-bar's first frame. TRN2d starts after the other three.
                 let frame_start = symbol.index + 1 - INTERVALS as u64;
                 RSeen::Turned(frame_start + 4 * INTERVALS as u64)
+            }
+            Some(3) => {
+                self.run = if self.moved == 3 { self.run + 1 } else { 1 };
+                self.moved = 3;
+                if self.run < R_HEARD {
+                    return RSeen::Nothing;
+                }
+                for v in &mut self.frame {
+                    *v = -*v;
+                }
+                self.run = 0;
+                self.moved = 0;
+                self.heard = true;
+                RSeen::Inverted
             }
             Some(m) if m != 3 => {
                 self.run = if self.moved == m { self.run + 1 } else { 1 };
@@ -160,6 +181,8 @@ pub(crate) struct Fourth {
     level: f64,
     route: Route,
     r: RWatch,
+    /// Whether Ri showed the signal to be upside down.
+    upside_down: bool,
     ri_from: Option<f64>,
     began: f64,
     frames: Option<Frames>,
@@ -178,6 +201,7 @@ impl Fourth {
             level,
             route,
             r: RWatch::default(),
+            upside_down: false,
             ri_from: None,
             began: now,
             frames: None,
@@ -206,6 +230,17 @@ impl Fourth {
         if self.over {
             return;
         }
+        let turned_over;
+        let symbol = if self.upside_down {
+            turned_over = Symbol {
+                value: -symbol.value,
+                decided: symbol.decided.map(|d| -d),
+                ..*symbol
+            };
+            &turned_over
+        } else {
+            symbol
+        };
         if self.seen.len() < HELD {
             self.seen.push(symbol.value as f32);
         }
@@ -220,7 +255,10 @@ impl Fourth {
                     rx.set_frame_offset(offset);
                 }
                 RSeen::Turned(from) => self.turned(now, from, shared),
-                RSeen::Nothing => {
+                seen @ (RSeen::Inverted | RSeen::Nothing) => {
+                    if seen == RSeen::Inverted {
+                        self.upside_down = !self.upside_down;
+                    }
                     if self.r.heard && !was_heard {
                         rx.set_slicer(Slicer::Binary(self.level));
                         let from = now - R_HEARD as f64 * FRAME;
@@ -437,14 +475,20 @@ impl Fourth {
         let ri_from = self.ri_from.unwrap_or(now - R_HEARD as f64 * FRAME);
         let turn = now - FRAME;
         let levels = std::mem::take(&mut self.seen);
-        self.events.push(
-            self.event(ri_from, turn, Layer::Phase4, "Ri")
-                .summary(format!(
-                    "Ri for {:.0} ms: + + + - - - at the reference level",
-                    1000.0 * (turn - ri_from)
-                ))
-                .pcm(&levels),
-        );
+        let mut ri = self
+            .event(ri_from, turn, Layer::Phase4, "Ri")
+            .summary(format!(
+                "Ri for {:.0} ms: + + + - - - at the reference level",
+                1000.0 * (turn - ri_from)
+            ))
+            .pcm(&levels);
+        if self.upside_down {
+            ri.fields.push((
+                "arrived".to_owned(),
+                "turned over: TRN1d followed the other sign rule, so the rest is read the other way up".to_owned(),
+            ));
+        }
+        self.events.push(ri);
         self.events.push(
             self.event(turn, turn + 4.0 * FRAME, Layer::Phase4, "R-bar-i")
                 .summary("R-bar-i: Ri turned over, 24 symbols".to_owned()),

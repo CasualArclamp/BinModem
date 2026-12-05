@@ -873,8 +873,18 @@ impl JdReader {
 /// Watches for R and its turn to R-bar (8.6.4).
 ///
 /// The equaliser has already turned a line that inverts the signal back
-/// over, so R and R-bar are told apart by their signs. What the watch cannot
-/// take for granted is where the frames are: a jitter buffer's slip moves
+/// over, so R and R-bar are told apart by their signs -- once Ri has said
+/// which way up the equaliser's output is. TRN1d cannot say it for certain:
+/// V.90 gives two rules for a sign, "a scrambler output of 0 represents a
+/// positive voltage" (8.5.7) and "a sign of 0 represents a negative voltage"
+/// (8.6.2), and digital modems differ in which one their TRN1d follows.
+/// Netstalgia's server and D-Modem take one; a server that took the other
+/// trained this end upside down, and its Ri arrived as "- - - + + +" for as
+/// long as it lasted (live-1796440587). Ri itself is not open to doubt, so
+/// the watch that waits for Ri takes a steady R-bar, before any R, as R
+/// turned over ([`RSeen::Inverted`]).
+///
+/// What the watch cannot take for granted is where the frames are: a jitter buffer's slip moves
 /// every symbol after it by a whole number of symbols, and R, which is the
 /// same frame over and over, shows by how many. R-bar is R moved by three,
 /// which no slip of whole milliseconds does.
@@ -887,6 +897,9 @@ struct RWatch {
     heard: bool,
     /// Whether the last whole frame looked like R or R-bar, however moved.
     looked: bool,
+    /// Whether R-bar before any R is R turned over: true for the watch for
+    /// Ri, which settles the sign; false for Rd, which comes after it.
+    settles_sign: bool,
 }
 
 /// What the watch made of a frame.
@@ -897,9 +910,28 @@ enum RSeen {
     Turned(u64),
     /// R is arriving this many symbols late: the frames have moved.
     Moved(usize),
+    /// R-bar, steady and with no R before it: this end has the signal
+    /// upside down. Every symbol from here on is to be turned over, and R
+    /// counts as heard.
+    Inverted,
 }
 
 impl RWatch {
+    /// The watch for Ri, which also settles which way up the signal is.
+    fn for_ri() -> Self {
+        Self { settles_sign: true, ..Self::default() }
+    }
+
+    /// Turned over: what was R-bar is now R, and R has been heard.
+    fn invert(&mut self) {
+        for v in &mut self.frame {
+            *v = -*v;
+        }
+        self.run = 0;
+        self.moved = 0;
+        self.heard = true;
+    }
+
     /// One symbol, and the level R has in each interval.
     fn feed(&mut self, symbol: &pcm::Symbol, levels: &[f64; INTERVALS]) -> RSeen {
         let i = symbol.interval();
@@ -929,6 +961,17 @@ impl RWatch {
                 // R-bar's first frame. TRN2d starts after the other three.
                 let frame_start = symbol.index + 1 - INTERVALS as u64;
                 RSeen::Turned(frame_start + 4 * INTERVALS as u64)
+            }
+            Some(3) if self.settles_sign => {
+                // R-bar with no R before it: R, upside down. Taken once it
+                // has gone on as long as R has to before it is believed.
+                self.run = if self.moved == 3 { self.run + 1 } else { 1 };
+                self.moved = 3;
+                if self.run < R_HEARD {
+                    return RSeen::Nothing;
+                }
+                self.invert();
+                RSeen::Inverted
             }
             Some(m) if m != 3 => {
                 self.run = if self.moved == m { self.run + 1 } else { 1 };
@@ -1537,6 +1580,9 @@ pub struct Modem {
     route: Option<Route>,
     choice: Option<Choice>,
     r_watch: RWatch,
+    /// Whether Ri showed the equaliser's output to be upside down: every
+    /// symbol of phase 4 and data mode is turned over before it is read.
+    upside_down: bool,
     trn2d_from: Option<u64>,
     frames: Option<Frames>,
     received: Vec<bool>,
@@ -1639,7 +1685,8 @@ impl Modem {
             analysis: Analysis::new(),
             route: None,
             choice: None,
-            r_watch: RWatch::default(),
+            r_watch: RWatch::for_ri(),
+            upside_down: false,
             trn2d_from: None,
             frames: None,
             received: Vec::new(),
@@ -2627,7 +2674,11 @@ impl Modem {
         }
     }
 
-    fn phase4_symbol(&mut self, symbol: pcm::Symbol) {
+    fn phase4_symbol(&mut self, mut symbol: pcm::Symbol) {
+        if self.upside_down {
+            symbol.value = -symbol.value;
+            symbol.decided = symbol.decided.map(|d| -d);
+        }
         let (Some(route), Some(choice)) = (self.route.as_ref(), self.choice.as_ref()) else { return };
         if self.trn2d_from.is_none() {
             let level = ucode::level(self.settings.law, self.settings.uinfo);
@@ -2635,6 +2686,12 @@ impl Modem {
             let seen = self.r_watch.feed(&symbol, &[level; INTERVALS]);
             if let RSeen::Moved(late) = seen {
                 self.move_frames(late);
+                return;
+            }
+            if seen == RSeen::Inverted {
+                self.upside_down = !self.upside_down;
+                self.notes.push("Ri arrived turned over: TRN1d took the other sign rule, so phase 4 and data are read the other way up".into());
+                self.rx.set_slicer(Slicer::Binary(level));
                 return;
             }
             if let RSeen::Turned(from) = seen {
@@ -2668,7 +2725,7 @@ impl Modem {
                     self.move_frames(late);
                     return;
                 }
-                RSeen::Nothing => {}
+                RSeen::Nothing | RSeen::Inverted => {}
             }
             if self.rd_watch.heard {
                 if !was_heard {
@@ -3458,5 +3515,90 @@ mod tests {
         let (at, phase) = heard(phase2::Modem::v90_retrain(Pcm::Analogue, FS, far, first.far_info0d()))
             .expect("with no level, the beep was not taken for tone B either");
         assert!((40.06..40.2).contains(&at), "with no level, went on to {phase} at {at:.3} s");
+    }
+    /// `frames` frames of R at `level`, turned over by `sign`, moved on by
+    /// `moved` symbols, from symbol `from`: what the watch made of each.
+    fn r_frames(
+        watch: &mut RWatch,
+        from: u64,
+        frames: usize,
+        moved: usize,
+        sign: f64,
+        level: f64,
+    ) -> Vec<RSeen> {
+        (from..from + (frames * INTERVALS) as u64)
+            .map(|index| {
+                let k = ((index as usize % INTERVALS) + INTERVALS - moved) % INTERVALS;
+                let value = sign * if k < 3 { level } else { -level };
+                let symbol = pcm::Symbol {
+                    index,
+                    raw: index,
+                    value,
+                    decided: None,
+                    line: 0.0,
+                };
+                watch.feed(&symbol, &[level; INTERVALS])
+            })
+            .filter(|&seen| seen != RSeen::Nothing)
+            .collect()
+    }
+
+    /// A digital modem whose TRN1d took the other sign rule (8.5.7 against
+    /// 8.6.2) sends an Ri that arrives as R-bar. The watch for Ri takes it
+    /// for R turned over once it has gone on as long as R must, and from
+    /// there, with the symbols turned over, R-bar-i still marks TRN2d.
+    #[test]
+    fn ri_upside_down_settles_the_sign_and_its_turn_still_marks_trn2d() {
+        let level = 0.12;
+        let mut watch = RWatch::for_ri();
+        let seen = r_frames(&mut watch, 0, R_HEARD, 0, -1.0, level);
+        assert_eq!(seen, vec![RSeen::Inverted], "R turned over is taken once");
+        assert!(watch.heard);
+        // The modem turns every symbol over from here: Ri is R, then R-bar-i.
+        let from = (R_HEARD * INTERVALS) as u64;
+        assert!(r_frames(&mut watch, from, 10, 0, 1.0, level).is_empty());
+        let turn = from + (10 * INTERVALS) as u64;
+        let seen = r_frames(&mut watch, turn, 1, 3, 1.0, level);
+        assert_eq!(seen, vec![RSeen::Turned(turn + 4 * INTERVALS as u64)]);
+    }
+
+    /// An Ri the right way up is R, never a turn; and Rd's watch, which
+    /// comes after the sign is settled, takes R-bar before R for nothing.
+    #[test]
+    fn ri_the_right_way_up_and_rd_are_not_taken_as_turned_over() {
+        let level = 0.12;
+        let mut watch = RWatch::for_ri();
+        assert!(r_frames(&mut watch, 0, 40, 0, 1.0, level).is_empty());
+        assert!(watch.heard);
+        let mut rd = RWatch::default();
+        assert!(r_frames(&mut rd, 0, 40, 0, -1.0, level).is_empty());
+        assert!(!rd.heard);
+    }
+
+    /// live-1796440587: a V.92 server, 1.49 s away, whose TRN1d trained this
+    /// end upside down. Its Ri (39.08 s) arrived as R-bar, the modem waited
+    /// for an R that never came, and both tries ended in "no B1d". Read the
+    /// way Ri says, R-bar-i is found and CP goes out.
+    #[test]
+    #[ignore = "needs captures; see `arrived`"]
+    fn an_ri_turned_over_is_heard_and_cp_follows() {
+        const FS: f64 = 16_000.0;
+        let line = arrived("live-1796440587").expect("live-1796440587 is not there");
+        let mut modem = crate::v90::startup::Analogue::new(FS, 0.0);
+        let mut notes = Vec::new();
+        for &x in &line[(20.2 * FS) as usize..(45.0 * FS) as usize] {
+            modem.step(f64::from(x));
+            notes.extend(modem.take_notes());
+        }
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("Ri arrived turned over")),
+            "{notes:#?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.starts_with("sent CP:")),
+            "{notes:#?}"
+        );
     }
 }
