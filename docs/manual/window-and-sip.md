@@ -117,6 +117,35 @@ and UDP or TCP. Thus you can set up a trunk without an edit to a file.
 Call types `ATD` at the terminal and does not go around the terminal. Thus
 only one path places a call, and you can watch it.
 
+### DTMF
+
+The dialler also works on a sound card line. The foot of the dialler shows
+**Sound card**, and **Call** starts the modem on that line.
+
+![The dialler with the DTMF strip](../images/dialler-dtmf.png)
+
+The **DTMF** strip at the bottom of the dialler has three items:
+
+- **on Call**: `ATD` sends the number as DTMF tones first, then starts the
+  modem. Use it when the sound card connects to a telephone line.
+- **live keys**: each keypad key sends its tones at once. This works when the
+  line has no call.
+- **heard**: the DTMF keys that the modem hears on the line when it has no
+  call. The terminal log shows the same keys.
+
+The tones are those of ITU-T Q.23: the keys `0` to `9`, `*`, `#` and `A` to
+`D`. Each tone is 95 ms, with 95 ms of silence after it. A comma in the number
+is a pause of `S8` seconds. A character from the terminal stops the tones, as
+it stops a call.
+
+A SIP line does not use **on Call**, because its number goes in the call
+request. `--dialler` opens the dialler at start, and `--dtmf` sets **on
+Call**.
+
+The detector is a simple one and is not a full ITU-T Q.24 receiver. BinModem
+has DTMF only: it does not make coin tones or the signal tones between
+exchanges.
+
 The SIP caller also does T.38 fax over UDPTL. During a fax call, BinModem
 sends a re-INVITE to T.38 when it hears the fax tones of the far end. It also
 accepts the same re-INVITE from the far end. If the far end refuses, the call

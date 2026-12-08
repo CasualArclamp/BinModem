@@ -148,6 +148,10 @@ struct Args {
     /// Whether the Setup row stays showing once a line is open: for a
     /// picture of a window that shows what line it is on.
     setup: bool,
+    /// Open the dialler, and whether it dials with DTMF: for a call from a
+    /// sound card with nobody at the window.
+    dialler: bool,
+    dtmf: bool,
     /// Record the line from the start, as the window's Record key would: kept
     /// in `captures` when the window closes or the key is pressed.
     record: bool,
@@ -170,6 +174,8 @@ fn parse() -> Result<Option<Args>, String> {
         fax: false,
         answer_as: None,
         setup: false,
+        dialler: false,
+        dtmf: false,
         record: false,
         review: None,
     };
@@ -207,6 +213,8 @@ fn parse() -> Result<Option<Args>, String> {
             "--fax" => args.fax = true,
             "--answer-as" => args.answer_as = Some(value("--answer-as")?),
             "--setup" => args.setup = true,
+            "--dialler" => args.dialler = true,
+            "--dtmf" => args.dtmf = true,
             "--record" => args.record = true,
             // The recording is optional: without one the tab opens empty,
             // and one is opened or dropped there.
@@ -233,6 +241,8 @@ fn parse() -> Result<Option<Args>, String> {
                      binmodem ... --answer-as fax|modem         press that answer when a SIP call rings\n\
                      binmodem ... --record                      record the line from the start, into captures\n\
                      binmodem ... --setup                       leave the Setup row showing with a line open\n\
+                     binmodem ... --dialler                     open the dialler\n\
+                     binmodem ... --dtmf                        on a sound card, dial the number as DTMF first\n\
                      binmodem --review [path.wav]               read a recording of a call: what was said, and when\n\
                      binmodem [path.wav]                        replay a capture\n\
                      binmodem --capture                         replay the Bell 103 golden vector\n\
@@ -301,6 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(mut args) = parse()? else { return Ok(()) };
     // Taken now, because `args` is picked apart below.
     let (typed, scopes, fax, setup) = (std::mem::take(&mut args.typed), args.scopes, args.fax, args.setup);
+    let (dialler, dtmf) = (args.dialler, args.dtmf);
     let answer_as = args.answer_as.take();
     let review = args.review.take();
 
@@ -375,6 +386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.answer_as(how)?;
             }
             app.keep_setup_showing(setup);
+            app.open_dialler(dialler, dtmf);
             if let Some(recording) = &review {
                 app.open_review(recording.as_deref());
             }

@@ -544,6 +544,9 @@ pub struct LineState {
     /// handshake and none of the delicate ones.
     pub tx_rms: f32,
     pub rx_rms: f32,
+    /// The modem has a call on the line, or a number is on its way out. For
+    /// the dialler on a sound card, which has no call state of its own.
+    pub busy: bool,
 }
 
 /// A transfer in progress: one half of a ZMODEM session and its bookkeeping.
@@ -632,6 +635,12 @@ pub struct Session {
     /// the line -- a data call, a fax, a handshake. The line thread hangs up
     /// and clears it.
     hang_up: AtomicBool,
+    /// Whether a call from a sound card dials its number as DTMF first.
+    dtmf_dial: AtomicBool,
+    /// DTMF keys the window pressed, until the line thread takes them.
+    dtmf_keys: Mutex<Vec<char>>,
+    /// DTMF keys heard on the line, for the window to show.
+    dtmf_heard: Mutex<String>,
     /// Whether V.92 calls are to have PCM upstream, when the window has said:
     /// 0 for nothing said, 1 for off, 2 for on.
     pcm_upstream: std::sync::atomic::AtomicU8,
@@ -787,6 +796,9 @@ impl Default for Session {
             after_echo_canceller: AtomicBool::new(false),
             asked_for_a_line: AtomicBool::new(false),
             hang_up: AtomicBool::new(false),
+            dtmf_dial: AtomicBool::new(false),
+            dtmf_keys: Mutex::default(),
+            dtmf_heard: Mutex::default(),
             pcm_upstream: std::sync::atomic::AtomicU8::new(0),
             quick_connect: std::sync::atomic::AtomicU8::new(0),
             x2: std::sync::atomic::AtomicU8::new(0),
@@ -1034,6 +1046,30 @@ impl Session {
 
     fn take_hang_up(&self) -> bool {
         self.hang_up.swap(false, Ordering::Relaxed)
+    }
+
+    /// Make a call from a sound card dial its number as DTMF first. A SIP
+    /// line ignores this: its number goes in the call request.
+    pub fn set_dtmf_dial(&self, on: bool) {
+        self.dtmf_dial.store(on, Ordering::Relaxed);
+    }
+
+    /// Send one DTMF key on a sound card line that has no call on it.
+    pub fn press_dtmf(&self, key: char) {
+        if let Ok(mut keys) = self.dtmf_keys.lock() {
+            keys.push(key);
+        }
+    }
+
+    /// The DTMF keys heard on the line, oldest first.
+    pub fn dtmf_heard(&self) -> String {
+        self.dtmf_heard.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
+    pub fn clear_dtmf_heard(&self) {
+        if let Ok(mut heard) = self.dtmf_heard.lock() {
+            heard.clear();
+        }
     }
 
     /// Ask the modem to retrain the line: V.34 back through phase 2, on the
@@ -1925,6 +1961,29 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
         }
         if let Some(on) = session.take_x2() {
             modem.set_x2(on);
+        }
+        // DTMF is for the sound card only. A SIP call has its number in the
+        // call request, and tones before the far end answers go nowhere.
+        let on_a_sound_card = matches!(audio.as_ref(), Some(Wire::Audio(_)));
+        modem.set_tone_dial(on_a_sound_card && session.dtmf_dial.load(Ordering::Relaxed));
+        let pressed = session.dtmf_keys.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
+        if on_a_sound_card {
+            for key in pressed {
+                modem.send_dtmf(key);
+            }
+        }
+        let heard = modem.take_dtmf_heard();
+        if !heard.is_empty() {
+            let keys: String = heard.iter().collect();
+            tx.log(Direction::Note, format!("DTMF heard: {keys}"));
+            if let Ok(mut all) = session.dtmf_heard.lock() {
+                all.push_str(&keys);
+                // The last 64 keys are enough for a display.
+                let extra = all.chars().count().saturating_sub(64);
+                if extra > 0 {
+                    *all = all.chars().skip(extra).collect();
+                }
+            }
         }
         if let Some(on) = session.take_k56() {
             modem.set_k56(on);
@@ -2969,6 +3028,7 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                 state.tx_peak = tx_peak;
                 state.tx_rms = tx_rms;
                 state.rx_rms = rx_rms;
+                state.busy = modem.off_hook() || modem.state() != State::Command;
                 state.recording = recording_now
                     .then(|| recording.len() as f64 / 2.0 / FS);
                 let errors = modem.framing_errors();
