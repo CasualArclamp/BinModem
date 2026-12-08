@@ -24,6 +24,7 @@ use at::escape::EscapeDetector;
 use at::result::ResultCode;
 use at::{Action, Interpreter};
 use datapump::AsyncBits;
+use dsp::dtmf;
 use datapump::bell103;
 use datapump::bell202;
 use datapump::bell212;
@@ -1557,6 +1558,18 @@ pub struct Modem {
     /// every other one.
     dial_request: Option<String>,
     answer_request: bool,
+    /// Whether a D command sends its number as DTMF before the call starts.
+    /// For a sound card that is wired to a telephone line. Off for a line
+    /// that places the call itself.
+    tone_dial: bool,
+    /// The DTMF sender: the number of a D command, or keys pressed by hand.
+    dtmf_out: dtmf::Sender,
+    /// A number is on its way out as DTMF, and the call starts after it.
+    dialling: Option<()>,
+    /// The DTMF detector. It listens while the modem is in command state.
+    dtmf_ear: dtmf::Detector,
+    /// The keys the detector found and nobody took yet.
+    dtmf_heard: Vec<char>,
     /// Samples since the call was placed, which is what the line's notes
     /// are timed by.
     call_samples: u64,
@@ -1785,6 +1798,11 @@ impl Modem {
             since_dial_ms: 0,
             dial_request: None,
             answer_request: false,
+            tone_dial: false,
+            dtmf_out: dtmf::Sender::new(fs, dtmf::Timing::default()),
+            dialling: None,
+            dtmf_ear: dtmf::Detector::new(fs),
+            dtmf_heard: Vec::new(),
             call_samples: 0,
             line_notes: Vec::new(),
             network_levels: Vec::new(),
@@ -1872,7 +1890,7 @@ impl Modem {
             self.at.emit(ResultCode::Ok);
             return;
         }
-        if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() {
+        if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() || self.dialling.is_some() {
             self.end_call(Ended::LocalRequest);
         }
     }
@@ -1890,7 +1908,7 @@ impl Modem {
     /// carrier to lose -- the call ends in a BYE, somewhere above the samples
     /// -- so the thing that knows has to say so.
     pub fn carrier_lost(&mut self) {
-        if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() {
+        if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() || self.dialling.is_some() {
             self.end_call(Ended::CarrierLost);
         }
     }
@@ -2016,6 +2034,40 @@ impl Modem {
     /// string acted on twice is a call placed twice.
     pub fn take_dial_request(&mut self) -> Option<String> {
         self.dial_request.take()
+    }
+
+    /// Make each D command send its number as DTMF before the call starts.
+    ///
+    /// This is for a sound card that is wired to a telephone line or to an
+    /// exchange. A line that places the call itself must leave this off.
+    pub fn set_tone_dial(&mut self, on: bool) {
+        self.tone_dial = on;
+    }
+
+    /// Whether a D command sends its number as DTMF.
+    pub fn tone_dial(&self) -> bool {
+        self.tone_dial
+    }
+
+    /// Send one DTMF key at once, as a key pressed on a telephone does.
+    ///
+    /// Only in command state with no call: `false` if there is a call, or if
+    /// `key` is not one of the sixteen keys.
+    pub fn send_dtmf(&mut self, key: char) -> bool {
+        self.state == State::Command && !self.off_hook() && self.dtmf_out.key(key)
+    }
+
+    /// Whether a number is on its way out as DTMF before a call.
+    pub fn dialling_tones(&self) -> bool {
+        self.dialling.is_some()
+    }
+
+    /// The DTMF keys heard on the line since this was last called.
+    ///
+    /// The detector listens while the modem is in command state. During a
+    /// call the line holds a modem signal and the detector does not run.
+    pub fn take_dtmf_heard(&mut self) -> Vec<char> {
+        std::mem::take(&mut self.dtmf_heard)
     }
 
     /// Whether an A command has been given since this was last asked, for a
@@ -2273,7 +2325,7 @@ impl Modem {
         // the far end picks up, and a front panel that showed the lamp out
         // until a pump existed would show it out for the loudest three seconds
         // of the call.
-        self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some()
+        self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() || self.dialling.is_some()
     }
 
     /// Whether the modem is a fax rather than a modem just now (V.250 6.1.10).
@@ -3164,6 +3216,23 @@ impl Modem {
             let whole = (self.elapsed_samples * ms) as u32;
             self.elapsed_samples -= f64::from(whole) / ms;
             self.tick(whole);
+        }
+
+        if self.dialling.is_some() {
+            // The number goes out first. The call starts when it is done.
+            let out = self.dtmf_out.step();
+            if self.dtmf_out.idle() {
+                self.dialling = None;
+                self.place_call(Role::Calling);
+            }
+            return out;
+        }
+        if self.state == State::Command && self.pump.is_none() {
+            // No call: listen for DTMF, and send the keys pressed by hand.
+            if let Some(key) = self.dtmf_ear.feed(line) {
+                self.dtmf_heard.push(key);
+            }
+            return self.dtmf_out.step();
         }
 
         if self.fax.is_some() {
@@ -4532,8 +4601,19 @@ impl Modem {
                         self.quick_memo = memos.get(&number);
                     }
                     self.dialled = Some(number.clone());
-                    self.dial_request = Some(number);
-                    self.place_call(Role::Calling);
+                    self.dial_request = Some(number.clone());
+                    self.dtmf_out.clear();
+                    self.dtmf_ear.reset();
+                    // A number with LOOP in it is a lead back to this
+                    // machine, and nothing is there to dial.
+                    let looped = number.to_ascii_uppercase().contains("LOOP");
+                    if self.tone_dial && !looped && self.dial_tones(&number) {
+                        self.dialling = Some(());
+                        self.since_dial_ms = 0;
+                        self.state = State::Handshaking;
+                    } else {
+                        self.place_call(Role::Calling);
+                    }
                     self.memo_spent = self.quick_memo.is_some()
                         && self.at.modulation.carrier == "V92"
                         && self.quick_connect != QuickConnect::Off;
@@ -4544,7 +4624,7 @@ impl Modem {
                 }
                 Action::HangUp if self.hst_linked() => self.hst_say_goodbye(),
                 Action::HangUp => {
-                    if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() {
+                    if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() || self.dialling.is_some() {
                         self.drop_call();
                     }
                 }
@@ -4570,7 +4650,7 @@ impl Modem {
                     // so nothing from before it survives. Anything on the
                     // line goes, because a fax call and a data call have no
                     // state in common to carry across.
-                    if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() {
+                    if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() || self.dialling.is_some() {
                         self.drop_call();
                     }
                 }
@@ -4605,12 +4685,23 @@ impl Modem {
                     }
                 }
                 Action::ResetProfile(_) | Action::FactoryDefaults(_) => {
-                    if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() {
+                    if self.pump.is_some() || self.negotiation.is_some() || self.bis.is_some() || self.fax.is_some() || self.varc.is_some() || self.hst.is_some() || self.dialling.is_some() {
                         self.drop_call();
                     }
                 }
             }
         }
+    }
+
+    /// Put a number in the DTMF sender. Returns `false` if the number has no
+    /// keys in it.
+    ///
+    /// The comma is the pause of register S8 (V.250 6.3.1.3 and 6.3.9).
+    fn dial_tones(&mut self, number: &str) -> bool {
+        let pause_ms = u32::from(self.at.regs.get(8).unwrap_or(2)) * 1000;
+        let timing = dtmf::Timing { pause_ms, ..dtmf::Timing::default() };
+        self.dtmf_out = dtmf::Sender::new(self.fs, timing);
+        self.dtmf_out.dial(number) > 0
     }
 
     fn place_call(&mut self, role: Role) {
@@ -5914,6 +6005,8 @@ impl Modem {
         }
         self.pump = None;
         self.varc = None;
+        self.dialling = None;
+        self.dtmf_out.clear();
         if let Some(session) = self.hst.as_mut().and_then(hst::call::Call::session_mut) {
             // MNP's LD, for whatever it is worth with the line going down
             // under it: the far end's link notices the silence regardless.
