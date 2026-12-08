@@ -458,6 +458,10 @@ pub struct ScopeApp {
     dial_open: bool,
     dial_number: String,
     dial_last: String,
+    /// The dialler's DTMF strip: whether Call dials the number as DTMF on a
+    /// sound card, and whether each keypad key sends its tones at once.
+    dtmf_dial: bool,
+    dtmf_live: bool,
     /// The dialler's contacts (see `contacts`), and the row being edited:
     /// which one (None for a new one), its name, its number and its login.
     contacts: Vec<crate::contacts::Contact>,
@@ -799,6 +803,8 @@ impl ScopeApp {
             dial_open: false,
             dial_number: String::new(),
             dial_last: String::new(),
+            dtmf_dial: false,
+            dtmf_live: false,
             contacts: crate::contacts::load(),
             contact_edit: None,
             logins: crate::logins::load(),
@@ -2867,7 +2873,11 @@ impl ScopeApp {
         // A call on its way up counts as a call. `is_a_call` is false for one
         // on its way out and for none at all, and the button wanted while a
         // far end is ringing is the one that stops it ringing.
-        let on_a_call = line.is_some_and(|p| sip::ua::state::is_a_call(&p.call));
+        // A sound card is a line too. It has no call state of its own, thus
+        // the modem says whether there is a call.
+        let card = state.open && line.is_none();
+        let on_a_call =
+            line.is_some_and(|p| sip::ua::state::is_a_call(&p.call)) || (card && state.busy);
         // Whose call it would be: the account the line is open on, or, with
         // no line open, the one the credentials window is showing, which is
         // the one an Open would use next.
@@ -2930,6 +2940,9 @@ impl ScopeApp {
                                 for (digit, letters) in row {
                                     if key(ui, digit, letters).clicked() {
                                         self.dial_number = keypad(&self.dial_number, digit);
+                                        if card && self.dtmf_live && !state.busy {
+                                            session.press_dtmf(digit);
+                                        }
                                     }
                                 }
                             });
@@ -3001,13 +3014,13 @@ impl ScopeApp {
                                 session.hang_up();
                             }
                         } else {
-                            let ready = line.is_some()
-                                && !self.dial_number.trim().is_empty()
-                                && missing.is_empty();
+                            let ready = (card || (line.is_some() && missing.is_empty()))
+                                && !self.dial_number.trim().is_empty();
                             // A greyed-out button that does not say why is a fault
                             // report with the fault left out.
-                            let why_not = if line.is_none() {
-                                "There is no SIP line open. Press Connect, below"
+                            let why_not = if line.is_none() && !card {
+                                "There is no line open. Press Connect, below, or open \
+                                 the sound card line"
                                     .to_owned()
                             } else if !missing.is_empty() {
                                 format!(
@@ -3045,6 +3058,7 @@ impl ScopeApp {
                         ui.horizontal(|ui| {
                             let registered = line.is_some_and(|p| p.registered);
                             let (colour, word) = match (registers, registered) {
+                                _ if card => (good, "Sound card"),
                                 (false, _) => (dim, "No registration"),
                                 (true, true) => (good, "Online"),
                                 (true, false) => (bad, "Offline"),
@@ -3055,6 +3069,9 @@ impl ScopeApp {
                             // them.
                             dot(ui, colour);
                             let explained = match line {
+                                None if card => "The line is the sound card. Call starts the \
+                                                 modem on it"
+                                    .to_owned(),
                                 None => "No SIP line is open. Connect, below, opens one on \
                                          the account named here"
                                     .to_owned(),
@@ -3072,7 +3089,7 @@ impl ScopeApp {
                             };
                             ui.label(RichText::new(word).monospace().color(colour))
                                 .on_hover_text(explained);
-                            if let Some(name) = &account {
+                            if let Some(name) = account.as_ref().filter(|_| !card) {
                                 ui.label(RichText::new(name).monospace().color(dim));
                             }
                         });
@@ -3157,13 +3174,54 @@ impl ScopeApp {
                         if let Some(why) = line.and_then(|p| p.last_error.as_ref()) {
                             ui.label(RichText::new(why).small().color(bad));
                         }
+
+                        // The DTMF strip. All that is DTMF is here, and the
+                        // keypad above stays as it was.
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("DTMF").monospace().small().color(dim));
+                            if ui
+                                .checkbox(&mut self.dtmf_dial, RichText::new("on Call").small())
+                                .on_hover_text(
+                                    "On a sound card line: Call and ATD send the number as \
+                                     DTMF tones first, and then start the modem. Use it when \
+                                     the sound card is wired to a telephone line. A comma in \
+                                     the number is a pause of S8 seconds. A SIP line does not \
+                                     use this: its number goes in the call request",
+                                )
+                                .changed()
+                            {
+                                session.set_dtmf_dial(self.dtmf_dial);
+                            }
+                            ui.checkbox(&mut self.dtmf_live, RichText::new("live keys").small())
+                                .on_hover_text(
+                                    "On a sound card line with no call: each keypad key \
+                                     sends its DTMF tones at once, as a telephone does",
+                                );
+                        });
+                        let heard = session.dtmf_heard();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("heard").monospace().small().color(dim))
+                                .on_hover_text(
+                                    "The DTMF keys heard on the line while the modem has no \
+                                     call. The terminal log shows them too",
+                                );
+                            // The last keys only: the strip is as wide as the keypad.
+                            let skip = heard.chars().count().saturating_sub(18);
+                            let tail: String = heard.chars().skip(skip).collect();
+                            ui.label(RichText::new(tail).monospace().color(good));
+                            if !heard.is_empty() && ui.small_button("clear").clicked() {
+                                session.clear_dtmf_heard();
+                            }
+                        });
                     });
                     ui.separator();
                     from_contacts = self.contacts_column(ui, dim);
                 });
                 if let Some(number) = from_contacts {
                     self.dial_number = number;
-                    if line.is_some() && missing.is_empty() && !on_a_call {
+                    if (card || (line.is_some() && missing.is_empty())) && !on_a_call {
                         self.dial_last.clone_from(&self.dial_number);
                         self.use_contact_login();
                         session.type_bytes(dial_command(&self.dial_number).as_bytes());
@@ -5123,6 +5181,18 @@ impl ScopeApp {
     /// Leave the Setup row showing with a line open, as its button does.
     pub fn keep_setup_showing(&mut self, on: bool) {
         self.setup_open |= on;
+    }
+
+    /// What `--dialler` and `--dtmf` asked for: the dialler open, and its
+    /// DTMF "on Call" tick set.
+    pub fn open_dialler(&mut self, open: bool, dtmf: bool) {
+        self.dial_open |= open;
+        if dtmf {
+            self.dtmf_dial = true;
+            if let Source::Live(session) = &self.source {
+                session.set_dtmf_dial(true);
+            }
+        }
     }
 
     /// What `--type` and `--scopes` asked for: lines to type at the modem

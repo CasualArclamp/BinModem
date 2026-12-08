@@ -3227,7 +3227,7 @@ impl Modem {
             }
             return out;
         }
-        if self.state == State::Command && self.pump.is_none() {
+        if self.state == State::Command && !self.off_hook() {
             // No call: listen for DTMF, and send the keys pressed by hand.
             if let Some(key) = self.dtmf_ear.feed(line) {
                 self.dtmf_heard.push(key);
