@@ -73,6 +73,9 @@ struct Outcome {
     /// was still arriving, and whether those lines were there as a picture.
     seen: Vec<usize>,
     seen_in_tone: bool,
+    /// The most lines the answering end ever showed past the ones that were
+    /// the page for good: the lines after a frame that was missing.
+    past_a_gap: usize,
 }
 
 /// Two fax calls against each other, with `noise` applied to what reaches the
@@ -101,6 +104,7 @@ fn call(
             }
             outcome.heard.push(message.frame);
         }
+        outcome.past_a_gap = outcome.past_a_gap.max(answerer.lines().len() - answerer.lines_firm());
         if answerer.phase() == Phase::Receiving && outcome.page.is_none() {
             let lines = answerer.lines().len();
             if outcome.seen.last() != Some(&lines) {
@@ -265,6 +269,11 @@ fn a_burst_of_noise_costs_a_colour_page_frames_and_not_the_picture() {
     let got = call(&mut caller, &mut answerer, 180.0, &mut burst);
     ended_well(&caller, &answerer);
     assert!(got.heard.iter().filter(|f| **f == Frame::Pps).count() >= 2, "nothing was asked for again: {:?}", got.heard);
+    // While the frames were missing, the page past them was there to look
+    // at, and it was taken back when they came.
+    assert!(got.past_a_gap >= 16, "{} lines were shown past the missing frames", got.past_a_gap);
+    assert!(answerer.lines_revision() > 0);
+    assert_eq!(answerer.lines().len(), answerer.lines_firm());
     let arrived = got.picture.expect("no picture arrived");
     assert_eq!(arrived.jpeg, stream, "the stream came out different");
     assert!(arrived.samples == decoded.samples);

@@ -754,6 +754,10 @@ pub struct Arriving {
     /// The same lines as a picture, if the page has tone: greyscale or
     /// colour, in the codes it was sent in.
     pub tone: Option<fax::picture::Picture>,
+    /// Whether these lines take the place of the ones the window has from
+    /// `from` on. Under error correction the lines past a missing frame are
+    /// shown as they decode without it, and made again when the frame comes.
+    pub revised: bool,
 }
 
 /// The pages of a fax to send as pictures with tone, one for each page or
@@ -948,6 +952,20 @@ impl Session {
     /// behind wants the page that is arriving, not the one before.
     fn push_fax_lines(&self, arriving: Arriving) {
         let Ok(mut waiting) = self.fax_arriving.lock() else { return };
+        if arriving.revised
+            && let Some(w) = waiting.as_mut()
+            && w.page == arriving.page
+            && (w.from..w.from + w.lines.len()).contains(&arriving.from)
+        {
+            // Lines made again from part way down what is waiting: the
+            // window has none of those yet, so they are put right here.
+            let keep = arriving.from - w.from;
+            w.lines.truncate(keep);
+            if let Some(tone) = w.tone.as_mut() {
+                tone.samples.truncate(keep * tone.width * tone.components);
+                tone.height = tone.height.min(keep);
+            }
+        }
         match waiting.as_mut() {
             Some(w) if w.page == arriving.page && w.from + w.lines.len() == arriving.from => {
                 w.resolution = arriving.resolution;
@@ -1456,6 +1474,9 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
     // of this one -- has a different number in its call, or fewer lines than
     // were handed over, and gets a new number.
     let (mut fax_page_number, mut fax_lines_handed, mut fax_sheet) = (0u64, 0usize, 0usize);
+    // How many of the lines handed over were the page for good, and the
+    // call's count of the times the rest were made again.
+    let (mut fax_lines_firm, mut fax_revision) = (0usize, 0u64);
 
     // Whether the SIP call was doing anything last time round, and whether
     // the modem ever took this call up, so that either one ending can be
@@ -1909,12 +1930,23 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
             .filter(|c| c.role() == fax::call::Role::Answerer)
         {
             let lines = call.lines();
+            // Lines shown past a missing frame have been made again: hand
+            // over again everything that was not the page for good.
+            let mut revised = false;
+            if call.lines_revision() != fax_revision {
+                fax_revision = call.lines_revision();
+                if fax_lines_firm < fax_lines_handed {
+                    fax_lines_handed = fax_lines_firm;
+                    revised = true;
+                }
+            }
             if lines.len() < fax_lines_handed || call.sheet() != fax_sheet {
                 fax_page_number += 1;
                 fax_lines_handed = 0;
                 fax_sheet = call.sheet();
+                revised = false;
             }
-            if lines.len() > fax_lines_handed {
+            if lines.len() > fax_lines_handed || revised {
                 session.push_fax_lines(Arriving {
                     page: fax_page_number,
                     sheet: fax_sheet,
@@ -1922,9 +1954,11 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                     from: fax_lines_handed,
                     lines: lines[fax_lines_handed..].to_vec(),
                     tone: call.arriving_picture(fax_lines_handed, lines.len()),
+                    revised,
                 });
                 fax_lines_handed = lines.len();
             }
+            fax_lines_firm = call.lines_firm().min(fax_lines_handed);
         }
         while let Some((sheet, page)) = modem.take_received_page() {
             // A page with tone leaves its picture at the same moment, under
@@ -3559,6 +3593,7 @@ mod arriving_tests {
             from,
             lines: (from..from + count).map(|y| vec![y % 2 == 0; 4]).collect(),
             tone: None,
+            revised: false,
         }
     }
 
@@ -3569,6 +3604,28 @@ mod arriving_tests {
         session.push_fax_lines(batch(0, 3, 2));
         assert_eq!(session.take_fax_lines(), Some(batch(0, 0, 5)));
         assert_eq!(session.take_fax_lines(), None, "taken twice");
+    }
+
+    #[test]
+    fn lines_made_again_take_the_place_of_the_ones_waiting() {
+        // Lines 3 and 4 were shown past a missing frame, and are made again
+        // before the window took them: only the new ones are handed over.
+        let session = Session::default();
+        session.push_fax_lines(batch(0, 0, 5));
+        let mut again = batch(0, 3, 4);
+        again.lines[0] = vec![true; 4];
+        again.revised = true;
+        session.push_fax_lines(again.clone());
+        let got = session.take_fax_lines().expect("nothing waiting");
+        assert_eq!((got.from, got.lines.len()), (0, 7));
+        assert_eq!(got.lines[3..], again.lines[..]);
+        // Made again from before what is waiting: the window has some of
+        // them, and is told to take them back.
+        session.push_fax_lines(batch(0, 7, 2));
+        let mut again = batch(0, 5, 3);
+        again.revised = true;
+        session.push_fax_lines(again.clone());
+        assert_eq!(session.take_fax_lines(), Some(again));
     }
 
     #[test]

@@ -269,6 +269,17 @@ impl Collector {
         self.frames.iter().map_while(|f| f.as_deref())
     }
 
+    /// Frame `number`'s data, if it has arrived intact.
+    pub fn data(&self, number: usize) -> Option<&[u8]> {
+        self.frames.get(number).and_then(|f| f.as_deref())
+    }
+
+    /// One more than the number of the last frame that has arrived: how far
+    /// down the block the frames reach, gaps and all.
+    pub fn span(&self) -> usize {
+        self.frames.iter().rposition(Option::is_some).map_or(0, |last| last + 1)
+    }
+
     /// How many frames have arrived intact.
     pub fn count(&self) -> usize {
         self.frames.iter().filter(|f| f.is_some()).count()

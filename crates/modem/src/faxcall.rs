@@ -292,6 +292,9 @@ pub struct FaxCall {
     /// and nothing at the calling end. Kept only until the far end has shown
     /// it is doing T.30 after all.
     v8: Option<v8line::Modem>,
+    /// What V.8 has done on this call, a step at a time and in order, for
+    /// the far-end panel: "ANSam sent", "CM heard" and so on.
+    v8_steps: Vec<&'static str>,
     /// Whether V.34 half-duplex is offered ([`with_v34`](Self::with_v34)).
     v34_offered: bool,
     /// This end's fax modulations as a V.8 menu names them: what a joint
@@ -477,6 +480,7 @@ impl FaxCall {
             v34_turned: false,
             v34_held: 0,
             v34_drained: 0,
+            v8_steps: Vec::new(),
             far_menu: None,
             joint_menu: None,
             ear: FaxEar::new(fs),
@@ -751,6 +755,51 @@ impl FaxCall {
         }
     }
 
+    /// What V.8 did on this call, for the far-end panel, in rows: its steps
+    /// in the order they happened, the menu the calling end offered, and the
+    /// joint menu. Nothing on a call where V.8 never had the line.
+    pub fn v8_rows(&self) -> Vec<(&'static str, String)> {
+        fn words(menu: &v8::Menu) -> String {
+            let function = match menu.function {
+                v8::CallFunction::Data => "data",
+                v8::CallFunction::TransmitFax => "fax, sending",
+                v8::CallFunction::ReceiveFax => "fax, receiving",
+                v8::CallFunction::Textphone => "textphone (V.18)",
+                v8::CallFunction::Videotext => "videotext (T.101)",
+                v8::CallFunction::MultimediaTerminal => "multimedia (H.324)",
+            };
+            let modes: Vec<&str> = menu.modulations.iter().map(v8::Modulation::name).collect();
+            if modes.is_empty() {
+                format!("{function}: no modulation")
+            } else {
+                format!("{function}: {}", modes.join(", "))
+            }
+        }
+        let mut rows = Vec::new();
+        if self.v8_steps.is_empty() {
+            return rows;
+        }
+        rows.push(("V.8", self.v8_steps.join(" · ")));
+        // The calling end's menu is the offer. At the calling end the far
+        // menu is the joint menu, which has its own row.
+        if self.call.role() == Role::Answerer
+            && let Some(menu) = self.far_menu.as_ref()
+        {
+            rows.push(("V.8 offered", words(menu)));
+        }
+        if let Some(menu) = self.joint_menu.as_ref() {
+            rows.push(("V.8 agreed", words(menu)));
+        }
+        rows
+    }
+
+    /// One more step of V.8, if it is not the one before.
+    fn v8_step(&mut self, step: &'static str) {
+        if self.v8_steps.last() != Some(&step) {
+            self.v8_steps.push(step);
+        }
+    }
+
     /// What the V.34 modem settled, for the far-end panel, in rows: nothing
     /// until V.8 has agreed V.34.
     pub fn v34_rows(&self) -> Vec<(&'static str, String)> {
@@ -835,6 +884,18 @@ impl FaxCall {
     /// The lines of the page arriving, as far as it has been decoded.
     pub fn lines(&self) -> &[Vec<bool>] {
         self.call.lines()
+    }
+
+    /// How many of the lines are the page for good. Under error correction
+    /// the lines past a missing frame are shown too, until the frame comes.
+    pub fn lines_firm(&self) -> usize {
+        self.call.lines_firm()
+    }
+
+    /// A count that moves each time lines past
+    /// [`lines_firm`](Self::lines_firm) are taken back or made again.
+    pub fn lines_revision(&self) -> u64 {
+        self.call.lines_revision()
     }
 
     /// The resolution the page is arriving at, as the DCS said.
@@ -1522,9 +1583,42 @@ impl FaxCall {
         }
         let was = v8.status();
         let out = v8.step(input);
+        // The steps, for the panel: what this end sends while V.8 has the
+        // line, and the far end's menu when it has been read.
+        let sending = if v8.has_the_line() {
+            match v8.phase() {
+                "ANSam" => Some("ANSam sent"),
+                "Te" => Some("ANSam heard"),
+                "CM" => Some("CM sent"),
+                "CJ" => Some("CJ sent"),
+                "JM" => Some("JM sent"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let menu_now = self.far_menu.is_none() && v8.far_menu().is_some();
         if self.far_menu.is_none() {
             self.far_menu = v8.far_menu();
         }
+        let settled = v8.status();
+        // The far end's menu first: what this end sends next, its JM or its
+        // CJ, is its answer to it.
+        if menu_now {
+            self.v8_step(if role == Role::Answerer { "CM heard" } else { "JM heard" });
+        }
+        if let Some(step) = sending {
+            self.v8_step(step);
+        }
+        if was == v8line::Status::Negotiating && !self.v8_steps.is_empty() {
+            match settled {
+                v8line::Status::Agreed(_) if role == Role::Answerer => self.v8_step("CJ heard"),
+                v8line::Status::NoNegotiation if role == Role::Answerer => self.v8_step("no call menu"),
+                v8line::Status::NoNegotiation => self.v8_step("no V.8 at the far end"),
+                _ => {}
+            }
+        }
+        let v8 = self.v8.as_mut()?;
         match (was, v8.status()) {
             (v8line::Status::Negotiating, v8line::Status::Negotiating) if v8.has_the_line() => {
                 self.drop_the_line();
@@ -2280,6 +2374,14 @@ mod tests {
         assert_eq!(answerer.joint_menu(), Some(jm));
         assert_eq!(caller.far_menu(), Some(jm), "the caller's far menu is the JM");
         assert_eq!(answerer.far_menu(), Some(cm), "the answerer's far menu is the CM");
+        // And the steps of V.8, for the panel, in the order of the line.
+        let steps = |call: &FaxCall| call.v8_rows().first().map(|(_, words)| words.clone());
+        assert_eq!(steps(&answerer).as_deref(), Some("ANSam sent · CM heard · JM sent · CJ heard"));
+        assert_eq!(steps(&caller).as_deref(), Some("ANSam heard · CM sent · JM heard · CJ sent"));
+        let labels: Vec<&str> = answerer.v8_rows().iter().map(|(name, _)| *name).collect();
+        assert_eq!(labels, ["V.8", "V.8 offered", "V.8 agreed"]);
+        let labels: Vec<&str> = caller.v8_rows().iter().map(|(name, _)| *name).collect();
+        assert_eq!(labels, ["V.8", "V.8 agreed"]);
     }
 
     /// The recorded V.34 fax's call menu, answered by an end that offers

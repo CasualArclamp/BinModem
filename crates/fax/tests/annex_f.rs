@@ -1303,3 +1303,66 @@ fn a_change_of_mode_goes_as_figure_f5_4_draws_it() {
     assert_eq!((got[0].1.resolution, &got[0].1.lines), (Resolution::Standard, &first_page.lines));
     assert_eq!((got[1].1.resolution, &got[1].1.lines), (Resolution::Fine, &second_page.lines));
 }
+
+/// A real machine's PPS after a PPR counts the frames of that partial page,
+/// which are only the frames it sent again (T.30 A.4.3): 256 frames, a PPR for
+/// two of them, and the next PPS says two. The block is still as long as its
+/// first PPS said, and all of it goes into the page, and the block after it
+/// goes in where that one ends.
+///
+/// This crate's own source says the length of the block each time, so the
+/// source here is a script.
+#[test]
+fn a_pps_after_a_ppr_that_counts_only_the_frames_sent_again_keeps_the_block() {
+    const RATE: u32 = 28_800;
+    let page = a_busy_page(60);
+    let octets = ecm::pack(&Coding::Mmr.encode(&page.lines, Resolution::Standard, 0));
+    let data = ecm::frames(&octets, ecm::FRAME_OCTETS);
+    assert!(data.len() >= 4, "the page is {} frames, too few for two blocks", data.len());
+    // Two blocks: three frames, the middle one lost, and then the rest.
+    let (block, rest) = data.split_at(3);
+    let first = ecm::partial_page(&[(0, block[0].as_slice()), (2, block[2].as_slice())], RATE);
+    let again = ecm::partial_page(&[(1, block[1].as_slice())], RATE);
+    let rest_numbered: Vec<(u8, &[u8])> =
+        rest.iter().enumerate().map(|(i, d)| (i as u8, d.as_slice())).collect();
+    let second = ecm::partial_page(&rest_numbered, RATE);
+    let tsi = Message::new(Frame::Tsi, true)
+        .and_more()
+        .with_fif(&t30::identification_field("61377770000"));
+    let pps = |command: PostMessage, block: u8, frames: usize| {
+        Message::new(Frame::Pps, true).with_fif(&ecm::pps_field(command, 0, block, frames))
+    };
+    let mut source = Script::new(vec![
+        Step::Await(Frame::Dis),
+        Step::Say(vec![tsi, dcs(false)]),
+        Step::Await(Frame::Cfr),
+        Step::Ones,
+        Step::Page(first.into()),
+        Step::Say(vec![pps(PostMessage::Null, 0, 3)]),
+        Step::Await(Frame::Ppr),
+        Step::Ones,
+        Step::Page(again.into()),
+        Step::Say(vec![pps(PostMessage::Null, 0, 1)]),
+        Step::Await(Frame::Mcf),
+        Step::Ones,
+        Step::Page(second.into()),
+        Step::Say(vec![pps(PostMessage::Eop, 1, rest.len())]),
+        Step::Await(Frame::Mcf),
+        Step::Say(vec![Message::new(Frame::Dcn, true)]),
+    ]);
+    let mut answerer = answerer(false);
+    let setup = Setup {
+        rate: RATE,
+        ..Setup::default()
+    };
+    let record = run(&mut source, &mut answerer, &setup);
+    assert!(source.done, "the script stopped at {:?}", source.steps.front());
+    assert_eq!(answerer.trouble, None);
+    assert_eq!(
+        names(&record.answerer),
+        ["CSI", "DIS", "CFR", "silent", "PPR", "silent", "MCF", "silent", "MCF"]
+    );
+    let got = received(&mut answerer);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].1.lines == page.lines, "frames of the block were left out of the page");
+}

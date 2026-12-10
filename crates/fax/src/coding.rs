@@ -148,7 +148,7 @@ pub fn line_at(ends: &[usize], sent: usize) -> f64 {
 }
 
 /// Bits in and lines out, whichever coding the page is in.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Decoder {
     T4(t4::Decoder),
     Mmr(mmr::Decoder),
@@ -198,6 +198,15 @@ impl Decoder {
             Self::Mmr(d) => d.feed_bits(bits),
             Self::Jbig(d) => d.feed_bits(bits),
             Self::Jpeg(d) => d.feed_bits(bits),
+        }
+    }
+
+    /// Carry on past data that makes no sense, where the coding would end
+    /// the page there: for a look at a page with a piece missing, and never
+    /// for the page that is kept.
+    pub fn set_tolerant(&mut self, on: bool) {
+        if let Self::Jpeg(d) = self {
+            d.set_tolerant(on);
         }
     }
 

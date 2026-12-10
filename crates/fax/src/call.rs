@@ -114,6 +114,21 @@ pub struct Exchanged {
     pub ours: bool,
 }
 
+/// The page arriving as it can be shown while a frame of it is missing: the
+/// decoder as it stood at the gap, given nothing for each missing frame and
+/// then the frames that came after.
+///
+/// What it shows past the gap is not the page. It is there to be looked at
+/// until the missing frames come, and then it goes.
+#[derive(Debug)]
+struct Preview {
+    decoder: coding::Decoder,
+    /// The first frame missing, which is where the decoder was copied.
+    from: usize,
+    /// The next frame of the block to go in.
+    next: usize,
+}
+
 /// How far the call has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -475,7 +490,15 @@ pub struct Call {
     /// the decoder: confirmed blocks and then the unbroken run of the block in
     /// hand.
     ecm_fed: usize,
+    /// The page past a missing frame, to look at, while there is one.
+    preview: Option<Preview>,
+    /// Counts each time lines that were shown past a missing frame were
+    /// taken back or made again.
+    revision: u64,
     ecm_expected: usize,
+    /// The page and block a PPR has asked for more of. The next PPS for that
+    /// block counts the frames sent again, not the frames of the block.
+    ecm_asked: Option<(u8, u8)>,
     ecm_confirmed: Option<(u8, u8)>,
     /// The answer to go out next, and where the call goes once it has.
     response: Option<Message>,
@@ -631,7 +654,10 @@ impl Call {
             collector: ecm::Collector::new(),
             ecm_octets: Vec::new(),
             ecm_fed: 0,
+            preview: None,
+            revision: 0,
             ecm_expected: 0,
+            ecm_asked: None,
             ecm_confirmed: None,
             response: None,
             after_answering: Phase::AwaitingDisconnect,
@@ -837,7 +863,7 @@ impl Call {
                 Some(burst)
             }
             Role::Answerer => {
-                let lines = self.decoder.lines().len();
+                let lines = self.shown().lines().len();
                 if lines == 0 {
                     return None;
                 }
@@ -867,7 +893,7 @@ impl Call {
     /// Lines `from..to` of the page arriving, as a picture, if it is one
     /// with tone: the same lines [`lines`](Self::lines) has as ink.
     pub fn arriving_picture(&self, from: usize, to: usize) -> Option<Picture> {
-        self.decoder.picture_part(from, to)
+        self.shown().picture_part(from, to)
     }
 
     /// Pages finished so far in this call, taken or not.
@@ -892,13 +918,36 @@ impl Call {
 
     /// Lines of the page that have arrived.
     pub fn lines_received(&self) -> usize {
-        self.decoder.lines().len()
+        self.shown().lines().len()
     }
 
     /// The lines themselves, as far as the page has been decoded: the whole
     /// page once it is over, and the top of it while it is arriving.
+    ///
+    /// Under error correction, while a frame is missing, the lines after it
+    /// are here too, as the frames that did arrive decode without it: wrong,
+    /// most likely, and replaced when the frame comes. The lines before
+    /// [`lines_firm`](Self::lines_firm) are the page.
     pub fn lines(&self) -> &[Vec<bool>] {
-        self.decoder.lines()
+        self.shown().lines()
+    }
+
+    /// How many of [`lines`](Self::lines) are the page for good: the ones
+    /// decoded from frames with none missing before them.
+    pub fn lines_firm(&self) -> usize {
+        self.decoder.lines().len()
+    }
+
+    /// A count that moves each time lines past
+    /// [`lines_firm`](Self::lines_firm) that were shown are no longer what
+    /// they were: a missing frame came, or the block was given up on.
+    pub fn lines_revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The decoder to show the page arriving from.
+    fn shown(&self) -> &coding::Decoder {
+        self.preview.as_ref().map_or(&self.decoder, |p| &p.decoder)
     }
 
     /// What the line should be doing at this instant.
@@ -1002,6 +1051,7 @@ impl Call {
                 if self.collector.count() != before {
                     self.timer = T2_SECONDS;
                     self.follow_ecm_page();
+                    self.follow_past_gaps();
                 }
             }
             Phase::Receiving => {
@@ -1356,7 +1406,9 @@ impl Call {
                         Coding::ModifiedHuffman
                     };
                     self.collector = ecm::Collector::new();
+                    self.drop_preview();
                     self.ecm_octets.clear();
+                    self.ecm_asked = None;
                     self.ecm_confirmed = None;
                     self.answered = None;
                     if self.v34 {
@@ -2187,6 +2239,15 @@ impl Call {
         let Some((command, page, block, frames)) = ecm::read_pps(fif) else {
             return;
         };
+        // The frame count is that of the partial page (T.30 A.4.3), and
+        // after a PPR the partial page is only the frames sent again: a
+        // machine that sent 256 frames and then 2 of them again says 2. The
+        // block is as long as its first PPS said.
+        let frames = if self.ecm_asked == Some((page, block)) {
+            self.ecm_expected.max(frames)
+        } else {
+            frames
+        };
         self.ecm_expected = frames;
         if self.collector.count() == 0 && self.ecm_confirmed == Some((page, block)) {
             // This block was confirmed and the confirmation was lost, so the
@@ -2197,10 +2258,13 @@ impl Call {
         }
         if self.collector.complete(frames) {
             let data = self.collector.take_block(frames);
+            self.drop_preview();
             self.ecm_octets.extend_from_slice(&data);
+            self.ecm_asked = None;
             self.ecm_confirmed = Some((page, block));
             self.block_accepted(command, Frame::Mcf);
         } else {
+            self.ecm_asked = Some((page, block));
             let fif = ecm::ppr_field(frames, |i| self.collector.has(i));
             self.respond(Message::new(Frame::Ppr, false).with_fif(&fif), Phase::Receiving);
         }
@@ -2224,6 +2288,8 @@ impl Call {
             .and_then(|&code| ecm::PostMessage::from_code(code))
             .unwrap_or(ecm::PostMessage::Null);
         let data = self.collector.take_block(self.ecm_expected.max(1));
+        self.drop_preview();
+        self.ecm_asked = None;
         self.ecm_octets.extend_from_slice(&data);
         self.block_accepted(command, Frame::Err);
     }
@@ -2262,6 +2328,59 @@ impl Call {
         }
     }
 
+    /// Keep the page past a missing frame up to date, to look at.
+    ///
+    /// [`follow_ecm_page`](Self::follow_ecm_page) stops at the first frame
+    /// missing, and on a line that loses one frame in a hundred that is where
+    /// the page stops being drawn until the block is over and the frame has
+    /// been sent again. This carries on in a copy of the decoder: 256 octets
+    /// of nothing for each frame missing, and the frames after it as they
+    /// are. A T.4 page finds its place again at the next end of line; the
+    /// other codings show what they show.
+    fn follow_past_gaps(&mut self) {
+        let leading = self.collector.leading().count();
+        let span = self.collector.span();
+        if span <= leading {
+            self.drop_preview();
+            return;
+        }
+        if self.preview.as_ref().is_none_or(|p| p.from != leading) {
+            // A frame that was missing has come, and the next gap is further
+            // down: what was shown past the old one is made again from here.
+            self.drop_preview();
+            let mut decoder = self.decoder.clone();
+            decoder.set_tolerant(true);
+            self.preview = Some(Preview {
+                decoder,
+                from: leading,
+                next: leading,
+            });
+        }
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let nothing = [0u8; ecm::FRAME_OCTETS];
+        // A frame's length: all but the last of a page are the same.
+        let size = (0..span)
+            .filter_map(|i| self.collector.data(i))
+            .map(<[u8]>::len)
+            .max()
+            .unwrap_or(ecm::FRAME_OCTETS)
+            .min(ecm::FRAME_OCTETS);
+        while preview.next < span {
+            let data = self.collector.data(preview.next).unwrap_or(&nothing[..size]);
+            preview.decoder.feed_bits(&ecm::unpack(data));
+            preview.next += 1;
+        }
+    }
+
+    /// The page past a missing frame is no longer to be shown.
+    fn drop_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.revision += 1;
+        }
+    }
+
     /// Finish a page that arrived in frames.
     ///
     /// Everything confirmed has gone into the decoder by now, bar what the
@@ -2288,6 +2407,7 @@ impl Call {
 
     /// Clear the decoder for the page about to arrive.
     fn new_sheet(&mut self) {
+        self.drop_preview();
         self.decoder.reset_to(self.coding);
         self.kept = false;
         self.sheet = self.pages_received + 1;
