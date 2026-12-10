@@ -476,6 +476,9 @@ pub struct Call {
     /// hand.
     ecm_fed: usize,
     ecm_expected: usize,
+    /// The page and block a PPR has asked for more of. The next PPS for that
+    /// block counts the frames sent again, not the frames of the block.
+    ecm_asked: Option<(u8, u8)>,
     ecm_confirmed: Option<(u8, u8)>,
     /// The answer to go out next, and where the call goes once it has.
     response: Option<Message>,
@@ -632,6 +635,7 @@ impl Call {
             ecm_octets: Vec::new(),
             ecm_fed: 0,
             ecm_expected: 0,
+            ecm_asked: None,
             ecm_confirmed: None,
             response: None,
             after_answering: Phase::AwaitingDisconnect,
@@ -1357,6 +1361,7 @@ impl Call {
                     };
                     self.collector = ecm::Collector::new();
                     self.ecm_octets.clear();
+                    self.ecm_asked = None;
                     self.ecm_confirmed = None;
                     self.answered = None;
                     if self.v34 {
@@ -2187,6 +2192,15 @@ impl Call {
         let Some((command, page, block, frames)) = ecm::read_pps(fif) else {
             return;
         };
+        // The frame count is that of the partial page (T.30 A.4.3), and
+        // after a PPR the partial page is only the frames sent again: a
+        // machine that sent 256 frames and then 2 of them again says 2. The
+        // block is as long as its first PPS said.
+        let frames = if self.ecm_asked == Some((page, block)) {
+            self.ecm_expected.max(frames)
+        } else {
+            frames
+        };
         self.ecm_expected = frames;
         if self.collector.count() == 0 && self.ecm_confirmed == Some((page, block)) {
             // This block was confirmed and the confirmation was lost, so the
@@ -2198,9 +2212,11 @@ impl Call {
         if self.collector.complete(frames) {
             let data = self.collector.take_block(frames);
             self.ecm_octets.extend_from_slice(&data);
+            self.ecm_asked = None;
             self.ecm_confirmed = Some((page, block));
             self.block_accepted(command, Frame::Mcf);
         } else {
+            self.ecm_asked = Some((page, block));
             let fif = ecm::ppr_field(frames, |i| self.collector.has(i));
             self.respond(Message::new(Frame::Ppr, false).with_fif(&fif), Phase::Receiving);
         }
@@ -2224,6 +2240,7 @@ impl Call {
             .and_then(|&code| ecm::PostMessage::from_code(code))
             .unwrap_or(ecm::PostMessage::Null);
         let data = self.collector.take_block(self.ecm_expected.max(1));
+        self.ecm_asked = None;
         self.ecm_octets.extend_from_slice(&data);
         self.block_accepted(command, Frame::Err);
     }
