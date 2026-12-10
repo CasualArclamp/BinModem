@@ -485,7 +485,7 @@ pub enum Scheme {
 /// before the first line is the tail of a training sequence through a
 /// descrambler, and 4.1.2 puts an EOL in front of the first line precisely so
 /// that a receiver can start there.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Decoder {
     scheme: Scheme,
     width: usize,

@@ -10,6 +10,8 @@
 //! same things at the same times as the call that was recorded. Each frame
 //! heard is printed, and each JPEG stream that arrived goes to
 //! `FAX_CAPTURE_OUT` (a folder), if that is set, with the picture as a PPM.
+//! So does the page as it was shown each time a PPR went: the lines past the
+//! frames that were missing are in it.
 
 use modem::FaxCall;
 
@@ -22,6 +24,7 @@ fn answer_a_fax_capture_again() {
     let fs = f64::from(wav.sample_rate);
     let mut call = FaxCall::answer(fs, "").with_v34(true);
     let mut phase = "";
+    let mut pprs = 0;
     for (i, &s) in wav.channel(0).iter().enumerate() {
         call.step(f64::from(s));
         let now = i as f64 / fs;
@@ -33,10 +36,23 @@ fn answer_a_fax_capture_again() {
             if exchanged.ours {
                 println!("{now:8.3}s sent  {:?}", exchanged.frame);
             }
+            if exchanged.ours && exchanged.frame == fax::t30::Frame::Ppr {
+                pprs += 1;
+                let shown = call.arriving_picture(0, call.lines_received());
+                if let (Some(out), Some(picture)) = (&out, shown) {
+                    let mut ppm = format!("P6 {} {} 255\n", picture.width, picture.height).into_bytes();
+                    ppm.extend_from_slice(&picture.rgb());
+                    std::fs::write(format!("{out}/shown-at-ppr-{pprs}.ppm"), ppm).expect("could not write the picture");
+                }
+            }
         }
         if call.phase_name() != phase {
             phase = call.phase_name();
-            println!("{now:8.3}s -- {phase}, {} lines", call.lines_received());
+            println!(
+                "{now:8.3}s -- {phase}, {} lines, {} for good",
+                call.lines_received(),
+                call.lines_firm()
+            );
         }
         while let Some((sheet, picture)) = call.take_received_picture() {
             println!(
@@ -55,6 +71,9 @@ fn answer_a_fax_capture_again() {
                 std::fs::write(format!("{out}/sheet-{sheet}.ppm"), ppm).expect("could not write the picture");
             }
         }
+    }
+    for (name, words) in call.v8_rows().into_iter().chain(call.v34_rows()) {
+        println!("{name:>16}  {words}");
     }
     println!("trouble: {:?}, pages: {}", call.trouble(), call.pages_received());
 }

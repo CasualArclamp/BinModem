@@ -215,6 +215,8 @@ pub struct Decoder {
     gamut: Option<Gamut>,
     illuminant: Option<[u8; 4]>,
     damaged: bool,
+    /// Carry on down the scan after data that makes no sense.
+    tolerant: bool,
     /// One past EOI, once it has come.
     end: Option<usize>,
 }
@@ -243,8 +245,19 @@ impl Decoder {
             gamut: None,
             illuminant: None,
             damaged: false,
+            tolerant: false,
             end: None,
         }
+    }
+
+    /// Carry on down the scan after data that makes no sense, in place of
+    /// ending the page there: a block that cannot be read is left as far as
+    /// it got, and the next is read from where it stopped.
+    ///
+    /// For a look at a page with a piece missing. What comes out past the
+    /// damage is not the picture that was sent.
+    pub fn set_tolerant(&mut self, on: bool) {
+        self.tolerant = on;
     }
 
     pub fn width(&self) -> usize {
@@ -680,6 +693,7 @@ impl Decoder {
         let per_mcu: usize = frame.components.iter().map(|c| c.h * c.v).sum();
         let mut blocks = vec![[0i32; 64]; per_mcu * frame.mcus_across];
         let mut block = 0;
+        let tolerant = self.tolerant;
         for mcu in 0..frame.mcus_across {
             if self.restart_interval > 0 && scan.mcus > 0 && scan.mcus.is_multiple_of(self.restart_interval) {
                 // A restart marker is due (E.2.4, F.2.2.5): the bits left of
@@ -693,8 +707,9 @@ impl Decoder {
                         scan.predictions = [0; 4];
                     }
                     Some([0xFF, code]) if *code != 0 => {
-                        return if mcu == 0 { Ok(false) } else { Err(Stop::Corrupt) };
+                        return if mcu == 0 || tolerant { Ok(false) } else { Err(Stop::Corrupt) };
                     }
+                    Some(_) if tolerant => {}
                     Some(_) => return Err(Stop::Corrupt),
                 }
             }
@@ -703,43 +718,66 @@ impl Decoder {
                 let ac = self.ac[component.ac].as_ref().ok_or(Stop::Corrupt)?;
                 let quant = self.quant[component.quant].as_ref().ok_or(Stop::Corrupt)?;
                 for part in 0..component.h * component.v {
-                    // F.2.2.1: the DC term is a difference from the last of
-                    // this component.
-                    let size = match dc.decode(&mut scan.bits, &self.data) {
+                    let coefficients = &mut blocks[block];
+                    let data = &self.data;
+                    let mut begun = false;
+                    let mut read = || -> Result<(), Stop> {
+                        // F.2.2.1: the DC term is a difference from the last
+                        // of this component.
+                        let size = dc.decode(&mut scan.bits, data)?;
+                        begun = true;
+                        if size > 11 {
+                            return Err(Stop::Corrupt);
+                        }
+                        scan.predictions[index] += scan.bits.value(size, data)?;
+                        coefficients[0] = scan.predictions[index] * i32::from(quant[0]);
+                        // F.2.2.2: runs of zeros and the coefficient that
+                        // ends each, in zig-zag order, until EOB or the 63rd.
+                        let mut k = 1;
+                        while k < 64 {
+                            let symbol = ac.decode(&mut scan.bits, data)?;
+                            let (run, size) = (usize::from(symbol >> 4), symbol & 15);
+                            if size == 0 {
+                                if run != 15 {
+                                    break;
+                                }
+                                k += 16;
+                                continue;
+                            }
+                            k += run;
+                            if k > 63 {
+                                return Err(Stop::Corrupt);
+                            }
+                            let value = scan.bits.value(size, data)?;
+                            coefficients[usize::from(ZIGZAG[k])] = value * i32::from(quant[k]);
+                            k += 1;
+                        }
+                        Ok(())
+                    };
+                    match read() {
+                        Ok(()) => {}
+                        Err(Stop::Starved) => return Err(Stop::Starved),
                         // A marker where an MCU would start is where the
                         // scan ends: the bits before it were padding, which
                         // is all ones and so never a whole code (F.1.2.3).
-                        Err(Stop::Marker) if index == 0 && part == 0 => {
+                        Err(Stop::Marker) if index == 0 && part == 0 && !begun && !tolerant => {
                             return if mcu == 0 { Ok(false) } else { Err(Stop::Corrupt) };
                         }
-                        other => other?,
-                    };
-                    if size > 11 {
-                        return Err(Stop::Corrupt);
-                    }
-                    scan.predictions[index] += scan.bits.value(size, &self.data)?;
-                    let coefficients = &mut blocks[block];
-                    coefficients[0] = scan.predictions[index] * i32::from(quant[0]);
-                    // F.2.2.2: runs of zeros and the coefficient that ends
-                    // each, in zig-zag order, until EOB or the 63rd.
-                    let mut k = 1;
-                    while k < 64 {
-                        let symbol = ac.decode(&mut scan.bits, &self.data)?;
-                        let (run, size) = (usize::from(symbol >> 4), symbol & 15);
-                        if size == 0 {
-                            if run != 15 {
-                                break;
+                        Err(stop) if !tolerant => return Err(stop),
+                        Err(Stop::Marker) => {
+                            // A restart marker is somewhere to start again
+                            // from. Any other marker ends the scan.
+                            match data.get(scan.bits.pos + 1) {
+                                Some(marker::RST0..=marker::RST7) => {
+                                    scan.bits.pos += 2;
+                                    scan.bits.left = 0;
+                                    scan.predictions = [0; 4];
+                                }
+                                _ => return Ok(false),
                             }
-                            k += 16;
-                            continue;
                         }
-                        k += run;
-                        if k > 63 {
-                            return Err(Stop::Corrupt);
-                        }
-                        let value = scan.bits.value(size, &self.data)?;
-                        coefficients[usize::from(ZIGZAG[k])] = value * i32::from(quant[k]);
-                        k += 1;
+                        // The block is left as far as it got.
+                        Err(_) => {}
                     }
                     block += 1;
                 }

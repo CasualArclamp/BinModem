@@ -6344,13 +6344,17 @@ impl ScopeApp {
             ("far CM", "The octets of the far end's CM as they were on the line, without the synchronisation (V.8 clause 5)"),
             ("far maker", "The first block of the far end's V.8 bis non-standard field (8.5): the T.35 country code and the provider code"),
             ("far guess", "Who made the far end, deduced from what only one maker's modems do. A guess with its reason: no modem says its name"),
+            ("V.8", "The steps of V.8 on this fax call, in the order they happened: the answer tone ANSam, the call menu CM, the joint menu JM, and CJ that ends the call menu"),
+            ("V.8 offered", "The calling fax's call menu (CM): what the call is for, and every modulation it has"),
+            ("V.8 agreed", "The joint menu (JM): what the two ends have in common. V.34 half-duplex here makes the call Super G3"),
         ] {
             if let Some((_, words)) = f.distant.iter().find(|(label, _)| *label == name) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(name).size(12.0).color(theme::dim()));
                     let text = RichText::new(words).size(12.0).color(theme::bright());
-                    ui.label(if name == "far end" || name == "far guess" { text } else { text.monospace() });
+                    let prose = name == "far end" || name == "far guess" || name.starts_with("V.8");
+                    ui.label(if prose { text } else { text.monospace() });
                 })
                 .response
                 .on_hover_text(hover);

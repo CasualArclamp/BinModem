@@ -2646,6 +2646,7 @@ impl Modem {
         // MPh exchange settled and what its receiver trained to, beside the
         // menus V.8 exchanged to get there.
         if let Some(fax) = self.fax_call() {
+            rows.extend(fax.v8_rows());
             rows.extend(fax.v34_rows());
         }
         rows

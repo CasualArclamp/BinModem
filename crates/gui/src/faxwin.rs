@@ -702,6 +702,20 @@ impl Scan {
         self.finish_rows();
     }
 
+    /// Take back the lines from `from` on: they were shown past a missing
+    /// frame, and the lines that take their place are on their way.
+    fn take_back(&mut self, from: usize) {
+        if from >= self.lines.len() {
+            return;
+        }
+        self.lines.truncate(from);
+        if let Some((picture, _)) = self.tone.as_mut() {
+            picture.samples.truncate(from * picture.width * picture.components);
+            picture.height = picture.height.min(from);
+        }
+        self.redraw();
+    }
+
     /// Every row again, from the lines kept.
     fn redraw(&mut self) {
         self.pixels.clear();
@@ -1689,6 +1703,9 @@ impl Fax {
         if let Some(scan) = self.scan.as_mut() {
             scan.page = arriving.page;
             scan.sheet = arriving.sheet;
+            if arriving.revised {
+                scan.take_back(arriving.from);
+            }
             scan.extend_in_tone(arriving.from, arriving.lines, arriving.tone);
             scan.last_line = now;
         }
@@ -2891,6 +2908,32 @@ mod tests {
     }
 
     #[test]
+    fn lines_shown_past_a_missing_frame_are_replaced_when_they_are_made_again() {
+        // Under error correction the lines past a missing frame are shown as
+        // they decode without it. When the frame comes, the lines from there
+        // on are handed over again, and take the place of what was shown.
+        let batch = |from: usize, count: usize, ink: bool, revised: bool| Arriving {
+            page: 3,
+            sheet: 1,
+            resolution: Resolution::Standard,
+            from,
+            lines: lines_of(count, ink),
+            tone: None,
+            revised,
+        };
+        let mut fax = Fax::new();
+        fax.arriving(batch(0, 10, false, false), 1.0);
+        // Ten lines that are wrong, and more of them than the page has there.
+        fax.arriving(batch(10, 10, true, false), 1.1);
+        fax.arriving(batch(10, 6, false, true), 1.2);
+        let scan = fax.scan.as_ref().expect("no page");
+        assert_eq!(scan.lines, lines_of(16, false), "the wrong lines are still there");
+        // And the page carries on from there.
+        fax.arriving(batch(16, 4, false, false), 1.3);
+        assert_eq!(fax.scan.as_ref().map(|s| s.lines.len()), Some(20));
+    }
+
+    #[test]
     fn a_page_handed_over_before_its_last_lines_is_not_drawn_twice() {
         // The line thread hands over lines and then the page, and the window
         // takes them in whatever order it happens to look.
@@ -2902,6 +2945,7 @@ mod tests {
             from,
             lines: page.lines[from..to].to_vec(),
             tone: None,
+            revised: false,
         };
         let mut fax = Fax::new();
         assert!(fax.arriving(batch(0, 30), 1.0), "the top of a page is a new page");
@@ -2924,6 +2968,7 @@ mod tests {
             from: 0,
             lines: page.lines[..5].to_vec(),
             tone: None,
+            revised: false,
         };
         assert!(fax.arriving(next, 3.0));
         assert!(fax.incoming.is_none(), "the last page is still there");
@@ -2943,6 +2988,7 @@ mod tests {
                 from: 0,
                 lines: page_of(25).lines,
                 tone: None,
+                revised: false,
             },
             0.0,
         );
@@ -3030,6 +3076,7 @@ mod tests {
                     from: had,
                     lines: page.lines[had..lines].to_vec(),
                     tone: None,
+                    revised: false,
                 },
                 0.0,
             );
@@ -3124,6 +3171,7 @@ mod tests {
                 from: 0,
                 lines: page.lines[..4].to_vec(),
                 tone: None,
+                revised: false,
             };
             assert!(fax.arriving(arriving, n as f64), "page {sheet} is not a new page");
             fax.arrived(sheet, page.clone());
@@ -3163,6 +3211,7 @@ mod tests {
             from: 0,
             lines: pages[0].lines[..2].to_vec(),
             tone: None,
+            revised: false,
         };
         assert!(fax.arriving(arriving, 9.0));
         assert!(fax.earlier.is_empty(), "the last call's pages are still there");
@@ -3722,6 +3771,7 @@ mod tests {
             from,
             lines: page.lines[from..to].to_vec(),
             tone: Some(part(from, to)),
+            revised: false,
         };
         let mut fax = Fax::new();
         assert!(fax.arriving(batch(0, 16), 0.0));
