@@ -12,8 +12,9 @@
 //!
 //! PPP starts the moment the far end's first LCP frame arrives, whatever the
 //! script was waiting for. And a far end that goes quiet once the password is
-//! in, or says nothing at all from the start, is taken to be waiting for this
-//! end to start PPP itself.
+//! in, or says nothing at all from the start, or puts up a screen that asks
+//! for no login and then waits, is taken to be waiting for this end to start
+//! PPP itself.
 
 use crate::{Account, PppWatch};
 
@@ -21,8 +22,10 @@ use crate::{Account, PppWatch};
 /// a prompt.
 pub const QUIET_MS: u32 = 400;
 
-/// A far end that has said nothing at all this long after connecting is not
-/// going to ask for a login; it is waiting for PPP.
+/// A far end that has been quiet this long without asking for a name is not
+/// going to ask for a login; it is waiting for PPP. It may have said nothing
+/// at all since connecting, or it may have put up a menu that ends in some
+/// other question.
 pub const SILENT_MS: u32 = 8_000;
 
 /// How long to wait for a prompt before giving up on the script.
@@ -177,8 +180,15 @@ impl Script {
         }
 
         match self.stage {
-            Stage::Name if !self.heard_anything && self.stage_ms >= SILENT_MS => {
-                self.notes.push("the far end said nothing, so this end starts PPP".to_owned());
+            Stage::Name if self.quiet_ms >= SILENT_MS => {
+                self.notes.push(
+                    if self.heard_anything {
+                        "the far end asked for no login and went quiet, so this end starts PPP"
+                    } else {
+                        "the far end said nothing, so this end starts PPP"
+                    }
+                    .to_owned(),
+                );
                 self.finish(Outcome::Ppp { early: Vec::new() });
             }
             Stage::Name | Stage::Password if self.stage_ms >= PROMPT_MS => {
@@ -315,6 +325,34 @@ mod tests {
         let mut s = script();
         s.tick(SILENT_MS);
         assert_eq!(s.take_outcome(), Some(Outcome::Ppp { early: vec![] }));
+    }
+
+    /// Issue 168: a board whose first screen is a menu that ends in a
+    /// question of its own, and that takes PPP at any time. The script used
+    /// to wait the whole of [`PROMPT_MS`] and then give up.
+    #[test]
+    fn a_far_end_that_shows_a_menu_with_no_login_prompt_is_waiting_for_ppp() {
+        let mut s = script();
+        s.feed(b"\x1b[2J\r\nNetstalgia Online\r\n 1) Mail\r\n 2) Files\r\n\r\nANSI colour? Y / n ");
+        s.tick(SILENT_MS - 1);
+        assert_eq!(s.take_outcome(), None, "did not wait for the far end to go quiet");
+        assert!(s.take_output().is_empty(), "typed at a screen that asked for no login");
+        s.tick(1);
+        assert_eq!(s.take_outcome(), Some(Outcome::Ppp { early: vec![] }));
+        assert!(s.take_notes().iter().any(|n| n.contains("asked for no login")));
+    }
+
+    /// A slow banner is not a reason to start PPP: the quiet is counted from
+    /// the last thing the far end said, and a prompt after it is answered.
+    #[test]
+    fn a_banner_that_comes_slowly_still_gets_its_login_answered() {
+        let mut s = script();
+        for _ in 0..4 {
+            s.feed(b"Connecting you now...\r\n");
+            s.tick(SILENT_MS - 1);
+            assert_eq!(s.take_outcome(), None, "started PPP while the far end was still talking");
+        }
+        assert_eq!(hear(&mut s, "login: "), "guest\r");
     }
 
     #[test]

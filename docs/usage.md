@@ -953,6 +953,8 @@ On the machine that calls, **Log in, then PPP** does the login:
 - It types the **then type** command at the prompt after them, which is `ppp`
   unless changed.
 - It starts PPP when the first frame of the far end arrives.
+- It starts PPP itself when the far end is quiet for 8 seconds and has not
+  asked for a name. Some boards show a menu first and then wait for PPP.
 
 The text of the far end is on the screen during this. A far end that refuses
 the password or asks for the login again stops the procedure. The terminal
