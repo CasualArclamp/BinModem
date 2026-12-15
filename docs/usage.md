@@ -196,6 +196,11 @@ rates that the selected modulation has. A request to Bell 103 for 2400 is not
 a slow connection but an error. The window shows the command as you compose
 it, and Send types it. No part of this goes around the AT interface.
 
+The modulations are a list that scrolls, with one line for each. Hold the
+pointer on a line to read the full description. The description of the
+selected modulation is below the list. The window is never taller than the
+program window: if it needs more height, it scrolls.
+
 A rate ceiling is the most useful of these settings. Sixteen points at 2400
 need approximately 20 dB of signal to noise. Four points at 1200 need
 approximately 13. On a line that cannot give the first,
@@ -799,6 +804,21 @@ The **Files** button opens ZMODEM. It shows:
 
 A rewind occurs because an error is recovered when the sender goes back over
 data that it already sent.
+
+### A line that drops out
+
+A SIP route can lose packets in a burst. The far end then sends silence for a
+moment. Two things keep the transfer.
+
+- The modem holds the call when the carrier goes. `S10` sets the time, in
+  tenths of a second. The default is 14, which is 1.4 s. If the carrier comes
+  back in that time, the call continues. For a route with long dropouts, type
+  `ATS10=50` before you dial.
+- ZMODEM asks again. The receiver sends its position each 10 s while nothing
+  good arrives. The sender sends the end of the file again if no answer
+  comes. A transfer waits 120 s for a quiet line before it stops.
+
+If the call ends, the transfer ends at once and the window says so.
 
 It is not an ITU Recommendation, and there are no clause numbers to cite. The
 reference is *The ZMODEM Inter Application File Transfer Protocol* by Chuck

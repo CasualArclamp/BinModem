@@ -498,6 +498,9 @@ pub struct ScopeApp {
     /// pair of wires.
     varc_bis: (u8, bool),
     advanced: bool,
+    /// Whether the AT+MS window was open last frame, so that the frame it
+    /// opens on can bring the chosen modulation into view in its list.
+    advanced_was: bool,
     /// The same, for `AT+ES` and `AT+DS`.
     protection: Protection,
     /// The network window changed `protection` and the modem has not been
@@ -819,6 +822,7 @@ impl ScopeApp {
             varc_asks: (0, 0, 0),
             varc_bis: (0, false),
             advanced: false,
+            advanced_was: false,
             protection: Protection::default(),
             protection_owed: false,
             protection_open: false,
@@ -1187,6 +1191,16 @@ impl ScopeApp {
                 self.audio_error = Some(e);
             }
         }
+    }
+
+    /// Rows of the modulation list that show at one time in the AT+MS window.
+    const CARRIER_ROWS: f32 = 10.0;
+
+    /// The most height a window of settings can have and still be all on
+    /// the screen: the program's own window, less a title bar and a margin.
+    /// Past this the window scrolls.
+    fn window_room(ctx: &egui::Context) -> f32 {
+        (ctx.content_rect().height() - 72.0).max(200.0)
     }
 
     /// Modulations the modem will accept, in the order the box shows them.
@@ -3858,235 +3872,275 @@ impl ScopeApp {
     /// from what the terminal sees the moment either changed. The command being
     /// composed is on the face of the window, so nothing here is hidden.
     fn advanced_modulation(&mut self, ui: &mut egui::Ui, session: &Arc<live::Session>) {
-        let dim = theme::ink(Color32::from_rgb(140, 150, 165));
         // Copied out because the window's own close button wants `&mut bool`
         // and so does everything inside it.
         let mut open = self.advanced;
+        // The frame the window opens on, and only that one.
+        let opening = self.advanced && !self.advanced_was;
+        self.advanced_was = self.advanced;
         egui::Window::new("AT+MS - modulation")
             .open(&mut open)
             .resizable(false)
             .default_width(460.0)
+            // Room to be as tall as what is in it; it is never taller.
+            .default_height(Self::window_room(ui.ctx()))
             .show(ui.ctx(), |ui| {
-                egui::Grid::new("ms")
-                    .num_columns(2)
-                    .spacing([14.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("modulation").monospace().color(dim));
-                        ui.vertical(|ui| {
+                // As tall as what is in it, and never taller than the
+                // screen: past that it scrolls. With bars that are there to
+                // be seen, here and on the list inside: the ordinary ones
+                // show only under the pointer, and a list that does not look
+                // as if it scrolls is a list with ten modulations in it.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .max_height(Self::window_room(ui.ctx()))
+                    .show(ui, |ui| self.modulation_form(ui, session, opening));
+            });
+        self.advanced = open;
+    }
+
+    /// What the AT+MS window holds.
+    fn modulation_form(&mut self, ui: &mut egui::Ui, session: &Arc<live::Session>, opening: bool) {
+        let dim = theme::ink(Color32::from_rgb(140, 150, 165));
+        egui::Grid::new("ms")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("modulation").monospace().color(dim));
+                ui.vertical(|ui| {
+                    // A list that scrolls, a line for each. All of
+                    // them written out in full was twenty-five
+                    // paragraphs, and a window taller than the
+                    // screen it was on: its Send button could not
+                    // be reached. What a modulation is, in full, is
+                    // on its row to hover over and under the list
+                    // for the one chosen.
+                    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                    let mut list = egui::ScrollArea::vertical()
+                        .id_salt("ms-carriers")
+                        .max_height(row * Self::CARRIER_ROWS)
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+                    if opening {
+                        // The one chosen, in the middle of what shows.
+                        let above = (self.carrier as f32 - (Self::CARRIER_ROWS - 1.0) / 2.0).max(0.0);
+                        list = list.vertical_scroll_offset(above * row);
+                    }
+                    list.show(ui, |ui| {
                             for (i, (name, label)) in Self::CARRIERS.iter().enumerate() {
-                                if ui
-                                    .radio(self.carrier == i, format!("{label}  ({name})"))
-                                    .clicked()
-                                {
+                                let chosen = self.carrier == i;
+                                let key = ui
+                                    .radio(chosen, format!("{}  ({name})", brief(label)))
+                                    .on_hover_text(*label);
+                                if key.clicked() {
                                     self.carrier = i;
                                     self.modulation.fit(i);
                                 }
                             }
                         });
-                        ui.end_row();
+                    ui.label(RichText::new(Self::CARRIERS[self.carrier].1).small().color(dim));
+                });
+                ui.end_row();
 
-                        ui.label(RichText::new("negotiate").monospace().color(dim));
-                        ui.checkbox(
-                            &mut self.modulation.automode,
-                            "ask the far end first, and use what both have (V.8)",
-                        )
-                        .on_hover_text(
-                            "V.250 6.4.1: automode enables or disables automatic modulation negotiation, e.g. ITU-T Rec. V.8. With it on, the two modems exchange call menus over V.21 and both enter the same modulation instead of each guessing. Off means the one chosen above and nothing else",
-                        );
-                        ui.end_row();
+                ui.label(RichText::new("negotiate").monospace().color(dim));
+                ui.checkbox(
+                    &mut self.modulation.automode,
+                    "ask the far end first, and use what both have (V.8)",
+                )
+                .on_hover_text(
+                    "V.250 6.4.1: automode enables or disables automatic modulation negotiation, e.g. ITU-T Rec. V.8. With it on, the two modems exchange call menus over V.21 and both enter the same modulation instead of each guessing. Off means the one chosen above and nothing else",
+                );
+                ui.end_row();
 
-                        ui.label(RichText::new("V.8 bis").monospace().color(dim));
-                        ui.checkbox(&mut self.v8bis, "open the call with a V.8 bis transaction, in front of V.8")
-                            .on_hover_text(
-                                "AT+A8E=,,,1 (V.251). The answering end asks what the caller can do, the caller chooses a mode, and V.8 then follows that choice. A far end with no V.8 bis is heard answering and gets V.8 as before; answering one, this end tries three times first, which is some seconds before its answer tone",
-                            );
-                        ui.end_row();
+                ui.label(RichText::new("V.8 bis").monospace().color(dim));
+                ui.checkbox(&mut self.v8bis, "open the call with a V.8 bis transaction, in front of V.8")
+                    .on_hover_text(
+                        "AT+A8E=,,,1 (V.251). The answering end asks what the caller can do, the caller chooses a mode, and V.8 then follows that choice. A far end with no V.8 bis is heard answering and gets V.8 as before; answering one, this end tries three times first, which is some seconds before its answer tone",
+                    );
+                ui.end_row();
 
-                        // V.ARC through V.8 bis: for a call that is not
-                        // dialled as V.ARC, and becomes one if the far end
-                        // turns out to be another of these.
-                        ui.label("");
-                        ui.add_enabled_ui(self.v8bis, |ui| {
-                            ui.horizontal(|ui| {
-                                const OFFERS: [(u8, bool, &str); 4] = [
-                                    (0, false, "do not list V.ARC"),
-                                    (1, false, "list V.ARC"),
-                                    (2, false, "list V.ARC/QAM"),
-                                    (3, false, "list V.ARC/PCM"),
-                                ];
-                                // A setting saved when one pair of wires was
-                                // a choice is the same mode now.
-                                self.varc_bis.1 = false;
-                                let name = OFFERS.iter().find(|o| (o.0, o.1) == self.varc_bis).map_or(OFFERS[0].2, |o| o.2);
-                                egui::ComboBox::from_id_salt("varc-bis")
-                                    .width(190.0)
-                                    .selected_text(name)
-                                    .show_ui(ui, |ui| {
-                                        for (mode, two_wire, name) in OFFERS {
-                                            ui.selectable_value(&mut self.varc_bis, (mode, two_wire), name);
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(
-                                        "AT+VARCBIS. Say in the V.8 bis transaction, in its non-standard field, that this modem has V.ARC as well as what is chosen above. If the far end says the same the call goes to V.ARC, by V.8 and then V.ARC's own handshake; if it does not, or is not BinModem, the call is what it would have been. Set it at both ends",
-                                    );
-                                ui.label(RichText::new("in the transaction, and go to it if the far end does too").small().color(dim));
-                            });
-                        });
-                        ui.end_row();
-
-                        // V.ARC's single-carrier modes: the three things the
-                        // receiver would otherwise choose for itself.
-                        if let Some(levels) = self.single_carrier() {
-                            ui.label(RichText::new("by hand").monospace().color(dim));
-                            ui.horizontal(|ui| {
-                                let (baud, code, bits) = &mut self.varc_asks;
-                                egui::ComboBox::from_id_salt("varc-baud")
-                                    .width(96.0)
-                                    .selected_text(if *baud == 0 { "baud: auto".to_owned() } else { format!("{baud} baud") })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(baud, 0, "auto");
-                                        for choice in [128_000u32, 64_000, 32_000, 16_000, 8_000, 4_000, 2_000, 1_000] {
-                                            ui.selectable_value(baud, choice, choice.to_string());
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(
-                                        "The symbol rate this end asks to be sent to at. The nearest the sound card has is used: its rate over three for QAM, twice that for PCM, and halves of those. Auto is the fastest, slowed only if nothing is heard",
-                                    );
-                                egui::ComboBox::from_id_salt("varc-code")
-                                    .width(88.0)
-                                    .selected_text(if *code == 0 { "code: auto".to_owned() } else { format!("code 0.{code:02}") })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(code, 0, "auto");
-                                        for choice in [93u8, 75, 50, 33, 25] {
-                                            ui.selectable_value(code, choice, format!("0.{choice:02}"));
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(
-                                        "How much of each Reed-Solomon codeword is data. 0.93 for a good line; 0.25 reads a line at 6 dB. Auto is whichever carries most",
-                                    );
-                                let most = if levels { 16u8 } else { 24 };
-                                let least = if levels { 1u8 } else { 2 };
-                                *bits = if *bits == 0 { 0 } else { (*bits).clamp(least, most) };
-                                let name = |b: u8| format!("{}{}", 1u64 << b, if levels { "PCM" } else { "QAM" });
-                                egui::ComboBox::from_id_salt("varc-bits")
-                                    .width(120.0)
-                                    .selected_text(if *bits == 0 { "grid: auto".to_owned() } else { name(*bits) })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(bits, 0, "auto");
-                                        for choice in least..=most {
-                                            ui.selectable_value(bits, choice, format!("{} ({choice} bits)", name(choice)));
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(
-                                        "Bits a symbol, whatever the line measures. Ask for more than it bears and nothing arrives: each bit wants about 3 dB for QAM and 6 dB for PCM",
-                                    );
-                            });
-                            ui.end_row();
-                            ui.label("");
-                            ui.label(
-                                RichText::new("AT+VARC. What this end asks the far end to send it; set the other window for the other way")
-                                    .small()
-                                    .color(dim),
-                            );
-                            ui.end_row();
-                        }
-
-                        ui.label(RichText::new("line rate").monospace().color(dim));
-                        ui.horizontal(|ui| {
-                            // Only the rates this modulation has. They are not
-                            // free numbers -- asking Bell 103 for 2400 is not a
-                            // slow connection, it is an error, and V.250 5.4.2
-                            // says a modem should refuse it.
-                            let rates = Modulation::rates(self.carrier);
-                            if rates == [0] {
-                                ui.label(RichText::new("whatever the lead measures").color(dim));
-                                return;
-                            }
-                            let before =
-                                (self.modulation.min_rate, self.modulation.max_rate);
-                            ui.label(RichText::new("from").color(dim));
-                            rate_box(ui, "ms-min", &mut self.modulation.min_rate, rates);
-                            ui.label(RichText::new("to").color(dim));
-                            rate_box(ui, "ms-max", &mut self.modulation.max_rate, rates);
-                            // Keep the pair the right way round by moving
-                            // whichever one was not just touched.
-                            if self.modulation.min_rate > self.modulation.max_rate {
-                                if self.modulation.min_rate != before.0 {
-                                    self.modulation.max_rate = self.modulation.min_rate;
-                                } else {
-                                    self.modulation.min_rate = self.modulation.max_rate;
+                // V.ARC through V.8 bis: for a call that is not
+                // dialled as V.ARC, and becomes one if the far end
+                // turns out to be another of these.
+                ui.label("");
+                ui.add_enabled_ui(self.v8bis, |ui| {
+                    ui.horizontal(|ui| {
+                        const OFFERS: [(u8, bool, &str); 4] = [
+                            (0, false, "do not list V.ARC"),
+                            (1, false, "list V.ARC"),
+                            (2, false, "list V.ARC/QAM"),
+                            (3, false, "list V.ARC/PCM"),
+                        ];
+                        // A setting saved when one pair of wires was
+                        // a choice is the same mode now.
+                        self.varc_bis.1 = false;
+                        let name = OFFERS.iter().find(|o| (o.0, o.1) == self.varc_bis).map_or(OFFERS[0].2, |o| o.2);
+                        egui::ComboBox::from_id_salt("varc-bis")
+                            .width(190.0)
+                            .selected_text(name)
+                            .show_ui(ui, |ui| {
+                                for (mode, two_wire, name) in OFFERS {
+                                    ui.selectable_value(&mut self.varc_bis, (mode, two_wire), name);
                                 }
-                            }
-                            if rates.len() == 1 {
-                                ui.label(
-                                    RichText::new("the only rate it has")
-                                        .small()
-                                        .color(dim),
-                                );
-                            }
-                        });
-                        ui.end_row();
+                            })
+                            .response
+                            .on_hover_text(
+                                "AT+VARCBIS. Say in the V.8 bis transaction, in its non-standard field, that this modem has V.ARC as well as what is chosen above. If the far end says the same the call goes to V.ARC, by V.8 and then V.ARC's own handshake; if it does not, or is not BinModem, the call is what it would have been. Set it at both ends",
+                            );
+                        ui.label(RichText::new("in the transaction, and go to it if the far end does too").small().color(dim));
                     });
+                });
+                ui.end_row();
 
-                let rates = Modulation::rates(self.carrier);
-                let top = rates[rates.len() - 1];
-                ui.add_space(4.0);
-                if top == 0 {
+                // V.ARC's single-carrier modes: the three things the
+                // receiver would otherwise choose for itself.
+                if let Some(levels) = self.single_carrier() {
+                    ui.label(RichText::new("by hand").monospace().color(dim));
+                    ui.horizontal(|ui| {
+                        let (baud, code, bits) = &mut self.varc_asks;
+                        egui::ComboBox::from_id_salt("varc-baud")
+                            .width(96.0)
+                            .selected_text(if *baud == 0 { "baud: auto".to_owned() } else { format!("{baud} baud") })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(baud, 0, "auto");
+                                for choice in [128_000u32, 64_000, 32_000, 16_000, 8_000, 4_000, 2_000, 1_000] {
+                                    ui.selectable_value(baud, choice, choice.to_string());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "The symbol rate this end asks to be sent to at. The nearest the sound card has is used: its rate over three for QAM, twice that for PCM, and halves of those. Auto is the fastest, slowed only if nothing is heard",
+                            );
+                        egui::ComboBox::from_id_salt("varc-code")
+                            .width(88.0)
+                            .selected_text(if *code == 0 { "code: auto".to_owned() } else { format!("code 0.{code:02}") })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(code, 0, "auto");
+                                for choice in [93u8, 75, 50, 33, 25] {
+                                    ui.selectable_value(code, choice, format!("0.{choice:02}"));
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "How much of each Reed-Solomon codeword is data. 0.93 for a good line; 0.25 reads a line at 6 dB. Auto is whichever carries most",
+                            );
+                        let most = if levels { 16u8 } else { 24 };
+                        let least = if levels { 1u8 } else { 2 };
+                        *bits = if *bits == 0 { 0 } else { (*bits).clamp(least, most) };
+                        let name = |b: u8| format!("{}{}", 1u64 << b, if levels { "PCM" } else { "QAM" });
+                        egui::ComboBox::from_id_salt("varc-bits")
+                            .width(120.0)
+                            .selected_text(if *bits == 0 { "grid: auto".to_owned() } else { name(*bits) })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(bits, 0, "auto");
+                                for choice in least..=most {
+                                    ui.selectable_value(bits, choice, format!("{} ({choice} bits)", name(choice)));
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Bits a symbol, whatever the line measures. Ask for more than it bears and nothing arrives: each bit wants about 3 dB for QAM and 6 dB for PCM",
+                            );
+                    });
+                    ui.end_row();
+                    ui.label("");
                     ui.label(
-                        RichText::new(
-                            "V.ARC is for a stereo lead between two sound cards: line out to the far end's line in, each way. It also runs on a SIP call in any coding. Dial to call and answer at the other end: the call starts with V.8, then V.ARC's own handshake. Dial LOOP on a lead that comes straight back.",
-                        )
-                        .small()
-                        .color(dim),
+                        RichText::new("AT+VARC. What this end asks the far end to send it; set the other window for the other way")
+                            .small()
+                            .color(dim),
                     );
-                } else if self.modulation.max_rate < top {
-                    ui.label(
-                        RichText::new(format!(
-                            "Held to {}. On a line that cannot carry {top}, that is not the slower connection -- it is the one that works.",
-                            self.modulation.max_rate
-                        ))
-                        .small()
-                        .color(theme::ink(Color32::from_rgb(240, 200, 120))),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(
-                            "A ceiling is worth setting on purpose. Every rate here is 2400 baud and they differ only in how crowded the constellation is: four points at 4800, a hundred and twenty-eight at 14 400, and about 20 dB more signal to noise wanted across that span.",
-                        )
-                        .small()
-                        .color(dim),
-                    );
+                    ui.end_row();
                 }
 
-                ui.separator();
-                let command = self.modulation.command(Self::CARRIERS[self.carrier].0);
+                ui.label(RichText::new("line rate").monospace().color(dim));
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&command)
-                            .monospace()
-                            .color(theme::ink(Color32::from_rgb(220, 225, 235))),
-                    );
-                    if ui
-                        .button("Send")
-                        .on_hover_text("Takes effect on the next call, not this one")
-                        .clicked()
-                    {
-                        session.type_bytes(format!("{command}\r").as_bytes());
+                    // Only the rates this modulation has. They are not
+                    // free numbers -- asking Bell 103 for 2400 is not a
+                    // slow connection, it is an error, and V.250 5.4.2
+                    // says a modem should refuse it.
+                    let rates = Modulation::rates(self.carrier);
+                    if rates == [0] {
+                        ui.label(RichText::new("whatever the lead measures").color(dim));
+                        return;
                     }
-                    if ui
-                        .button("Ask")
-                        .on_hover_text("AT+MS? - what the modem currently has")
-                        .clicked()
-                    {
-                        session.type_bytes(b"AT+MS?\r");
+                    let before =
+                        (self.modulation.min_rate, self.modulation.max_rate);
+                    ui.label(RichText::new("from").color(dim));
+                    rate_box(ui, "ms-min", &mut self.modulation.min_rate, rates);
+                    ui.label(RichText::new("to").color(dim));
+                    rate_box(ui, "ms-max", &mut self.modulation.max_rate, rates);
+                    // Keep the pair the right way round by moving
+                    // whichever one was not just touched.
+                    if self.modulation.min_rate > self.modulation.max_rate {
+                        if self.modulation.min_rate != before.0 {
+                            self.modulation.max_rate = self.modulation.min_rate;
+                        } else {
+                            self.modulation.min_rate = self.modulation.max_rate;
+                        }
+                    }
+                    if rates.len() == 1 {
+                        ui.label(
+                            RichText::new("the only rate it has")
+                                .small()
+                                .color(dim),
+                        );
                     }
                 });
+                ui.end_row();
             });
-        self.advanced = open;
+
+        let rates = Modulation::rates(self.carrier);
+        let top = rates[rates.len() - 1];
+        ui.add_space(4.0);
+        if top == 0 {
+            ui.label(
+                RichText::new(
+                    "V.ARC is for a stereo lead between two sound cards: line out to the far end's line in, each way. It also runs on a SIP call in any coding. Dial to call and answer at the other end: the call starts with V.8, then V.ARC's own handshake. Dial LOOP on a lead that comes straight back.",
+                )
+                .small()
+                .color(dim),
+            );
+        } else if self.modulation.max_rate < top {
+            ui.label(
+                RichText::new(format!(
+                    "Held to {}. On a line that cannot carry {top}, that is not the slower connection -- it is the one that works.",
+                    self.modulation.max_rate
+                ))
+                .small()
+                .color(theme::ink(Color32::from_rgb(240, 200, 120))),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "A ceiling is worth setting on purpose. Every rate here is 2400 baud and they differ only in how crowded the constellation is: four points at 4800, a hundred and twenty-eight at 14 400, and about 20 dB more signal to noise wanted across that span.",
+                )
+                .small()
+                .color(dim),
+            );
+        }
+
+        ui.separator();
+        let command = self.modulation.command(Self::CARRIERS[self.carrier].0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&command)
+                    .monospace()
+                    .color(theme::ink(Color32::from_rgb(220, 225, 235))),
+            );
+            if ui
+                .button("Send")
+                .on_hover_text("Takes effect on the next call, not this one")
+                .clicked()
+            {
+                session.type_bytes(format!("{command}\r").as_bytes());
+            }
+            if ui
+                .button("Ask")
+                .on_hover_text("AT+MS? - what the modem currently has")
+                .clicked()
+            {
+                session.type_bytes(b"AT+MS?\r");
+            }
+        });
     }
 
     /// Every setting the window holds, as command lines.
@@ -4500,239 +4554,251 @@ impl ScopeApp {
 
     /// `AT+ES` and `AT+DS`, and the two parameters that report on them.
     fn advanced_protection(&mut self, ui: &mut egui::Ui, session: &Arc<live::Session>) {
-        let dim = theme::ink(Color32::from_rgb(140, 150, 165));
         let mut open = self.protection_open;
         egui::Window::new("AT+ES / AT+DS - error control")
             .open(&mut open)
             .resizable(false)
             .default_width(520.0)
+            .default_height(Self::window_room(ui.ctx()))
+            // Beside the AT+MS window and not on it: the Advanced key
+            // opens both.
+            .default_pos([540.0, 16.0])
             .show(ui.ctx(), |ui| {
-                let p = &mut self.protection;
-                egui::Grid::new("es")
-                    .num_columns(2)
-                    .spacing([14.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("error control").monospace().color(dim));
-                        ui.vertical(|ui| {
-                            // V.250 Table 20. Values 0 and 1 differ in what the
-                            // DTE interface does, which is nothing here: both
-                            // mean a connection with no protocol on it.
-                            ui.radio_value(&mut p.request, 3, "V.42, asking the far end first")
-                                .on_hover_text(
-                                    "Initiate V.42 with Detection Phase. The two modems \
-                                     exchange the patterns of V.42 7.2.1 to find out \
-                                     whether the other does error control at all, which \
-                                     costs up to three quarters of a second and is what \
-                                     makes a far end without it work rather than fail",
-                                );
-                            ui.radio_value(&mut p.request, 2, "V.42, without asking")
-                                .on_hover_text(
-                                    "Initiate V.42 without Detection Phase. For a far end \
-                                     already known to do V.42 -- and what V.92 requires \
-                                     once V.8 has settled it. Against a far end that does \
-                                     not, the fallback below is what happens instead",
-                                );
-                            ui.radio_value(&mut p.request, 0, "none")
-                                .on_hover_text(
-                                    "Direct mode: the line carries start-stop characters \
-                                     and nothing checks them. Which is how every modem \
-                                     worked before 1989, and how Bell 103 still works here",
-                                );
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new("if there is none").monospace().color(dim));
-                        ui.add_enabled_ui(p.wants_error_control(), |ui| {
-                            ui.vertical(|ui| {
-                                ui.radio_value(&mut p.fallback, 0, "carry on without it")
-                                    .on_hover_text(
-                                        "Error control optional. A far end without V.42 is \
-                                         a perfectly ordinary far end -- V.42 7.2.1 exists \
-                                         to find that out rather than to fail on it",
-                                    );
-                                ui.radio_value(&mut p.fallback, 2, "hang up")
-                                    .on_hover_text(
-                                        "Error control required; if not established, \
-                                         disconnect. For a call whose whole point is that \
-                                         what arrives is what was sent",
-                                    );
-                            });
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new("compression").monospace().color(dim));
-                        ui.add_enabled_ui(p.wants_error_control(), |ui| {
-                            ui.vertical(|ui| {
-                                ui.checkbox(&mut p.v44, "V.44, both directions")
-                                    .on_hover_text(
-                                        "AT+DS44. The newer of the two and the better on \
-                                         text and web pages, used whenever the far end has \
-                                         it too",
-                                    );
-                                ui.add_enabled_ui(p.v44, |ui| {
-                                    ui.checkbox(&mut p.v44_required, "hang up without V.44")
-                                        .on_hover_text(
-                                            "V.250 Table 28: disconnect if V.44 is not \
-                                             negotiated by the remote DCE as specified",
-                                        );
-                                });
-                                ui.checkbox(&mut p.compress, "V.42bis, both directions")
-                                    .on_hover_text(
-                                        "AT+DS. The older one, for a far end without V.44. \
-                                         Both ride on LAPM and there is nowhere else for \
-                                         them to be, so error control off is compression \
-                                         off. Negotiated as a pair: one direction only is \
-                                         a promise this modem cannot keep",
-                                    );
-                                ui.add_enabled_ui(p.compress, |ui| {
-                                    ui.checkbox(
-                                        &mut p.compress_required,
-                                        "hang up if the far end will not",
-                                    )
-                                    .on_hover_text(
-                                        "V.250 Table 27: disconnect if V.42bis is not \
-                                         negotiated by the remote DCE as specified",
-                                    );
-                                });
-                            });
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new("dictionary").monospace().color(dim));
-                        ui.add_enabled_ui(p.wants_error_control() && p.compress, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("codewords").color(dim));
-                                combo(ui, "ds-dict", &mut p.max_dict, &Protection::DICTIONARIES);
-                                ui.label(RichText::new("longest string").color(dim));
-                                combo(ui, "ds-str", &mut p.max_string, &Protection::STRINGS);
-                            });
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new("tell me").monospace().color(dim));
-                        ui.vertical(|ui| {
-                            ui.checkbox(
-                                &mut p.report_error_control,
-                                "which error control was agreed  (+ER)",
-                            )
-                            .on_hover_text(
-                                "Prints +ER: LAPM or +ER: NONE to the terminal just \
-                                 before the CONNECT. V.250 6.5.5 puts it there on \
-                                 purpose: the modem has settled which protocol it will \
-                                 use by then, and CONNECT is the last thing said, so \
-                                 what is above it describes the call about to start. \
-                                 The window's own log line says more than this; it is \
-                                 for a terminal program reading the modem, or for a \
-                                 transcript that has to hold the answer",
-                            );
-                            ui.checkbox(
-                                &mut p.report_compression,
-                                "which compression was agreed  (+DR)",
-                            )
-                            .on_hover_text(
-                                "Prints +DR: V42B or +DR: NONE, between the error \
-                                 control report and the CONNECT (V.250 6.6.3)",
-                            );
-                        });
-                        ui.end_row();
-                    });
-
-                ui.add_space(4.0);
-                let p = self.protection;
-                if p.report_error_control || p.report_compression {
-                    // What the terminal will actually see, since the point of
-                    // the setting is a line of text and nothing else.
-                    let mut shown = String::new();
-                    if p.report_error_control {
-                        shown.push_str(if p.wants_error_control() {
-                            "+ER: LAPM   "
-                        } else {
-                            "+ER: NONE   "
-                        });
-                    }
-                    if p.report_compression {
-                        shown.push_str(
-                            if p.wants_error_control() && p.compress {
-                                "+DR: V42B   "
-                            } else {
-                                "+DR: NONE   "
-                            },
-                        );
-                    }
-                    shown.push_str("CONNECT 9600");
-                    ui.label(
-                        RichText::new(format!("the terminal will see:  {shown}"))
-                            .small()
-                            .monospace()
-                            .color(dim),
-                    );
-                }
-                // The one thing worth saying out loud, because the numbers
-                // look like they are being given away and they are not.
-                let note = if !p.wants_error_control() {
-                    "Nothing checks what arrives. Every byte the line damages is a byte \
-                     the terminal reads."
-                } else if p.max_dict <= 512 {
-                    "512 codewords is V.42bis's floor. The lower of the two ends is what \
-                     runs, so this decides it for both."
-                } else {
-                    "The lower of the two ends is what runs, so asking for more than the \
-                     far end has costs nothing and asking for less decides it for both."
-                };
-                ui.label(RichText::new(note).small().color(if p.wants_error_control() {
-                    dim
-                } else {
-                    theme::ink(Color32::from_rgb(240, 200, 120))
-                }));
-
-                ui.separator();
-                for command in p.commands() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&command)
-                                .monospace()
-                                .color(theme::ink(Color32::from_rgb(220, 225, 235))),
-                        );
-                        if ui
-                            .button("Send")
-                            .on_hover_text("Takes effect on the next call, not this one")
-                            .clicked()
-                        {
-                            session.type_bytes(format!("{command}\r").as_bytes());
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Send all")
-                        .on_hover_text("All three, in order")
-                        .clicked()
-                    {
-                        for command in p.commands() {
-                            session.type_bytes(format!("{command}\r").as_bytes());
-                        }
-                    }
-                    if ui
-                        .button("Reset and send everything")
-                        .on_hover_text(
-                            "AT&F and then every setting this window holds, \
-                             modulation included. What the line gets when it \
-                             opens, and the way back to a known state",
-                        )
-                        .clicked()
-                    {
-                        self.assert_settings(session);
-                    }
-                    if ui
-                        .button("Ask")
-                        .on_hover_text("What the modem currently has")
-                        .clicked()
-                    {
-                        session.type_bytes(b"AT+ES?;+DS?;+ER?;+DR?\r");
-                    }
-                });
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .max_height(Self::window_room(ui.ctx()))
+                    .show(ui, |ui| self.protection_form(ui, session));
             });
         self.protection_open = open;
+    }
+
+    /// What the AT+ES / AT+DS window holds.
+    fn protection_form(&mut self, ui: &mut egui::Ui, session: &Arc<live::Session>) {
+        let dim = theme::ink(Color32::from_rgb(140, 150, 165));
+        let p = &mut self.protection;
+        egui::Grid::new("es")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("error control").monospace().color(dim));
+                ui.vertical(|ui| {
+                    // V.250 Table 20. Values 0 and 1 differ in what the
+                    // DTE interface does, which is nothing here: both
+                    // mean a connection with no protocol on it.
+                    ui.radio_value(&mut p.request, 3, "V.42, asking the far end first")
+                        .on_hover_text(
+                            "Initiate V.42 with Detection Phase. The two modems \
+                             exchange the patterns of V.42 7.2.1 to find out \
+                             whether the other does error control at all, which \
+                             costs up to three quarters of a second and is what \
+                             makes a far end without it work rather than fail",
+                        );
+                    ui.radio_value(&mut p.request, 2, "V.42, without asking")
+                        .on_hover_text(
+                            "Initiate V.42 without Detection Phase. For a far end \
+                             already known to do V.42 -- and what V.92 requires \
+                             once V.8 has settled it. Against a far end that does \
+                             not, the fallback below is what happens instead",
+                        );
+                    ui.radio_value(&mut p.request, 0, "none")
+                        .on_hover_text(
+                            "Direct mode: the line carries start-stop characters \
+                             and nothing checks them. Which is how every modem \
+                             worked before 1989, and how Bell 103 still works here",
+                        );
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("if there is none").monospace().color(dim));
+                ui.add_enabled_ui(p.wants_error_control(), |ui| {
+                    ui.vertical(|ui| {
+                        ui.radio_value(&mut p.fallback, 0, "carry on without it")
+                            .on_hover_text(
+                                "Error control optional. A far end without V.42 is \
+                                 a perfectly ordinary far end -- V.42 7.2.1 exists \
+                                 to find that out rather than to fail on it",
+                            );
+                        ui.radio_value(&mut p.fallback, 2, "hang up")
+                            .on_hover_text(
+                                "Error control required; if not established, \
+                                 disconnect. For a call whose whole point is that \
+                                 what arrives is what was sent",
+                            );
+                    });
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("compression").monospace().color(dim));
+                ui.add_enabled_ui(p.wants_error_control(), |ui| {
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut p.v44, "V.44, both directions")
+                            .on_hover_text(
+                                "AT+DS44. The newer of the two and the better on \
+                                 text and web pages, used whenever the far end has \
+                                 it too",
+                            );
+                        ui.add_enabled_ui(p.v44, |ui| {
+                            ui.checkbox(&mut p.v44_required, "hang up without V.44")
+                                .on_hover_text(
+                                    "V.250 Table 28: disconnect if V.44 is not \
+                                     negotiated by the remote DCE as specified",
+                                );
+                        });
+                        ui.checkbox(&mut p.compress, "V.42bis, both directions")
+                            .on_hover_text(
+                                "AT+DS. The older one, for a far end without V.44. \
+                                 Both ride on LAPM and there is nowhere else for \
+                                 them to be, so error control off is compression \
+                                 off. Negotiated as a pair: one direction only is \
+                                 a promise this modem cannot keep",
+                            );
+                        ui.add_enabled_ui(p.compress, |ui| {
+                            ui.checkbox(
+                                &mut p.compress_required,
+                                "hang up if the far end will not",
+                            )
+                            .on_hover_text(
+                                "V.250 Table 27: disconnect if V.42bis is not \
+                                 negotiated by the remote DCE as specified",
+                            );
+                        });
+                    });
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("dictionary").monospace().color(dim));
+                ui.add_enabled_ui(p.wants_error_control() && p.compress, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("codewords").color(dim));
+                        combo(ui, "ds-dict", &mut p.max_dict, &Protection::DICTIONARIES);
+                        ui.label(RichText::new("longest string").color(dim));
+                        combo(ui, "ds-str", &mut p.max_string, &Protection::STRINGS);
+                    });
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("tell me").monospace().color(dim));
+                ui.vertical(|ui| {
+                    ui.checkbox(
+                        &mut p.report_error_control,
+                        "which error control was agreed  (+ER)",
+                    )
+                    .on_hover_text(
+                        "Prints +ER: LAPM or +ER: NONE to the terminal just \
+                         before the CONNECT. V.250 6.5.5 puts it there on \
+                         purpose: the modem has settled which protocol it will \
+                         use by then, and CONNECT is the last thing said, so \
+                         what is above it describes the call about to start. \
+                         The window's own log line says more than this; it is \
+                         for a terminal program reading the modem, or for a \
+                         transcript that has to hold the answer",
+                    );
+                    ui.checkbox(
+                        &mut p.report_compression,
+                        "which compression was agreed  (+DR)",
+                    )
+                    .on_hover_text(
+                        "Prints +DR: V42B or +DR: NONE, between the error \
+                         control report and the CONNECT (V.250 6.6.3)",
+                    );
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        let p = self.protection;
+        if p.report_error_control || p.report_compression {
+            // What the terminal will actually see, since the point of
+            // the setting is a line of text and nothing else.
+            let mut shown = String::new();
+            if p.report_error_control {
+                shown.push_str(if p.wants_error_control() {
+                    "+ER: LAPM   "
+                } else {
+                    "+ER: NONE   "
+                });
+            }
+            if p.report_compression {
+                shown.push_str(
+                    if p.wants_error_control() && p.compress {
+                        "+DR: V42B   "
+                    } else {
+                        "+DR: NONE   "
+                    },
+                );
+            }
+            shown.push_str("CONNECT 9600");
+            ui.label(
+                RichText::new(format!("the terminal will see:  {shown}"))
+                    .small()
+                    .monospace()
+                    .color(dim),
+            );
+        }
+        // The one thing worth saying out loud, because the numbers
+        // look like they are being given away and they are not.
+        let note = if !p.wants_error_control() {
+            "Nothing checks what arrives. Every byte the line damages is a byte \
+             the terminal reads."
+        } else if p.max_dict <= 512 {
+            "512 codewords is V.42bis's floor. The lower of the two ends is what \
+             runs, so this decides it for both."
+        } else {
+            "The lower of the two ends is what runs, so asking for more than the \
+             far end has costs nothing and asking for less decides it for both."
+        };
+        ui.label(RichText::new(note).small().color(if p.wants_error_control() {
+            dim
+        } else {
+            theme::ink(Color32::from_rgb(240, 200, 120))
+        }));
+
+        ui.separator();
+        for command in p.commands() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&command)
+                        .monospace()
+                        .color(theme::ink(Color32::from_rgb(220, 225, 235))),
+                );
+                if ui
+                    .button("Send")
+                    .on_hover_text("Takes effect on the next call, not this one")
+                    .clicked()
+                {
+                    session.type_bytes(format!("{command}\r").as_bytes());
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .button("Send all")
+                .on_hover_text("All three, in order")
+                .clicked()
+            {
+                for command in p.commands() {
+                    session.type_bytes(format!("{command}\r").as_bytes());
+                }
+            }
+            if ui
+                .button("Reset and send everything")
+                .on_hover_text(
+                    "AT&F and then every setting this window holds, \
+                     modulation included. What the line gets when it \
+                     opens, and the way back to a known state",
+                )
+                .clicked()
+            {
+                self.assert_settings(session);
+            }
+            if ui
+                .button("Ask")
+                .on_hover_text("What the modem currently has")
+                .clicked()
+            {
+                session.type_bytes(b"AT+ES?;+DS?;+ER?;+DR?\r");
+            }
+        });
     }
 
     /// The name on the box, and beside it which line there is and how it is.
@@ -5181,6 +5247,15 @@ impl ScopeApp {
     /// Leave the Setup row showing with a line open, as its button does.
     pub fn keep_setup_showing(&mut self, on: bool) {
         self.setup_open |= on;
+    }
+
+    /// What `--advanced` asked for: the AT+MS and error control windows open.
+    pub fn open_advanced(&mut self, open: bool) {
+        if open {
+            self.advanced = true;
+            self.protection_open = true;
+            self.modulation.fit(self.carrier);
+        }
     }
 
     /// What `--dialler` and `--dtmf` asked for: the dialler open, and its
@@ -7636,6 +7711,26 @@ fn face_key(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).size(15.0)).min_size(FACE_KEY)
 }
 
+/// The first clause of a modulation's description: its name and its rates.
+///
+/// What a row of the AT+MS list has room for. The whole description is the
+/// row's hover text.
+fn brief(label: &str) -> &str {
+    let from = label.find(" - ").map_or(0, |at| at + 3);
+    let end = label[from..]
+        .match_indices([',', '.', ':'])
+        .map(|(at, _)| from + at)
+        .find(|&at| {
+            // A stop ends a clause when a space follows it, and a full stop
+            // only when it is not the one in "U.S. Robotics".
+            let spaced = label[at + 1..].starts_with(' ');
+            let initial = label[at..].starts_with('.') && label[..at].ends_with(|c: char| c.is_ascii_uppercase());
+            spaced && !initial
+        })
+        .unwrap_or(label.len());
+    &label[..end]
+}
+
 fn small_key(ui: &mut egui::Ui, lit: bool, text: &str) -> egui::Response {
     ui.add(egui::Button::new(text.to_owned()).selected(lit).min_size(SMALL_KEY))
 }
@@ -8201,6 +8296,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_row_of_the_modulation_list_is_one_clause() {
+        assert_eq!(brief("Bell 103 - 300 bit/s"), "Bell 103 - 300 bit/s");
+        assert_eq!(brief("V.34 - up to 33600, the rate settled from what the line measures. A far end"), "V.34 - up to 33600");
+        assert_eq!(brief("HST - USRobotics' own: 14400 one way"), "HST - USRobotics' own");
+        // A stop in the name itself is not where the row ends.
+        assert_eq!(brief("x2 - U.S. Robotics' own 56k of 1997, from before V.90"), "x2 - U.S. Robotics' own 56k of 1997");
+        // Every row is short enough for the window, and none is empty.
+        for (name, label) in ScopeApp::CARRIERS {
+            let row = brief(label);
+            assert!(row.len() > 8 && row.len() <= 66, "{name}: {row:?}");
+        }
+    }
 
     /// What one machine with both cables installed actually reports.
     ///

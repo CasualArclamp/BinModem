@@ -1877,9 +1877,23 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
             // it by.
             let ahead = (modem.transmit_rate().unwrap_or(2400) as usize / 4).max(1024);
             let room = ahead.saturating_sub(modem.queued());
+            // A call that has ended takes the transfer with it, and says so.
+            // Left running, the transfer waited out its own patience with
+            // the modem in command state, where every header it repeated
+            // was typed at the modem as a command.
+            let on_line = modem.state() == State::Data;
+            if !on_line {
+                match active {
+                    Job::Sending(s) => s.line_lost(),
+                    Job::Receiving(r, ..) => r.line_lost(),
+                }
+                tx.log(Direction::Note, "the call ended; the transfer ended with it");
+            }
             let (out, mut done) = step_job(active, &tx, room);
-            for b in out {
-                modem.feed_dte(b);
+            if on_line {
+                for b in out {
+                    modem.feed_dte(b);
+                }
             }
             meter.update(job_started.elapsed().as_secs_f64(), done.0.position);
             done.0.recent = meter.recent();
@@ -3322,6 +3336,7 @@ fn describe(state: transfer::zmodem::State) -> String {
         State::Failed(Failure::Cancelled) => "cancelled".to_owned(),
         State::Failed(Failure::Skipped) => "the far end did not want it".to_owned(),
         State::Failed(Failure::FarEndError) => "the far end could not write it".to_owned(),
+        State::Failed(Failure::LineLost) => "the call ended".to_owned(),
     }
 }
 
