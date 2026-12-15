@@ -196,6 +196,11 @@ rates that the selected modulation has. A request to Bell 103 for 2400 is not
 a slow connection but an error. The window shows the command as you compose
 it, and Send types it. No part of this goes around the AT interface.
 
+The modulations are a list that scrolls, with one line for each. Hold the
+pointer on a line to read the full description. The description of the
+selected modulation is below the list. The window is never taller than the
+program window: if it needs more height, it scrolls.
+
 A rate ceiling is the most useful of these settings. Sixteen points at 2400
 need approximately 20 dB of signal to noise. Four points at 1200 need
 approximately 13. On a line that cannot give the first,
