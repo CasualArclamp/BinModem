@@ -39,6 +39,21 @@ pub const RESPONSE_MS: u32 = 10_000;
 /// a transfer that will not start stops pretending.
 pub const PATIENCE_MS: u32 = 40_000;
 
+/// How long a transfer that has started waits for a line that has gone quiet.
+///
+/// Longer than [`PATIENCE_MS`], which is for a far end that may not be there
+/// at all. Once a file is moving the far end is there, and what silence means
+/// is the line: a modem that is retraining says nothing for ten seconds and
+/// more, and then the call goes on. Forsberg's own `rz` asks again on each
+/// timeout and counts to twenty before it gives up.
+pub const STALL_MS: u32 = 120_000;
+
+/// How long the sender waits for the ZFIN that answers its own (8.3).
+///
+/// The file has arrived by then -- the receiver said so with its ZRINIT --
+/// so a far end that leaves without this last word has not failed anything.
+pub const FAREWELL_MS: u32 = 30_000;
+
 /// Where a transfer has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -67,6 +82,8 @@ pub enum Failure {
     Skipped,
     /// The far end could not write it (11.13).
     FarEndError,
+    /// The call ended underneath the transfer.
+    LineLost,
 }
 
 /// What to show while it happens.
@@ -142,6 +159,12 @@ pub struct Sender {
     resent: u64,
     /// Consecutive CANs from the far end (8.4).
     cans: usize,
+    /// Whether the ZFIN has gone, so what is waited for is the far end's own.
+    ///
+    /// [`State::Finishing`] is two waits: for the ZRINIT that says the file
+    /// was closed, and then for the ZFIN that ends the session. What to say
+    /// again when nothing comes is different for each.
+    farewell: bool,
 }
 
 impl Sender {
@@ -170,6 +193,7 @@ impl Sender {
             rewinds: 0,
             resent: 0,
             cans: 0,
+            farewell: false,
         };
         me.greet();
         me
@@ -218,15 +242,44 @@ impl Sender {
         self.state = State::Failed(Failure::Cancelled);
     }
 
+    /// The call ended: nothing more can be said and nothing more will come.
+    pub fn line_lost(&mut self) {
+        if !matches!(self.state, State::Done | State::Failed(_)) {
+            self.out.clear();
+            self.state = State::Failed(Failure::LineLost);
+        }
+    }
+
     /// Time passing.
     pub fn tick(&mut self, ms: u32) {
         if matches!(self.state, State::Done | State::Failed(_)) {
             return;
         }
+        // 8.2: a ZCRCG subpacket "does not elicit a response except in case
+        // of error". While the file streams the receiver has nothing to say,
+        // and its silence is not something to wait out: nothing is being
+        // waited for. Counted, it ended every clean transfer at forty seconds.
+        if self.state == State::Sending && !self.holding {
+            self.since_said = 0;
+            self.waited = 0;
+            return;
+        }
         self.since_said = self.since_said.saturating_add(ms);
         self.waited = self.waited.saturating_add(ms);
-        if self.waited >= PATIENCE_MS {
-            self.state = State::Failed(Failure::NoAnswer);
+        let patience = match self.state {
+            State::Greeting | State::Offering => PATIENCE_MS,
+            State::Finishing if self.farewell => FAREWELL_MS,
+            _ => STALL_MS,
+        };
+        if self.waited >= patience {
+            // The ZFIN unanswered is a session that ended without its last
+            // word, and the file is there: Forsberg's `sz` returns from that
+            // wait the same way whether the ZFIN came or the time ran out.
+            self.state = if self.state == State::Finishing && self.farewell {
+                State::Done
+            } else {
+                State::Failed(Failure::NoAnswer)
+            };
             return;
         }
         if self.since_said >= RESPONSE_MS {
@@ -238,12 +291,29 @@ impl Sender {
                 State::Greeting => self.greet(),
                 State::Offering => self.offer(),
                 State::Sending => {
+                    // The ZACK did not come. Go on from here in a new frame;
+                    // if the subpacket was what got lost, the receiver sees
+                    // the position is not its own and says so.
                     self.holding = false;
+                    self.owe_header = true;
                     self.fill();
                 }
-                State::Finishing => self.say(Header::position(Kind::Fin, 0), Style::Hex),
+                State::Finishing => self.say_ending(),
                 _ => {}
             }
+        }
+    }
+
+    /// The thing [`State::Finishing`] is waiting on an answer to, again.
+    ///
+    /// The ZEOF until the receiver has said it closed the file, and only then
+    /// the ZFIN. A ZFIN said in place of a lost ZEOF ends the session with
+    /// both ends content and no file.
+    fn say_ending(&mut self) {
+        if self.farewell {
+            self.say(Header::position(Kind::Fin, 0), Style::Hex);
+        } else {
+            self.say(Header::position(Kind::Eof, self.data.len() as u32), self.binary());
         }
     }
 
@@ -311,6 +381,7 @@ impl Sender {
                     // receiver saying it closed the file happily.
                     State::Finishing | State::Sending if self.finished() => {
                         self.state = State::Finishing;
+                        self.farewell = true;
                         self.say(Header::position(Kind::Fin, 0), Style::Hex);
                     }
                     // Only from the start. 8.1 has the receiver send a ZRINIT
@@ -341,6 +412,7 @@ impl Sender {
                 self.confirmed = self.at as u64;
                 self.holding = false;
                 self.state = State::Sending;
+                self.farewell = false;
                 self.owe_header = true;
                 self.frame_open = false;
             }
@@ -373,6 +445,7 @@ impl Sender {
         match self.state {
             State::Greeting => self.greet(),
             State::Offering => self.offer(),
+            State::Finishing => self.say_ending(),
             _ => {}
         }
     }
@@ -430,6 +503,10 @@ impl Sender {
             self.at = end;
             self.holding = ending.waits();
             self.frame_open = ending == Ending::Go;
+            // 8.2: a ZCRCW subpacket ends its frame, so what follows the
+            // ZACK is a new ZDATA header. Without one the rest of the file
+            // arrived as data where the receiver was reading for a header.
+            self.owe_header = ending == Ending::Wait;
         }
         // Only once the file has actually all gone out, rather than once the
         // loop stopped -- which it also does when the line is full.
@@ -446,6 +523,7 @@ impl Sender {
             // equal to the number of characters in the file".
             self.say(Header::position(Kind::Eof, self.data.len() as u32), self.binary());
             self.state = State::Finishing;
+            self.farewell = false;
         }
     }
 
