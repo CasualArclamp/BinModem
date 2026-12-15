@@ -744,6 +744,21 @@ The **Files** button opens ZMODEM. It shows:
 A rewind occurs because an error is recovered when the sender goes back over
 data that it already sent.
 
+### A line that drops out
+
+A SIP route can lose packets in a burst. The far end then sends silence for a
+moment. Two things keep the transfer.
+
+- The modem holds the call when the carrier goes. `S10` sets the time, in
+  tenths of a second. The default is 14, which is 1.4 s. If the carrier comes
+  back in that time, the call continues. For a route with long dropouts, type
+  `ATS10=50` before you dial.
+- ZMODEM asks again. The receiver sends its position each 10 s while nothing
+  good arrives. The sender sends the end of the file again if no answer
+  comes. A transfer waits 120 s for a quiet line before it stops.
+
+If the call ends, the transfer ends at once and the window says so.
+
 It is not an ITU Recommendation, and there are no clause numbers to cite. The
 reference is *The ZMODEM Inter Application File Transfer Protocol* by Chuck
 Forsberg, October 1988. The clause numbers in `crates/transfer` are from that

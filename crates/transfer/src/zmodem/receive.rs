@@ -13,7 +13,7 @@
 
 use super::file::FileInfo;
 use super::header::{self, Header, HeaderError, Style};
-use super::send::{Failure, PATIENCE_MS, RESPONSE_MS, State, cancel_sequence};
+use super::send::{Failure, PATIENCE_MS, RESPONSE_MS, STALL_MS, State, cancel_sequence};
 use super::subpacket::{self, SubpacketError};
 use super::{Kind, ZDLE, capability};
 
@@ -25,6 +25,13 @@ use super::{Kind, ZDLE, capability};
 /// thing that bit is really about, and claiming it without meaning it is how a
 /// receiver drops data.
 const CAPABILITIES: u8 = capability::FDX | capability::OVERLAP_IO | capability::FC32;
+
+/// How long to wait for the sender's "OO" after answering its ZFIN (8.3).
+///
+/// Two characters that nothing protects and nothing repeats. Every file is
+/// here by then, so a session whose last two characters were lost has still
+/// ended, and well.
+const OVER_AND_OUT_MS: u32 = 3_000;
 
 /// What the receiver has, so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +65,11 @@ pub struct Receiver {
     /// Inside a ZDATA frame, so bytes are subpackets rather than headers.
     in_data: bool,
     since_said: u32,
+    /// Time since anything arrived that made sense: a header, or a subpacket
+    /// whose check passed.
     waited: u32,
+    /// The sender's ZFIN has been answered, and only its "OO" is to come.
+    farewell: bool,
     /// Subpackets that failed their check, which is what the line cost.
     bad: u32,
     /// Times this end had to send the sender back.
@@ -103,6 +114,7 @@ impl Receiver {
             in_data: false,
             since_said: 0,
             waited: 0,
+            farewell: false,
             bad: 0,
             rewinds: 0,
             asked_at: None,
@@ -170,22 +182,56 @@ impl Receiver {
         self.state = State::Failed(Failure::Cancelled);
     }
 
+    /// The call ended: nothing more can be said and nothing more will come.
+    ///
+    /// Files that arrived whole are still there to be taken.
+    pub fn line_lost(&mut self) {
+        if !matches!(self.state, State::Done | State::Failed(_)) {
+            self.out.clear();
+            self.state = State::Failed(Failure::LineLost);
+        }
+    }
+
     pub fn tick(&mut self, ms: u32) {
         if matches!(self.state, State::Done | State::Failed(_)) {
             return;
         }
         self.since_said = self.since_said.saturating_add(ms);
         self.waited = self.waited.saturating_add(ms);
-        if self.waited >= PATIENCE_MS {
+        if self.farewell && self.waited >= OVER_AND_OUT_MS {
+            self.state = State::Done;
+            return;
+        }
+        // Forty seconds for a sender that may not be there; longer for one
+        // that was, a moment ago, in the middle of a file.
+        let patience = if self.state == State::Greeting { PATIENCE_MS } else { STALL_MS };
+        if self.waited >= patience {
             self.state = State::Failed(Failure::NoAnswer);
             return;
         }
         // 8.1: "the receive program resends its header at response time
-        // (default 10 second) intervals".
-        if self.since_said >= RESPONSE_MS {
+        // (default 10 second) intervals". Of quiet, and not only since this
+        // end last spoke: a file arriving well is ten seconds and more in
+        // which the receiver says nothing, and a timer that ran from the
+        // last thing said sent the sender back every ten seconds of it.
+        if self.since_said >= RESPONSE_MS && self.waited >= RESPONSE_MS {
             match self.state {
                 State::Greeting => self.announce(),
-                State::Sending => self.rewind(),
+                // The ZFILE came and its subpacket did not, or the file is
+                // closed and nothing has followed the ZRINIT that said so.
+                State::Offering | State::Finishing => {
+                    self.in_data = false;
+                    self.announce();
+                }
+                // Asked again whether or not it was asked before. The ZRPOS
+                // itself may be what was lost, and a receiver that asks once
+                // and then waits is one the sender never hears from again.
+                State::Sending => {
+                    self.rewinds += 1;
+                    let at = self.data.len() as u32;
+                    self.asked_at = Some(at);
+                    self.rewind_to(at);
+                }
                 _ => {}
             }
         }
@@ -246,6 +292,19 @@ impl Receiver {
                         }
                     }
                     Err(SubpacketError::Incomplete) => return,
+                    // The subpacket of a ZFILE or a ZSINIT, damaged. There is
+                    // no position to send the sender back to: 11.7, "ZNAK
+                    // indicates last header was garbled", and the sender
+                    // says it again. A ZRPOS here started a file that had no
+                    // name, which then arrived and was kept nowhere.
+                    Err(_) if self.initialising || self.state == State::Offering => {
+                        self.bad += 1;
+                        self.initialising = false;
+                        self.in_data = false;
+                        self.inbox.drain(..1);
+                        self.say(Header::position(Kind::Nak, 0), Style::Hex);
+                        continue;
+                    }
                     Err(_) => {
                         // 8.2's whole recovery: a subpacket that failed is one
                         // this end did not count, and saying the count is what
@@ -320,6 +379,7 @@ impl Receiver {
             // data. Position 0, because nothing here resumes yet.
             Kind::File => {
                 self.state = State::Offering;
+                self.farewell = false;
                 self.in_data = true;
             }
             // 8.2: "the sender sends a ZDATA binary header (with file
@@ -360,6 +420,7 @@ impl Receiver {
             // 8.3: "the receiver acknowledges this with its own ZFIN header".
             Kind::Fin => {
                 self.state = State::Finishing;
+                self.farewell = true;
                 self.say(Header::position(Kind::Fin, 0), Style::Hex);
             }
             Kind::Abort | Kind::Can => self.state = State::Failed(Failure::Cancelled),

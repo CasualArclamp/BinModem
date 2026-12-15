@@ -1529,6 +1529,8 @@ pub struct Modem {
     transmit_rate: u32,
     /// Whether the line is going through its start-up again (V.32bis 7).
     retraining: bool,
+    /// Samples since the pump last had a carrier, for S10's hold time.
+    carrier_gone: u64,
     /// Error control over it, once connected.
     ec: Option<Stack>,
     /// Whether error control is wanted at all. Without it the connection is
@@ -1788,6 +1790,7 @@ impl Modem {
             rate: 0,
             transmit_rate: 0,
             retraining: false,
+            carrier_gone: 0,
             ec: None,
             want_error_control: true,
             role: Role::Calling,
@@ -4473,9 +4476,30 @@ impl Modem {
         // and reports `Failed`, which becomes this same NO CARRIER a moment
         // later and by a route that knows what it is doing.
         let retraining = matches!(pump.status(), Progress::Retraining);
-        if !pump.carrier() && !retraining {
-            self.end_call(Ended::CarrierLost);
-            return;
+        if pump.carrier() {
+            self.carrier_gone = 0;
+        } else if retraining && self.carrier_gone == 0 {
+            // A retrain that began with the carrier there: its silent
+            // stretches are its own. One that began after the carrier went
+            // is a retrain into nothing, and the time goes on counting --
+            // V.32 starts one within a second of silence and would wait a
+            // minute for an answer to it.
+        } else {
+            // V.250 6.3.12, S10: "the amount of time, in tenths of a second,
+            // that the DCE will remain connected to the line (off-hook) after
+            // the DCE has indicated the absence of received line signal". If
+            // the signal comes back in that time the call goes on.
+            //
+            // A line made of packets needs this more than copper did. A burst
+            // of loss is a few hundred milliseconds of silence from the far
+            // end's jitter buffer, and with no hold time each one was a call
+            // ended: 0.14 s of silence for V.32 and V.22 bis, 0.66 s for V.34.
+            self.carrier_gone += 1;
+            let hold = f64::from(self.at.regs.get(10).unwrap_or(14)) * 0.1 * self.fs;
+            if self.carrier_gone as f64 >= hold {
+                self.end_call(Ended::CarrierLost);
+                return;
+            }
         }
         // A far end that does not do error control is a perfectly ordinary far
         // end, and V.42 7.2.1 exists to find that out rather than to fail on
