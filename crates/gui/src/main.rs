@@ -15,6 +15,8 @@
 //!   binmodem --telnet [host]                  a board over a socket, no modem
 //!   binmodem --answer --in <dev> --out <dev>  a board to dial, on the same cable
 //!   binmodem --com <port> [--telnet-in <port>] a modem on a COM port for DOSBox
+//!   binmodem --rfc2217 <port>                 a modem on a serial port over a socket
+//!   binmodem --serial <name>                  a modem on a serial port of this machine
 //! ```
 //!
 //! A modem is what this is for, so a modem is what it opens with. `--live` is
@@ -56,6 +58,7 @@ mod network;
 mod parent_console;
 mod remembered;
 mod review;
+mod rfc2217;
 mod scopes;
 mod speed;
 mod tap;
@@ -256,7 +259,11 @@ fn parse() -> Result<Option<Args>, String> {
                      binmodem --accounts                        list the SIP accounts there are\n\
                      binmodem --telnet [host]                   a board over a socket, no modem\n\
                      binmodem --answer --in <dev> --out <dev>   a board to dial, on the same cable\n\
-                     binmodem --com <port> [--telnet-in <port>] a modem on a COM port for DOSBox"
+                     binmodem --com <port> [--telnet-in <port>] a modem on a COM port for DOSBox\n\
+                     binmodem --rfc2217 <port>                  a modem on a serial port over a socket (RFC 2217)\n\
+                     binmodem --serial <name>                   a modem on a serial port of this machine\n\
+                     binmodem --pty [link]                      Linux, macOS: a modem on a pseudo-terminal\n\
+                     binmodem --com --help                      the options of those four"
                 );
                 return Ok(None);
             }
@@ -308,7 +315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // So is the modem on a COM port, which has no window either.
-    if raw.first().is_some_and(|a| a == "--com") {
+    if raw.first().is_some_and(|a| comport::MODES.contains(&a.as_str())) {
         let code = comport::run(raw.clone());
         std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
     }

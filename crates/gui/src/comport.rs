@@ -1,4 +1,5 @@
-//! The modem on a COM port: for DOSBox, and for callers who telnet in.
+//! The modem on a COM port: for DOSBox, for a program on this machine that
+//! wants a serial port, and for callers who telnet in.
 //!
 //! `binmodem --com <port>` listens for DOSBox's network serial port
 //! (`serial1=nullmodem server:<host> port:<port>`), so a DOS program on COM1
@@ -18,6 +19,22 @@
 //! DSR and carrier. So the DOS program sees DCD when there is a call, CTS
 //! drop when the modem's buffer is full, and dropping DTR hangs up -- which
 //! is how most BBS software ends a call.
+//!
+//! A program that is not in DOSBox wants a serial port of the machine it
+//! runs on, and there are two ways to be one:
+//!
+//! - `--rfc2217 <port>` is the Telnet Com Port Control Option (see
+//!   [`crate::rfc2217`]). A virtual COM port driver that speaks it -- com0com's
+//!   `com2tcp-rfc2217`, HW VSP, `ttynvt` on Linux -- makes a COM port or a
+//!   tty of the socket, lines and all.
+//! - `--serial <name>` opens a serial port of this machine and is the modem
+//!   on it: one end of a com0com pair, a pseudo-terminal, or a real port
+//!   with a null-modem cable to a real computer. On Unix `--pty` makes the
+//!   pseudo-terminal itself.
+//!
+//! On a serial port this end is wired as a null modem is: its RTS is the
+//! program's CTS and its DTR the program's DSR and carrier, and the
+//! program's DTR arrives here as DSR.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,6 +42,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use modem::{Modem, State};
+
+use crate::rfc2217;
 
 const FS: f64 = 16_000.0;
 /// How loud to write to the line; see `answer.rs`.
@@ -102,6 +121,153 @@ impl Dte {
         }
         self.sent = Some((cts, dcd));
         out.extend_from_slice(&[0xFF, u8::from(cts) | u8::from(dcd) << 1]);
+    }
+}
+
+/// A serial port of this machine, and what its lines were last set to.
+struct Wires {
+    port: Box<dyn serialport::SerialPort>,
+    /// The other end of a pseudo-terminal this end made, held open so that
+    /// the terminal is there between one program closing it and the next
+    /// opening it.
+    _far: Option<Box<dyn serialport::SerialPort>>,
+    /// Whether the port has lines at all. A pseudo-terminal has none.
+    pins: bool,
+    sent: Option<(bool, bool)>,
+}
+
+/// What the program is on the other end of.
+enum Cable {
+    /// DOSBox's nullmodem, over a socket.
+    DosBox(TcpStream, Dte),
+    /// RFC 2217, over a socket.
+    Rfc2217(TcpStream, Box<rfc2217::Port>),
+    /// A serial port of this machine.
+    Serial(Wires),
+}
+
+/// The most written to a serial port in one go: at the port's own timeout
+/// that is the longest the line can be kept waiting by a program that has
+/// stopped reading.
+const SERIAL_PIECE: usize = 512;
+
+impl Cable {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::DosBox(..) => "COM port",
+            Self::Rfc2217(..) => "RFC 2217 port",
+            Self::Serial(_) => "serial port",
+        }
+    }
+
+    /// The program's DTR, as last known.
+    fn dtr(&mut self) -> bool {
+        match self {
+            Self::DosBox(_, dte) => dte.dtr,
+            Self::Rfc2217(_, port) => port.dtr,
+            // Its DTR is this end's DSR. A port that cannot say is one
+            // with a program on it.
+            Self::Serial(w) => !w.pins || w.port.read_data_set_ready().unwrap_or(true),
+        }
+    }
+
+    /// Data for the program, as this cable carries it.
+    fn encode(&self, bytes: &[u8], out: &mut Vec<u8>) {
+        match self {
+            Self::DosBox(_, dte) => dte.encode(bytes, out),
+            Self::Rfc2217(..) => rfc2217::Port::encode(bytes, out),
+            Self::Serial(_) => out.extend_from_slice(bytes),
+        }
+    }
+
+    /// Tell the program the modem's lines, if they changed.
+    fn lines(&mut self, cts: bool, dcd: bool, ri: bool, out: &mut Vec<u8>) {
+        match self {
+            Self::DosBox(_, dte) => dte.lines(cts, dcd, out),
+            Self::Rfc2217(_, port) => port.lines(cts, dcd, ri, out),
+            Self::Serial(w) => {
+                if w.pins && w.sent != Some((cts, dcd)) {
+                    w.sent = Some((cts, dcd));
+                    let _ = w.port.write_request_to_send(cts);
+                    let _ = w.port.write_data_terminal_ready(dcd);
+                }
+            }
+        }
+    }
+
+    /// What has arrived: data to `data`, anything owed back to `out`.
+    /// False when the program has gone.
+    fn read(&mut self, data: &mut Vec<u8>, out: &mut Vec<u8>) -> bool {
+        match self {
+            Self::DosBox(socket, dte) => read_socket(socket, |bytes| dte.decode(bytes, data)),
+            Self::Rfc2217(socket, port) => read_socket(socket, |bytes| port.feed(bytes, data, out)),
+            Self::Serial(w) => {
+                let mut buf = [0u8; 512];
+                loop {
+                    // Asked first, so that the read never waits.
+                    let waiting = match w.port.bytes_to_read() {
+                        Ok(n) => n as usize,
+                        Err(_) => return false,
+                    };
+                    if waiting == 0 {
+                        return true;
+                    }
+                    match w.port.read(&mut buf[..waiting.min(512)]) {
+                        Ok(0) => return true,
+                        Ok(n) => data.extend_from_slice(&buf[..n]),
+                        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => return true,
+                        Err(_) => return false,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send what there is, as much as goes without waiting.
+    fn write(&mut self, out: &mut Vec<u8>) {
+        match self {
+            Self::DosBox(socket, _) => write_socket(socket, out),
+            Self::Rfc2217(socket, port) => {
+                // FLOWCONTROL-SUSPEND: the client's buffer is full.
+                if !port.suspended {
+                    write_socket(socket, out);
+                }
+            }
+            Self::Serial(w) => {
+                let piece = out.len().min(SERIAL_PIECE);
+                if piece > 0
+                    && let Ok(n) = w.port.write(&out[..piece])
+                {
+                    out.drain(..n);
+                }
+            }
+        }
+    }
+}
+
+/// Read a socket dry. False when the far end has closed it.
+fn read_socket(socket: &mut TcpStream, mut take: impl FnMut(&[u8])) -> bool {
+    let mut buf = [0u8; 512];
+    loop {
+        match socket.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => take(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+fn write_socket(socket: &mut TcpStream, out: &mut Vec<u8>) {
+    while !out.is_empty() {
+        match socket.write(out) {
+            Ok(n) if n > 0 => {
+                out.drain(..n);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            _ => break,
+        }
     }
 }
 
@@ -237,7 +403,7 @@ enum TelnetCall {
 /// The modem, the DOS program on its COM port, and anyone telnetting in.
 pub struct Station {
     pub modem: Modem,
-    dte: Option<(TcpStream, Dte)>,
+    dte: Option<Cable>,
     transparent: bool,
     to_dte: Vec<u8>,
     telnet_in: Option<TcpListener>,
@@ -251,6 +417,9 @@ pub struct Station {
     connect: String,
     /// The DOS program's DTR, last seen.
     dtr_was: bool,
+    /// A serial port of this machine stopped answering: unplugged, most
+    /// likely, and there is no other for the modem to be on.
+    pub gone: bool,
     pub log: Vec<String>,
 }
 
@@ -267,6 +436,7 @@ impl Station {
             s0: 0,
             connect,
             dtr_was: true,
+            gone: false,
             log: Vec::new(),
         }
     }
@@ -276,7 +446,28 @@ impl Station {
         let _ = socket.set_nonblocking(true);
         let _ = socket.set_nodelay(true);
         self.log.push(format!("COM port: {}", socket.peer_addr().map_or("?".into(), |a| a.to_string())));
-        self.dte = Some((socket, Dte::new(self.transparent)));
+        self.dte = Some(Cable::DosBox(socket, Dte::new(self.transparent)));
+        self.to_dte.clear();
+        self.dtr_was = true;
+    }
+
+    /// A client has connected to the RFC 2217 port.
+    pub fn attach_rfc2217(&mut self, socket: TcpStream) {
+        let _ = socket.set_nonblocking(true);
+        let _ = socket.set_nodelay(true);
+        self.log.push(format!("RFC 2217 port: {}", socket.peer_addr().map_or("?".into(), |a| a.to_string())));
+        let mut port = Box::new(rfc2217::Port::new());
+        self.to_dte = port.greeting();
+        self.dte = Some(Cable::Rfc2217(socket, port));
+        self.dtr_was = true;
+    }
+
+    /// The modem is on a serial port of this machine, for as long as it runs.
+    /// `far` is the other end of a pseudo-terminal, to be held open; a
+    /// pseudo-terminal has no lines to set or read.
+    pub fn attach_serial(&mut self, port: Box<dyn serialport::SerialPort>, far: Option<Box<dyn serialport::SerialPort>>) {
+        let pins = far.is_none();
+        self.dte = Some(Cable::Serial(Wires { port, _far: far, pins, sent: None }));
         self.to_dte.clear();
         self.dtr_was = true;
     }
@@ -286,8 +477,8 @@ impl Station {
     }
 
     fn say(&mut self, text: &str) {
-        if let Some((_, dte)) = self.dte.as_ref() {
-            dte.encode(text.as_bytes(), &mut self.to_dte);
+        if let Some(cable) = self.dte.as_ref() {
+            cable.encode(text.as_bytes(), &mut self.to_dte);
         }
     }
 
@@ -299,8 +490,8 @@ impl Station {
     pub fn service(&mut self, ms: u32) {
         self.accept_telnet();
         let from_dte = self.read_dte();
-        if let Some((_, dte)) = self.dte.as_ref() {
-            let dtr = dte.dtr;
+        if let Some(cable) = self.dte.as_mut() {
+            let dtr = cable.dtr();
             if self.dtr_was && !dtr {
                 self.dtr_dropped();
             }
@@ -331,9 +522,9 @@ impl Station {
         // What the modem has for the DOS program.
         let from_modem = self.modem.take_dte();
         if !from_modem.is_empty()
-            && let Some((_, dte)) = self.dte.as_ref()
+            && let Some(cable) = self.dte.as_ref()
         {
-            dte.encode(&from_modem, &mut self.to_dte);
+            cable.encode(&from_modem, &mut self.to_dte);
         }
 
         let dcd = self.telnet_carrier() || matches!(self.modem.state(), State::Data | State::OnlineCommand);
@@ -341,55 +532,34 @@ impl Station {
             TelnetCall::Up { socket: _, to_caller, .. } => to_caller.len() < ROOM,
             _ => self.modem.queued() < ROOM,
         };
-        if let Some((_, dte)) = self.dte.as_mut() {
-            dte.lines(cts, dcd, &mut self.to_dte);
+        // The ring indicator, for a cable that has a wire for one.
+        let ri = matches!(self.call, TelnetCall::Ringing { .. });
+        if let Some(cable) = self.dte.as_mut() {
+            cable.lines(cts, dcd, ri, &mut self.to_dte);
         }
         self.write_dte();
     }
 
     fn read_dte(&mut self) -> Vec<u8> {
         let mut data = Vec::new();
-        let mut gone = false;
-        if let Some((socket, dte)) = self.dte.as_mut() {
-            let mut buf = [0u8; 512];
-            loop {
-                match socket.read(&mut buf) {
-                    Ok(0) => {
-                        gone = true;
-                        break;
-                    }
-                    Ok(n) => dte.decode(&buf[..n], &mut data),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        gone = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if gone {
-            // DOSBox closed: the cable is out, which drops DTR.
-            self.log.push("COM port closed".into());
+        let Some(cable) = self.dte.as_mut() else { return data };
+        if !cable.read(&mut data, &mut self.to_dte) {
+            // The program closed the port: the cable is out, which drops DTR.
+            self.log.push(format!("{} closed", cable.name()));
+            self.gone = matches!(cable, Cable::Serial(_));
             self.dte = None;
             self.dtr_dropped();
+        }
+        if let Some(Cable::Rfc2217(_, port)) = self.dte.as_mut() {
+            self.log.extend(port.notes.drain(..).map(|set| format!("RFC 2217 port: {set}")));
         }
         data
     }
 
     fn write_dte(&mut self) {
-        let Some((socket, _)) = self.dte.as_mut() else {
-            self.to_dte.clear();
-            return;
-        };
-        while !self.to_dte.is_empty() {
-            match socket.write(&self.to_dte) {
-                Ok(n) if n > 0 => {
-                    self.to_dte.drain(..n);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                _ => break,
-            }
+        match self.dte.as_mut() {
+            Some(cable) => cable.write(&mut self.to_dte),
+            None => self.to_dte.clear(),
         }
     }
 
@@ -432,8 +602,8 @@ impl Station {
     }
 
     fn echo(&mut self, b: u8) {
-        if let Some((_, dte)) = self.dte.as_ref() {
-            dte.encode(&[b], &mut self.to_dte);
+        if let Some(cable) = self.dte.as_ref() {
+            cable.encode(&[b], &mut self.to_dte);
         }
     }
 
@@ -604,9 +774,9 @@ impl Station {
             self.say("\r\nOK\r\n");
         }
         if !data.is_empty()
-            && let Some((_, dte)) = self.dte.as_ref()
+            && let Some(cable) = self.dte.as_ref()
         {
-            dte.encode(&data, &mut self.to_dte);
+            cable.encode(&data, &mut self.to_dte);
         }
         if gone {
             self.end_telnet("NO CARRIER");
@@ -641,9 +811,47 @@ impl Station {
     }
 }
 
-/// `binmodem --com <port> [--telnet-in <port>] [--in <dev> --out <dev>]`.
+/// The arguments that make the program this one: a modem on a port, with
+/// no window.
+pub const MODES: [&str; 4] = ["--com", "--rfc2217", "--serial", "--pty"];
+
+const HELP: &str = "\
+binmodem --com <port> | --rfc2217 <port> | --serial <name> | --pty [link]
+         [--telnet-in <port>] [--carrier HST|HST96|V32B|V34|...]
+         [--in <device> --out <device>] [--baud <rate>]
+         [--transparent] [--bind <address>]
+
+A modem on a port, with no window. One program at a time has it.
+
+--com <port>      for DOSBox: in dosbox.conf,
+                      serial1=nullmodem server:<this machine> port:<port>
+                  --transparent if DOSBox is set transparent:1 (no carrier
+                  detect then).
+--rfc2217 <port>  a serial port over a socket, lines and all (RFC 2217):
+                  for a virtual COM port driver such as com0com's
+                  com2tcp-rfc2217 or HW VSP, for ttynvt on Linux, and for
+                  pyserial's rfc2217://<host>:<port>.
+--serial <name>   the modem on a serial port of this machine: COM7,
+                  /dev/ttyUSB0, one end of a com0com pair, or a real port
+                  with a null-modem cable to another computer. --baud sets
+                  its rate, 115200 if not given.
+--pty [link]      Linux and macOS: make a pseudo-terminal and be the modem
+                  on it. Its name is printed, and <link> is made to point
+                  at it.
+
+With --in and --out the modem dials and answers on that sound-card line.
+With --telnet-in, a telnet connection to that port rings the program
+(RING), which answers with ATA or after ATS0= rings.
+The --com and --rfc2217 ports listen on 127.0.0.1 only; --bind 0.0.0.0 if
+the program runs on another machine. Telnet calls are taken from anywhere.";
+
+/// `binmodem --com <port>` and the others of [`MODES`].
 pub fn run(args: Vec<String>) -> ExitCode {
-    let mut com: u16 = 5000;
+    let mut com: Option<u16> = None;
+    let mut rfc: Option<u16> = None;
+    let mut serial: Option<String> = None;
+    let mut pty: Option<Option<String>> = None;
+    let mut baud: u32 = 115_200;
     let mut telnet_in: Option<u16> = None;
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
@@ -653,33 +861,35 @@ pub fn run(args: Vec<String>) -> ExitCode {
     // Telnet callers come from anywhere, which is the point of them.
     let mut bind = "127.0.0.1".to_owned();
 
-    let mut rest = args.iter();
+    // Wherever it is: `--com --help` is a question, not a port called help.
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+
+    let mut rest = args.iter().peekable();
     while let Some(arg) = rest.next() {
         let mut value = || rest.next().cloned().unwrap_or_default();
         match arg.as_str() {
-            "--com" => com = value().parse().unwrap_or(5000),
+            "--com" => com = Some(value().parse().unwrap_or(5000)),
+            "--rfc2217" => rfc = Some(value().parse().unwrap_or(2217)),
+            "--serial" => serial = Some(value()),
+            "--baud" => baud = value().parse().unwrap_or(115_200),
+            "--pty" => {
+                // The link is optional: the next word is one unless it is
+                // another option.
+                let link = rest.peek().filter(|next| !next.starts_with("--")).map(|next| (*next).clone());
+                if link.is_some() {
+                    rest.next();
+                }
+                pty = Some(link);
+            }
             "--telnet-in" => telnet_in = value().parse().ok(),
             "--in" => input = Some(value()),
             "--out" => output = Some(value()),
             "--carrier" => carrier = value().to_ascii_uppercase(),
             "--transparent" => transparent = true,
             "--bind" => bind = value(),
-            "--help" | "-h" => {
-                println!(
-                    "binmodem --com <port> [--telnet-in <port>] [--carrier HST|HST96|V32B|...]\n\
-                     \x20             [--in <device> --out <device>] [--transparent] [--bind <address>]\n\
-                     \n\
-                     A modem on a COM port for DOSBox: in dosbox.conf,\n\
-                     \x20   serial1=nullmodem server:<this machine> port:<port>\n\
-                     With --in and --out it dials and answers on that sound-card line.\n\
-                     With --telnet-in, a telnet connection to that port rings the DOS\n\
-                     program (RING), which answers with ATA or after ATS0= rings.\n\
-                     --transparent if DOSBox is set transparent:1 (no carrier detect then).\n\
-                     The COM port listens on 127.0.0.1 only; --bind 0.0.0.0 if DOSBox\n\
-                     runs on another machine. Telnet calls are taken from anywhere."
-                );
-                return ExitCode::SUCCESS;
-            }
             other => {
                 eprintln!("unknown argument {other}");
                 return ExitCode::FAILURE;
@@ -687,14 +897,27 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
     }
 
-    let com_listener = match TcpListener::bind((bind.as_str(), com)) {
+    let listen = |port: u16, what: &str| match TcpListener::bind((bind.as_str(), port)) {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            Ok(l)
+        }
+        Err(e) => Err(format!("cannot listen for {what} on {bind}:{port}: {e}")),
+    };
+    let com_listener = match com.map(|port| listen(port, "DOSBox")).transpose() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("cannot listen on {bind}:{com}: {e}");
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
-    let _ = com_listener.set_nonblocking(true);
+    let rfc_listener = match rfc.map(|port| listen(port, "RFC 2217")).transpose() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let telnet_listener = match telnet_in {
         Some(port) => match TcpListener::bind(("0.0.0.0", port)) {
             Ok(l) => {
@@ -707,6 +930,29 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
         },
         None => None,
+    };
+    if serial.is_some() && pty.is_some() {
+        eprintln!("--serial and --pty are two ports, and there is one modem");
+        return ExitCode::FAILURE;
+    }
+    // A serial port of this machine, opened now and kept: (port, far end of
+    // a pseudo-terminal, what to call it).
+    let wired = match (&serial, &pty) {
+        (Some(name), _) => match open_serial(name, baud) {
+            Ok(port) => Some((port, None, format!("serial port {name} at {baud}"))),
+            Err(e) => {
+                eprintln!("cannot open {name}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (None, Some(link)) => match open_pty(link.as_deref()) {
+            Ok((port, far, name)) => Some((port, Some(far), format!("pseudo-terminal {name}"))),
+            Err(e) => {
+                eprintln!("cannot make a pseudo-terminal: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (None, None) => None,
     };
 
     let audio = match (&input, &output) {
@@ -736,8 +982,20 @@ pub fn run(args: Vec<String>) -> ExitCode {
     };
     let mut station = Station::new(modem, telnet_listener, transparent, connect.to_owned());
 
+    let mut ports = Vec::new();
+    if let Some(port) = com {
+        ports.push(format!("COM port for DOSBox on {bind}:{port}"));
+    }
+    if let Some(port) = rfc {
+        ports.push(format!("RFC 2217 port on {bind}:{port}"));
+    }
+    if let Some((port, far, name)) = wired {
+        ports.push(name);
+        station.attach_serial(port, far);
+    }
     println!(
-        "COM port on {bind}:{com}{}; modem {carrier} {}; ctrl-c to stop",
+        "{}{}; modem {carrier} {}; ctrl-c to stop",
+        ports.join(", "),
         telnet_in.map(|p| format!(", telnet calls on port {p}")).unwrap_or_default(),
         match &audio {
             Some(a) => format!("on {} / {}", a.input_device, a.output_device),
@@ -751,12 +1009,19 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let mut owed = 0.0f64;
     let mut last_phase = "";
     loop {
-        if let Ok((socket, _)) = com_listener.accept() {
+        // One cable, one PC: whoever is second finds the port closed.
+        if let Some(Ok((socket, _))) = com_listener.as_ref().map(TcpListener::accept) {
             if station.attached() {
-                // One cable, one PC.
                 drop(socket);
             } else {
                 station.attach(socket);
+            }
+        }
+        if let Some(Ok((socket, _))) = rfc_listener.as_ref().map(TcpListener::accept) {
+            if station.attached() {
+                drop(socket);
+            } else {
+                station.attach_rfc2217(socket);
             }
         }
         let now = Instant::now();
@@ -791,8 +1056,63 @@ pub fn run(args: Vec<String>) -> ExitCode {
         for note in station.log.drain(..) {
             println!("[{note}]");
         }
+        if station.gone {
+            eprintln!("the serial port has gone");
+            return ExitCode::FAILURE;
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// How long a read or a write of a serial port may take. Reads are only
+/// made of what has arrived, so this is the wait for a program that has
+/// stopped taking what is sent to it.
+const SERIAL_WAIT: Duration = Duration::from_millis(5);
+
+/// Open a serial port of this machine, eight bits and no parity, with its
+/// lines this end's to set: RTS is the program's CTS, so the driver's own
+/// flow control is off.
+fn open_serial(name: &str, baud: u32) -> Result<Box<dyn serialport::SerialPort>, String> {
+    serialport::new(name, baud)
+        .data_bits(serialport::DataBits::Eight)
+        .parity(serialport::Parity::None)
+        .stop_bits(serialport::StopBits::One)
+        .flow_control(serialport::FlowControl::None)
+        .timeout(SERIAL_WAIT)
+        .open()
+        .map_err(|e| e.to_string())
+}
+
+/// What `open_pty` gives: this end, the far end to hold open, and the far
+/// end's name.
+type Pty = (Box<dyn serialport::SerialPort>, Box<dyn serialport::SerialPort>, String);
+
+/// Make a pseudo-terminal: this end for the modem, and the other, whose
+/// name a program opens as its serial port. `link` is made to point at it,
+/// because the name is a new one every time.
+#[cfg(unix)]
+fn open_pty(link: Option<&str>) -> Result<Pty, String> {
+    use serialport::SerialPort as _;
+    let (mut near, far) = serialport::TTYPort::pair().map_err(|e| e.to_string())?;
+    near.set_timeout(SERIAL_WAIT).map_err(|e| e.to_string())?;
+    let name = far.name().ok_or("the pseudo-terminal has no name")?;
+    let shown = match link {
+        Some(link) => {
+            // A link left by the last run points at a terminal that has gone.
+            if std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(link);
+            }
+            std::os::unix::fs::symlink(&name, link).map_err(|e| format!("{link}: {e}"))?;
+            format!("{link} ({name})")
+        }
+        None => name,
+    };
+    Ok((Box::new(near), Box::new(far), shown))
+}
+
+#[cfg(not(unix))]
+fn open_pty(_link: Option<&str>) -> Result<Pty, String> {
+    Err("--pty is for Linux and macOS. On Windows, use --serial with one end of a com0com pair, or --rfc2217".to_owned())
 }
 
 #[cfg(test)]
@@ -900,6 +1220,108 @@ mod tests {
         assert!(seen.ends_with(&[0xFF, 0x01]), "carrier gone: {seen:?}");
         caller.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         assert!(matches!(caller.read(&mut buf), Ok(0)), "the caller's connection closed");
+    }
+
+    /// A program on an RFC 2217 port: commands and answers as on any port,
+    /// the lines as messages, and DTR dropped ends the call.
+    #[test]
+    fn a_program_on_the_rfc2217_port_has_a_modem_with_lines() {
+        use crate::rfc2217::state;
+        const SB: u8 = 250;
+        const SE: u8 = 240;
+        const COM_PORT: u8 = 44;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let telnet = TcpListener::bind("127.0.0.1:0").unwrap();
+        telnet.set_nonblocking(true).unwrap();
+        let telnet_addr = telnet.local_addr().unwrap();
+        let mut station = Station::new(Modem::new(FS), Some(telnet), false, "CONNECT 14400".into());
+
+        let mut program = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        program.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        station.attach_rfc2217(listener.accept().unwrap().0);
+        let mut seen = Vec::new();
+        let run = |station: &mut Station, ms: u32, seen: &mut Vec<u8>, program: &mut TcpStream| {
+            for _ in 0..ms / 10 {
+                for _ in 0..160 {
+                    station.modem.step(0.0);
+                }
+                station.service(10);
+                let mut buf = [0u8; 256];
+                if let Ok(n) = program.read(&mut buf) {
+                    seen.extend_from_slice(&buf[..n]);
+                }
+            }
+        };
+        // The last modem state the program was told.
+        let lines = |seen: &[u8]| {
+            seen.windows(5).rev().find(|w| w[..4] == [IAC, SB, COM_PORT, 107]).map(|w| w[4])
+        };
+
+        // The client's half, as pyserial opens a port: the option, eight
+        // bits, a rate, and DTR and RTS on.
+        program.write_all(&[IAC, WILL, COM_PORT, IAC, WILL, 0, IAC, DO, 0]).unwrap();
+        program.write_all(&[IAC, SB, COM_PORT, 1, 0, 0, 0x25, 0x80, IAC, SE]).unwrap();
+        program.write_all(&[IAC, SB, COM_PORT, 5, 8, IAC, SE, IAC, SB, COM_PORT, 5, 11, IAC, SE]).unwrap();
+        run(&mut station, 60, &mut seen, &mut program);
+        assert!(seen.windows(3).any(|w| w == [IAC, DO, COM_PORT]), "{seen:?}");
+        assert!(seen.windows(8).any(|w| w == [IAC, SB, COM_PORT, 101, 0, 0, 0x25, 0x80]), "the rate, given back: {seen:?}");
+        let now = lines(&seen).expect("the lines were not told");
+        assert_eq!(now & (state::DSR | state::CTS | state::DCD), state::DSR | state::CTS, "ready, clear to send, no carrier");
+        assert!(station.log.iter().any(|l| l.contains("9600 bit/s")), "{:?}", station.log);
+
+        // A command, with a 255 in the way that is data and not telnet.
+        seen.clear();
+        program.write_all(b"ATE1\r").unwrap();
+        run(&mut station, 60, &mut seen, &mut program);
+        assert!(String::from_utf8_lossy(&seen).contains("OK"), "{seen:?}");
+
+        // A caller telnets in: the ring indicator, RING, and with ATA carrier.
+        let mut caller = TcpStream::connect(telnet_addr).unwrap();
+        caller.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        seen.clear();
+        run(&mut station, 100, &mut seen, &mut program);
+        assert!(String::from_utf8_lossy(&seen).contains("RING"), "{seen:?}");
+        assert!(lines(&seen).is_some_and(|l| l & state::RI != 0), "the ring indicator: {seen:?}");
+        program.write_all(b"ATA\r").unwrap();
+        seen.clear();
+        run(&mut station, 100, &mut seen, &mut program);
+        assert!(String::from_utf8_lossy(&seen).contains("CONNECT 14400"), "{seen:?}");
+        let now = lines(&seen).expect("no word of carrier");
+        assert!(now & state::DCD != 0 && now & state::DELTA_DCD != 0, "carrier, and that it changed: {now:#x}");
+        assert!(now & state::RI == 0, "and the ring is over");
+
+        // Data both ways, eight bits wide.
+        program.write_all(&[b'h', b'i', IAC, IAC, b'\r']).unwrap();
+        caller.write_all(b"yo\r\n").unwrap();
+        seen.clear();
+        run(&mut station, 100, &mut seen, &mut program);
+        assert_eq!(seen, b"yo\r");
+        let mut heard = Vec::new();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = caller.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            heard.extend_from_slice(&buf[..n]);
+        }
+        // To a telnet caller a 255 is doubled again.
+        assert!(heard.ends_with(&[b'h', b'i', IAC, IAC, b'\r']), "{heard:?}");
+
+        // DTR off: the call is over at both ends.
+        program.write_all(&[IAC, SB, COM_PORT, 5, 9, IAC, SE]).unwrap();
+        seen.clear();
+        run(&mut station, 100, &mut seen, &mut program);
+        assert!(String::from_utf8_lossy(&seen).contains("NO CARRIER"), "{seen:?}");
+        assert!(lines(&seen).is_some_and(|l| l & state::DCD == 0), "carrier gone: {seen:?}");
+        caller.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        assert!(matches!(caller.read(&mut buf), Ok(0)), "the caller's connection closed");
+
+        // The program closes the port, and the next one finds it free.
+        drop(program);
+        for _ in 0..5 {
+            station.service(10);
+        }
+        assert!(!station.attached());
     }
 
     #[test]
