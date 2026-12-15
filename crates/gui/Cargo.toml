@@ -37,6 +37,9 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 rfd = "0.17.2"
 # PDFs to fax: a renderer written in Rust, so the program stays one file.
 hayro = "0.7.1"
+# The modem on a serial port of the machine (`--serial`, `--pty`). Without
+# its default features, which are for listing ports and want libudev on Linux.
+serialport = { version = "4.10.1", default-features = false }
 
 [lints]
 workspace = true

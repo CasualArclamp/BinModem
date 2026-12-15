@@ -274,6 +274,62 @@ The COM port listens on this machine only. Use `--bind 0.0.0.0` if DOSBox is
 on a different machine. Without `--in` and `--out` there is no line, and
 telnet calls are the only calls.
 
+### A modem on a serial port, for a program on this machine
+
+A program that is not in DOSBox opens a serial port of its operating system:
+`COM5`, or `/dev/ttyS1`. There are three ways to put the modem on such a port.
+Each replaces `--com` in the command above. `--telnet-in`, `--carrier`,
+`--in` and `--out` operate as before.
+
+| Option | What it is | Use it for |
+|---|---|---|
+| `--rfc2217 <port>` | A serial port on a TCP port, with its lines (RFC 2217) | A virtual COM port driver; pyserial |
+| `--serial <name>` | The modem on a serial port of this machine | A com0com pair; a real port and a null-modem cable |
+| `--pty [link]` | The modem on a new pseudo-terminal (Linux and macOS) | A program that opens a `/dev` name |
+
+**RFC 2217.** The program end needs a driver that makes a serial port from the
+TCP port. On Windows, HW VSP and the `com2tcp-rfc2217` script of com0com do
+this. On Linux, `ttynvt` does this. A pyserial program needs no driver:
+
+```python
+port = serial.serial_for_url("rfc2217://127.0.0.1:2217")
+```
+
+The program sees carrier detect, CTS, DSR and the ring indicator. A drop of
+DTR hangs up. The rate that the program sets changes nothing.
+
+**A serial port.** With com0com, make a pair, for example `COM5` and `CNCB0`.
+Give one end to BinModem and the other end to the program:
+
+```bash
+binmodem --serial CNCB0 --telnet-in 2323 --carrier V34 --in "<input device>" --out "<output device>"
+```
+
+BinModem drives the port as a null-modem cable does:
+
+- Its RTS is the CTS of the program.
+- Its DTR is the DSR and the carrier detect of the program.
+- The DTR of the program arrives as DSR. A drop hangs up.
+
+A real port operates in the same way. Connect a null-modem cable from the port
+to a second computer, and give the rate with `--baud`. The default is 115200.
+
+**A pseudo-terminal.** `--pty` prints the name of the terminal, for example
+`/dev/pts/4`. The name changes each time. Thus give a path, and BinModem makes
+a link there:
+
+```bash
+binmodem --pty ~/binmodem-tty --telnet-in 2323 --carrier V34
+minicom -D ~/binmodem-tty
+```
+
+A pseudo-terminal has no lines. There is no carrier detect, and `+++` then
+`ATH` hangs up.
+
+These options are new. The RFC 2217 port is tested with pyserial 3.5. The
+serial port and the pseudo-terminal are not tested on real hardware or on
+Linux. Reports are welcome.
+
 ## Trying V.34
 
 **33600** in the rate row, or `AT+MS=V34`, offers V.34 in V.8 together with
