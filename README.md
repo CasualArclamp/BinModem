@@ -2,6 +2,8 @@
 
 [![release](https://img.shields.io/github/v/release/CasualArclamp/BinModem?logo=github&label=release)](https://github.com/CasualArclamp/BinModem/releases/latest) [![downloads](https://img.shields.io/github/downloads/CasualArclamp/BinModem/total?logo=github&label=downloads)](https://github.com/CasualArclamp/BinModem/releases)
 
+<a href="https://netstalgia.online/"><img src="https://netstalgia.online/static/img/badges/56k.gif" width="88" height="31" alt="Connected at 56K" border="0"></a>
+
 If this project was worth your time, please consider a [donation via PayPal](https://www.paypal.me/Arclamp).
 
 ![BinModem on a V.34 call at 33 600: the faceplate, the call card, the scopes and the distant panel](docs/images/releases/v6.2.0/v34.png)
