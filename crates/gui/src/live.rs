@@ -693,7 +693,7 @@ pub struct Session {
     rate_pinned: Mutex<Option<u8>>,
     /// What the modem predicts of each V.90 rate, once a DIL has been read.
     rate_menu: Mutex<Option<datapump::v90::analogue::RateMenu>>,
-    /// What the last V.90 DIL showed of the route, for the scope. It stays
+    /// What the last V.90 or V.92 DIL showed of the route, for the scope. It stays
     /// after the call and goes when the next one begins.
     dil_probe: Mutex<Option<Arc<datapump::v90::dil::Probe>>>,
     /// A choice from the V.92 upstream menu not yet handed to the modem, and

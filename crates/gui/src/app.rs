@@ -5195,8 +5195,8 @@ impl ScopeApp {
         // And one for a V.90 call: what its DIL showed of the route.
         if let Some(probe) = self.dil_probe() {
             ui.add_space(4.0);
-            let size = egui::vec2(ui.available_width(), 250.0);
-            if scopes::dil(ui, &probe, size).on_hover_text("Click to draw it large").clicked() {
+            let size = egui::vec2(ui.available_width(), 266.0);
+            if scopes::dil(ui, &probe, size, "Click to draw it large").clicked() {
                 self.dil_open = !self.dil_open;
             }
         }
@@ -5221,7 +5221,7 @@ impl ScopeApp {
             .default_size([980.0, 560.0])
             .show(ui.ctx(), |ui| {
                 let size = egui::vec2(ui.available_width().max(480.0), ui.available_height().max(300.0));
-                scopes::dil(ui, &probe, size);
+                scopes::dil(ui, &probe, size, "");
             });
         self.dil_open = open;
     }

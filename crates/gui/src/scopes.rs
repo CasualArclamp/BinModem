@@ -672,7 +672,10 @@ pub fn dil_verdicts(probe: &datapump::v90::dil::Probe) -> Vec<Verdict> {
 /// mark on the ones the constellation uses. And the dots are what spaced
 /// the rungs: each codeword's spread against its level, with the fit the
 /// modem took data mode's noise from.
-pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe::egui::Response {
+///
+/// The mouse over a rung, a cell of the map or a dot picks that codeword out
+/// in all three and says what was read of it; anywhere else it says `hint`.
+pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2, hint: &str) -> eframe::egui::Response {
     use datapump::v90::ucode::{self, UCODES};
     const INTERVALS: usize = datapump::v90::INTERVALS;
     let (response, painter) = ui.allocate_painter(size, Sense::click());
@@ -688,13 +691,11 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
     let read: Vec<usize> = (0..UCODES).filter(|&u| (0..INTERVALS).any(|i| route.readings[i][u] > 0)).collect();
     let used = |i: usize, u: usize| probe.points[i].contains(&(u as u8));
     let moved: Vec<usize> = (0..INTERVALS).map(|i| route.moved(i)).collect();
-    // The theme's warn and good: this file is also built alone, as an
-    // example's module, where there is no theme to ask.
     // The theme's bad, written out as in `Grade::colour`: red on the
     // interval a robbed bit is in, and on every codeword it moved.
     let warn = Color32::from_rgb(235, 100, 90);
 
-    let body = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 16.0), pos2(rect.right() - 4.0, rect.bottom() - 44.0));
+    let body = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 16.0), pos2(rect.right() - 4.0, rect.bottom() - 60.0));
     let split = snap(body.left() + body.width() * 0.40);
 
     // The ladders.
@@ -703,12 +704,29 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
     let top = read.iter().map(|&u| (0..INTERVALS).fold(0.0f64, |m, i| m.max(route.levels[i][u]))).fold(0.0f64, f64::max);
     let full = companded(top).max(0.05) * 1.04;
     let column = ladders.width() / INTERVALS as f32;
+    // The codeword under the mouse, and the interval if it is over one.
+    let pointer = response.hover_pos();
+    let mut picked: Option<(Option<usize>, usize)> = None;
+    let mut lanes: Vec<Rect> = Vec::with_capacity(INTERVALS);
+    let rung_y = |lane: Rect, i: usize, u: usize| lane.bottom() - 2.0 - (lane.height() - 4.0) * companded(route.levels[i][u]) / full;
+    let lit = Color32::from_rgb(240, 244, 250);
     for i in 0..INTERVALS {
         let lane = Rect::from_min_max(
             pos2(snap(ladders.left() + column * i as f32 + 2.0), ladders.top()),
             pos2(snap(ladders.left() + column * (i + 1) as f32 - 2.0), ladders.bottom()),
         );
         frame_border(&painter, lane);
+        lanes.push(lane);
+        if let Some(at) = pointer.filter(|at| lane.contains(*at)) {
+            // The rung nearest the mouse, if one is near.
+            picked = read
+                .iter()
+                .filter(|&&u| route.readings[i][u] > 0)
+                .map(|&u| (u, (rung_y(lane, i, u) - at.y).abs()))
+                .filter(|r| r.1 <= 5.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|r| (Some(i), r.0));
+        }
         if moved[i] > 0 {
             // The interval that read apart from the others: a robbed bit.
             painter.rect_stroke(lane, 0.0, Stroke::new(1.0, warn), eframe::egui::StrokeKind::Inside);
@@ -720,7 +738,7 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
                 if route.readings[i][u] == 0 || used(i, u) != chosen {
                     continue;
                 }
-                let y = snap(lane.bottom() - 2.0 - (lane.height() - 4.0) * companded(route.levels[i][u]) / full);
+                let y = snap(rung_y(lane, i, u));
                 // A codeword this interval read apart from the others is a
                 // red rung where it arrived; one of the constellation's that
                 // did keeps its green and has red ends.
@@ -793,6 +811,11 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
             );
         }
         painter.rect_stroke(map.expand(px), 0.0, Stroke::new(px, GRID), eframe::egui::StrokeKind::Outside);
+        if let Some(at) = pointer.filter(|at| map.contains(*at)) {
+            let n = (((at.x - map.left()) / cell) as usize).min(read.len() - 1);
+            let i = (((at.y - map.top()) / row) as usize).min(INTERVALS - 1);
+            picked = Some((Some(i), read[n]));
+        }
         for (i, _) in moved.iter().enumerate().filter(|m| *m.1 > 0) {
             let y = map.top() + row * i as f32;
             let band = Rect::from_min_max(pos2(map.left(), y), pos2(map.right(), y + row - px));
@@ -840,8 +863,64 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
                 let at = pos2(snap(x_of(level)), snap(y_of(spread)));
                 painter.rect_filled(Rect::from_min_size(at, vec2(2.0 * px, 2.0 * px)), 0.0, TRACE);
             }
+            let dot = |u: usize| pos2(x_of(ucode::level(probe.law, u as u8)), y_of(route.spread[u]));
+            let has_dot = |u: usize| route.spread[u].is_finite() && route.spread[u] > 0.0;
+            if let Some(at) = pointer.filter(|at| plot.contains(*at)) {
+                picked = read
+                    .iter()
+                    .filter(|&&u| has_dot(u))
+                    .map(|&u| (u, dot(u).distance(at)))
+                    .filter(|d| d.1 <= 10.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|d| (None, d.0));
+            }
+            if let Some((_, u)) = picked.filter(|p| has_dot(p.1)) {
+                painter.circle_stroke(dot(u) + vec2(px, px), 4.0, Stroke::new(1.0, lit));
+            }
         }
         frame_border(&painter, plot);
+        // The codeword picked, in the map: its column, and its cell.
+        if let Some((interval, u)) = picked
+            && let Some(n) = read.iter().position(|&r| r == u)
+        {
+            let x = map.left() + cell * n as f32;
+            let column = Rect::from_min_max(pos2(x, map.top()), pos2(x + cell, map.bottom()));
+            painter.rect_stroke(column, 0.0, Stroke::new(1.0, lit), eframe::egui::StrokeKind::Outside);
+            if let Some(i) = interval {
+                let y = map.top() + row * i as f32;
+                painter.rect_filled(Rect::from_min_max(pos2(map.left() - 3.0, y), pos2(map.left() - 1.0, y + row - px)), 0.0, lit);
+            }
+        }
+    }
+    // And on the ladders: where each interval read it.
+    if let Some((_, u)) = picked {
+        for (i, lane) in lanes.iter().enumerate().filter(|l| route.readings[l.0][u] > 0) {
+            let y = snap(rung_y(*lane, i, u));
+            painter.rect_filled(Rect::from_min_max(pos2(lane.left() + 1.0, y - px), pos2(lane.right() - 1.0, y + 2.0 * px)), 0.0, lit);
+        }
+    }
+
+    // Why this rate and not the next: how far apart the levels stand, in the
+    // errors data mode is expected to make, and what is in the next one's way.
+    if let Some(why) = probe.why {
+        use datapump::v90::dil::Limit;
+        let rate = probe.rate.map_or_else(|| "levels".to_owned(), |r| format!("{r}:"));
+        let mut said = format!("{rate} {:.1} σ apart ({:.1} wanted)", why.gap, why.wanted);
+        let mut colour = LABEL;
+        if let Some((next, limit)) = why.next {
+            said += &match limit {
+                Limit::NotOffered => format!(" · {next}: not offered by the server"),
+                Limit::NoLevels => format!(" · {next}: no levels carry it"),
+                Limit::TooClose(gap) => format!(" · {next}: {gap:.1} σ, too close"),
+                Limit::Open => {
+                    colour = Color32::from_rgb(240, 180, 90);
+                    format!(" · {next}: has room, not asked for")
+                }
+            };
+        }
+        painter
+            .with_clip_rect(rect.shrink(4.0))
+            .text(pos2(rect.left() + 5.0, rect.bottom() - 33.0), Align2::LEFT_BOTTOM, said, font.clone(), colour);
     }
 
     // What it comes to: a box a question, coloured by the answer.
@@ -859,7 +938,28 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
         inside.text(pos2(lamp.left() + 4.0, lamp.bottom() - 2.0), Align2::LEFT_BOTTOM, &verdict.said, font.clone(), Color32::from_rgb(230, 234, 240));
     }
     frame_border(&painter, rect);
-    response
+    match picked {
+        Some((interval, u)) => {
+            let sent = ucode::level(probe.law, u as u8);
+            let spread = route.spread[u];
+            let mut lines = vec![format!("Ucode {u}   sent {sent:.5}   spread {spread:.1e}")];
+            for i in (0..INTERVALS).filter(|&i| route.readings[i][u] > 0) {
+                let arrived = route.levels[i][u];
+                let by = if spread.is_finite() && spread > 0.0 { (arrived - sent) / spread } else { 0.0 };
+                lines.push(format!(
+                    "{} interval {i}  {arrived:.5}  {by:+5.1} σ{}{}",
+                    if interval == Some(i) { ">" } else { " " },
+                    if used(i, u) { "  in the constellation" } else { "" },
+                    if route.is_moved(i, u) { "  moved" } else { "" },
+                ));
+            }
+            response.on_hover_ui_at_pointer(|ui| {
+                ui.label(eframe::egui::RichText::new(lines.join("\n")).monospace().size(11.0));
+            })
+        }
+        None if !hint.is_empty() => response.on_hover_text_at_pointer(hint),
+        None => response,
+    }
 }
 
 fn allocate(ui: &mut Ui, height: f32) -> (eframe::egui::Response, Painter) {
@@ -1701,6 +1801,68 @@ pub fn request_animation(ctx: &Context) {
 mod tests {
     use super::*;
 
+    /// The mouse over a rung of the DIL's ladders gets that codeword's
+    /// readout, and off every rung, map and dot gets the hint.
+    #[test]
+    fn the_mouse_on_a_rung_of_the_dil_scope_reads_the_codeword_out() {
+        use datapump::v90::dil::{Probe, Route};
+        use datapump::v90::ucode::Law;
+        use eframe::egui;
+        let probe = Probe {
+            law: Law::Mu,
+            route: Route::clean(Law::Mu, 2e-4),
+            points: std::array::from_fn(|_| vec![40, 60, 80]),
+            rate: Some(40_000),
+            in_use: true,
+            why: None,
+        };
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        // What the window says with the mouse held still at `at`.
+        let said_at = |at: egui::Vec2| {
+            let ctx = egui::Context::default();
+            let mut said = Vec::new();
+            for frame in 0..4 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                    time: Some(f64::from(frame)),
+                    ..Default::default()
+                };
+                if frame == 0 {
+                    input.events.push(egui::Event::PointerMoved(pos2(0.0, 0.0) + at));
+                }
+                let mut origin = pos2(0.0, 0.0);
+let mut output = ctx.run_ui(input, |ui| {
+                    origin = dil(ui, &probe, vec2(800.0, 500.0), "the hint").rect.min;
+                });
+                output.textures_delta.clear();
+                if frame == 0 {
+                    // Now that it is known where the scope is: onto it.
+                    let mut input = egui::RawInput { time: Some(0.5), ..Default::default() };
+                    input.events.push(egui::Event::PointerMoved(origin + at));
+                    let mut moved = ctx.run_ui(input, |ui| {
+                        dil(ui, &probe, vec2(800.0, 500.0), "the hint");
+                    });
+                    moved.textures_delta.clear();
+                }
+                said.clear();
+                output.shapes.iter().for_each(|s| texts(&s.shape, &mut said));
+            }
+            said.join("\n")
+        };
+        // The first ladder, part of the way up, where the rungs are close.
+        let on_a_rung = said_at(vec2(30.0, 250.0));
+        assert!(on_a_rung.contains("Ucode") && on_a_rung.contains("> interval 0"), "{on_a_rung}");
+        // The title line, above everything.
+        let off = said_at(vec2(300.0, 6.0));
+        assert!(off.contains("the hint") && !off.contains("Ucode"), "{off}");
+    }
+
     /// A clean quiet route is green all along, and a noisy one that carries
     /// only V.34's rates is not.
     #[test]
@@ -1713,6 +1875,7 @@ mod tests {
             points: Default::default(),
             rate: Some(rate),
             in_use: true,
+            why: None,
         };
         let grades = |p: &Probe| dil_verdicts(p).iter().map(|v| v.grade).collect::<Vec<_>>();
         assert_eq!(grades(&probe(2e-4, 53_333)), [Grade::Told, Grade::Good, Grade::Good, Grade::Good, Grade::Good]);

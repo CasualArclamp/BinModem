@@ -29,8 +29,9 @@ same if the noise is the line or the echo of this modem.
 
 ### The DIL scope
 
-A V.90 call has one more scope, below the echo scope. It shows what the DIL
-(digital impairment learning) found on the route. A click draws it large.
+A V.90 or V.92 call has one more scope, below the echo scope. It shows what
+the DIL (digital impairment learning) found on the route. A click draws it
+large.
 
 ![The DIL scope](../images/dil-scope.png)
 
@@ -46,6 +47,25 @@ A V.90 call has one more scope, below the echo scope. It shows what the DIL
 - **Spread by level**: one dot for each codeword. The line is the fit
   from which the modem calculates the noise in data mode. The caption gives
   the fit as a floor and a share of the level.
+
+Put the mouse on a rung, a cell of the map or a dot. The scope then marks that
+codeword in white in all three pictures. A readout gives the Ucode, the sent
+level, the spread, and for each interval the arrived level and its distance
+from the sent level in spreads.
+
+The line above the boxes tells why the rate is not faster. An example:
+`38666: 11.5 σ apart (11.2 wanted) · 40000: 9.8 σ, too close`. The first part
+is the smallest distance between two levels of the rate in use, in units of
+the error that the modem expects in data mode. The second part is the next
+rate and its limit:
+
+- **too close**: levels can carry the rate, but with less distance than the
+  modem wants.
+- **no levels carry it**: no set of levels gives the rate inside the power
+  limit of the server.
+- **not offered by the server**: the server does not permit the rate.
+- **has room, not asked for**: the route can carry the rate, but the rate menu
+  or the far end keeps a slower rate.
 
 The boxes at the bottom give the result. Blue is information. Green is good.
 Yellow decreases the rate, but the call operates. Red is bad.
@@ -77,8 +97,10 @@ interval in red:
 `BINMODEM_LINE_ROBBED=1` simulates a robbed bit on a direct μ-law SIP call. It
 forces the last bit of one codeword in six. Use it only for tests.
 
-The scope stays after the call ends. The next call clears it. A V.92 call with
-PCM upstream does not show it.
+The scope stays after the call ends. The next call clears it.
+
+On a V.92 call with PCM upstream, the line gives only the distance of the rate
+in use. A V.92 quick connect sends no DIL, so the scope stays empty.
 
 ### Rates by hand
 

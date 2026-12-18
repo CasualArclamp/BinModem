@@ -4387,11 +4387,11 @@ impl Modem {
         }
     }
 
-    /// What this call's V.90 DIL showed of the route, and the constellations
+    /// What this call's V.90 or V.92 DIL showed of the route, and the constellations
     /// asked for on it, for a scope. None until a V.90 start-up has read its
     /// DIL.
-    pub fn dil_probe(&self) -> Option<v90::dil::Probe> {
-        match self.pump.as_ref() {
+    pub fn dil_probe(&mut self) -> Option<v90::dil::Probe> {
+        match self.pump.as_mut() {
             Some(Pump::V90(m)) => m.dil_probe(),
             _ => None,
         }

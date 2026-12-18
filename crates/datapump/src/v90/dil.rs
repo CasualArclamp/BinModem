@@ -314,6 +314,38 @@ pub struct Probe {
     pub rate: Option<u32>,
     /// Whether `points` is the CP data mode runs on.
     pub in_use: bool,
+    /// How far apart those levels stand, and what keeps the next rate away.
+    pub why: Option<Why>,
+}
+
+/// Why the rate is what it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Why {
+    /// The least distance between two of the levels asked for, in the
+    /// errors data mode is expected to make.
+    pub gap: f64,
+    /// The distance a rate chosen at the end of the DIL has to have:
+    /// [`SPACING`] times [`SLACK`].
+    pub wanted: f64,
+    /// The next rate up, in bit/s, and what is in its way. None where that
+    /// is not known, and at the fastest rate there is.
+    pub next: Option<(u32, Limit)>,
+}
+
+/// What is in the way of a faster rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Limit {
+    /// The digital modem's Jd does not offer it.
+    NotOffered,
+    /// No set of levels carries it inside the digital modem's power, however
+    /// close they stand.
+    NoLevels,
+    /// Levels carry it, this many expected errors apart at the most: fewer
+    /// than [`Why::wanted`].
+    TooClose(f64),
+    /// Nothing on the route: it has the room, and a slower rate was asked
+    /// for all the same -- pinned from the rate menu, or kept by the far end.
+    Open,
 }
 
 /// 8.5.2's average power of a constellation set carrying K bits, in Table
