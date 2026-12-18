@@ -111,6 +111,15 @@ pub const FS: f64 = 8000.0;
 
 /// "Before transmitting signal Ru, the analogue modem shall transmit silence for
 /// a period of 70 +- 5 ms" (9.5.2.1.1).
+/// How many of the twelve bits past a Jp's end have to be noughts for them
+/// to be Jp', or ones for them to be the next Jp's frame sync: eight, which
+/// one symbol read wrong, at most four bits, cannot take either below.
+/// How many of a Jp's seventy-two bits may differ from the Jp read before
+/// for it still to be that Jp with errors in it: two symbols' worth.
+const JP_UNLIKE: usize = 8;
+
+const JP_PRIME_MOSTLY: usize = 8;
+
 const LEAD_IN: f64 = 0.070;
 
 /// Ru is 384T and R-bar-u 24T (9.5.2.1.1): 64 and 4 periods of the six-symbol
@@ -1147,6 +1156,16 @@ pub struct Modem {
     window: VecDeque<bool>,
     /// Consecutive zero bits, which is how Jp' is seen (8.6.4).
     zeroes: usize,
+    /// Bits decoded since the second S-bar-u, and the count at which the
+    /// last whole Jp ended: where every later Jp ends too, seventy-two bits
+    /// on, and so where Jp' may begin. None once a frame boundary came with
+    /// neither a frame sync nor a Jp' after it.
+    jp_bits: u64,
+    jp_end: Option<u64>,
+    /// That Jp's bits, and the last eighty-four decoded: a Jp and the
+    /// twelve after it.
+    jp_seen: Vec<bool>,
+    jp_recent: VecDeque<bool>,
     /// Whether Jp' has been read, after which the DIL's symbols are counted.
     jp_prime: bool,
     dil_left: usize,
@@ -1297,6 +1316,10 @@ impl Modem {
             reader: TwoPointReader::differential_with(Mode::Call),
             window: VecDeque::new(),
             zeroes: 0,
+            jp_bits: 0,
+            jp_end: None,
+            jp_seen: Vec::new(),
+            jp_recent: VecDeque::new(),
             jp_prime: false,
             dil_left: 0,
             dil: Vec::new(),
@@ -2547,10 +2570,46 @@ impl Modem {
                 } else {
                     self.zeroes + 1
                 };
-                if self.zeroes == JP_PRIME_BITS {
+                // And from where the Jps are known to end, with room for
+                // errors. One symbol read wrong is several bits wrong, up to
+                // four of them in twelve, since the bits are descrambled and
+                // differentially decoded; in the last Jp or in Jp' itself it
+                // left the rule above with nothing to count from, no CPt
+                // went out, and the start-up ended at this end's deadline.
+                // Any earlier Jp gives the frame: twelve bits past each
+                // boundary are the next Jp's sync, ones, or Jp', noughts.
+                // And the Jps are all one Jp, so the frame before a Jp' is
+                // the Jp already read, give or take the same errors: a line
+                // gone dead reads as noughts too, and is no Jp'.
+                self.jp_bits += 1;
+                self.jp_recent.push_back(bit);
+                while self.jp_recent.len() > JD_BITS + JP_PRIME_BITS {
+                    self.jp_recent.pop_front();
+                }
+                if whole_jp {
+                    self.jp_end = Some(self.jp_bits);
+                    self.jp_seen = self.window.iter().copied().collect();
+                }
+                let mut framed = false;
+                if let Some(end) = self.jp_end
+                    && self.jp_bits > end
+                    && (self.jp_bits - end) % JD_BITS as u64 == JP_PRIME_BITS as u64
+                {
+                    let noughts = self.window.iter().rev().take(JP_PRIME_BITS).filter(|bit| !**bit).count();
+                    let unlike = self.jp_recent.iter().zip(&self.jp_seen).filter(|(a, b)| a != b).count();
+                    let after_a_jp = self.jp_recent.len() == JD_BITS + JP_PRIME_BITS && unlike <= JP_UNLIKE;
+                    if noughts >= JP_PRIME_MOSTLY && after_a_jp {
+                        framed = true;
+                    } else if JP_PRIME_BITS - noughts < JP_PRIME_MOSTLY || !after_a_jp {
+                        // Neither: the frame is lost, or was never there.
+                        self.jp_end = None;
+                    }
+                }
+                if self.zeroes == JP_PRIME_BITS || framed {
                     self.jp_prime = true;
                     self.dil_left = self.settings.descriptor.len();
-                    self.notes.push(format!("Jp' read, DIL of {} symbols", self.dil_left));
+                    let how = if self.zeroes == JP_PRIME_BITS { "" } else { " through bit errors" };
+                    self.notes.push(format!("Jp' read{how}, DIL of {} symbols", self.dil_left));
                 }
             }
             _ => {}
