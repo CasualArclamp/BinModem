@@ -263,6 +263,42 @@ impl Route {
         read.sort_by(f64::total_cmp);
         (self.levels[i][u] - read[read.len() / 2]).abs() > 5.0 * self.spread[u]
     }
+
+    /// Interval `i`'s constellation: codewords whose levels stand `spacing`
+    /// spreads apart from their neighbours and from their own opposites.
+    ///
+    /// Built from the top down, because the loud end is where the codewords
+    /// are sparse and every one counts. A codeword the route sent to the
+    /// same level as one already taken -- a robbed bit's neighbour, say --
+    /// is too close to it and left out.
+    pub fn constellation(&self, i: usize, spacing: f64, law: Law) -> Vec<u8> {
+        let mut order: Vec<u8> = (0..UCODES as u8).filter(|&u| self.readings[i][usize::from(u)] > 0).collect();
+        order.sort_by(|&a, &b| self.levels[i][usize::from(b)].total_cmp(&self.levels[i][usize::from(a)]));
+        // How far a codeword arrived from where it was sent.
+        let moved = |u: u8| (self.levels[i][usize::from(u)] - ucode::level(law, u)).abs();
+        let mut chosen: Vec<u8> = Vec::new();
+        for u in order {
+            let level = self.levels[i][usize::from(u)];
+            let spread = self.spread[usize::from(u)];
+            // Far enough from its own opposite, across zero.
+            if 2.0 * level < spacing * spread {
+                break;
+            }
+            match chosen.last().copied() {
+                Some(last) if self.levels[i][usize::from(last)] - level < 0.5 * spacing * (spread + self.spread[usize::from(last)]) => {
+                    // Two codewords the route put in the same place: keep the
+                    // one that arrived as itself.
+                    if moved(u) < moved(last) {
+                        chosen.pop();
+                        chosen.push(u);
+                    }
+                }
+                _ => chosen.push(u),
+            }
+        }
+        chosen.sort_unstable();
+        chosen
+    }
 }
 
 /// The DIL's result as a scope draws it: the route, and the constellations
