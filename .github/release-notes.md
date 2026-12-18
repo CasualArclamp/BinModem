@@ -30,4 +30,10 @@ Version 6.6.0 adds a DIL scope. It shows what the DIL (digital impairment learni
 - A line above the boxes tells why the rate is not faster.
 - [The manual](https://github.com/CasualArclamp/BinModem/blob/main/docs/manual/window-and-sip.md#the-dil-scope) has the detail.
 
+### V.92 start-up that stopped at the DIL
+
+- One V.92 call with PCM upstream stopped at the DIL and ended with `NO CARRIER`.
+- The caller side started a retrain there, but the answering side did not listen for the retrain tone in that stage.
+- The answering side now listens from the DIL on. The two ends start again and connect about 10 seconds later.
+
 The scope is tested on local calls between two BinModems (V.90 and V.92 with PCM upstream), and with a simulated robbed bit. It is not tested on a line with a real robbed bit, a pad or A-law. A V.92 quick connect sends no DIL, so it shows no scope.
