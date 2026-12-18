@@ -12,29 +12,22 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.5.0
+## What's new in 6.6.0
 
-Version 6.5.0 keeps a call and a ZMODEM transfer through a short line dropout, makes the Advanced windows fit the screen, and adds serial port modes.
+Version 6.6.0 adds a DIL scope. It shows what the DIL (digital impairment learning) of a V.90 or V.92 call found on the route.
 
-### A line that drops out (issue 165)
+![The DIL scope with a robbed bit](https://raw.githubusercontent.com/CasualArclamp/BinModem/main/docs/images/dil-scope-robbed.png)
 
-- Before this change, a short loss of the carrier ended the call at once. A burst of lost packets on a SIP route did this.
-- The modem now holds the call for the time in register S10 when the carrier drops. The default is 1.4 seconds.
-- All modes from V.22bis to V.90 stay connected through a dropout of 1 second in the tests.
-- A line that stays silent ends the call after 1.4 to 3.6 seconds.
-- ZMODEM asks again for lost data and has longer timers. A transfer ends with a clear message when the call ends.
+### The DIL scope
 
-### Advanced windows (issue 164)
+- The scope shows on the Scopes tab, below the echo scope. A click draws it large.
+- The left part has one ladder of levels for each of the six intervals. Green rungs are the levels in use.
+- The map shows the arrived level against the sent level, for each codeword and interval.
+- The plot shows the spread of each codeword with the noise fit.
+- Five coloured boxes give the result: law, noise, intervals, levels and rate. Green is good, yellow is a caution, red is bad, and blue is information.
+- A robbed bit shows with a red frame, the tag `ROBBED` and red lines on the codewords that moved.
+- The mouse on a rung, a map cell or a dot marks that codeword and gives its numbers.
+- A line above the boxes tells why the rate is not faster.
+- [The manual](https://github.com/CasualArclamp/BinModem/blob/main/docs/manual/window-and-sip.md#the-dil-scope) has the detail.
 
-- The **AT+MS** window now fits the screen. The modulations are a short list that scrolls.
-- Each row shows a short name. The full text shows below the list and when the pointer is on a row.
-- The flag `--advanced` opens the two Advanced windows at start.
-
-### Serial port modes (issue 146)
-
-- `binmodem.exe --rfc2217 <port>` gives a network serial port with control lines (RFC 2217). The default port is 2217.
-- `binmodem.exe --serial <name>` connects the modem to a serial port of the machine, for example one end of a com0com pair.
-- `binmodem --pty [link]` makes a pseudo-terminal on Linux and macOS.
-- [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the commands and the control line map.
-
-The dropout changes have tests on a simulated line. They are not tested on a live SIP call. The RFC 2217 mode is tested with pyserial. The `--serial` and `--pty` modes are not tested on real ports.
+The scope is tested on local calls between two BinModems (V.90 and V.92 with PCM upstream), and with a simulated robbed bit. It is not tested on a line with a real robbed bit, a pad or A-law. A V.92 quick connect sends no DIL, so it shows no scope.
