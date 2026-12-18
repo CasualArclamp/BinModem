@@ -1629,6 +1629,9 @@ pub struct Modem {
     short: u32,
     /// How much worse than the DIL showed data mode has found the line.
     worse: f64,
+    /// [`Self::why`]'s answer, and the rate and the look at the line it was
+    /// worked out for.
+    why: Option<((u8, f64), dil::Why)>,
     /// What the rate menu predicts, once worked out (see [`Self::rate_menu`]).
     menu: Option<Vec<(u8, u32, Outlook)>>,
     /// The spectral shaping asked for, and the share of the DIL's error
@@ -1717,6 +1720,7 @@ impl Modem {
             short: 0,
             worse: 1.0,
             menu: None,
+            why: None,
             shaping: (Shaping::NONE, 1.0),
             notes: Vec::new(),
         };
@@ -1833,6 +1837,71 @@ impl Modem {
     /// What the DIL showed of the route.
     pub fn route(&self) -> Option<&Route> {
         self.route.as_ref()
+    }
+
+    /// The DIL's result for a scope, once the DIL has been read.
+    pub fn dil_probe(&mut self) -> Option<dil::Probe> {
+        let route = self.route.as_ref()?.clone();
+        let why = self.why();
+        let cp = self.in_use.as_ref().or(self.choice.as_ref().map(|c| &c.data));
+        Some(dil::Probe {
+            law: self.settings.law,
+            route,
+            points: std::array::from_fn(|i| cp.map_or_else(Vec::new, |cp| cp.points(i))),
+            rate: cp.and_then(|cp| sequences::data_rate(cp.drn)),
+            in_use: self.in_use.is_some(),
+            why,
+        })
+    }
+
+    /// How far apart the levels asked for stand and what keeps the next rate
+    /// away, worked out once for each rate and each look at the line: it is
+    /// a choice at the next rate, and the scope asks four times a second.
+    fn why(&mut self) -> Option<dil::Why> {
+        let drn = self.in_use.as_ref().or(self.choice.as_ref().map(|c| &c.data))?.drn;
+        let key = (drn, self.worse);
+        if let Some((kept, why)) = self.why
+            && kept == key
+        {
+            return Some(why);
+        }
+        let why = self.work_out_why()?;
+        self.why = Some((key, why));
+        Some(why)
+    }
+
+    fn work_out_why(&mut self) -> Option<dil::Why> {
+        let menu = self.rate_menu();
+        let route = self.route.as_ref()?;
+        let cp = self.in_use.as_ref().or(self.choice.as_ref().map(|c| &c.data))?;
+        let law = self.settings.law;
+        let limit = super::power_limit(&self.settings.server);
+        let jd = self.far_jd.unwrap_or_default();
+        let leftover = self.rx.residue().leftover();
+        // The route as data mode has found it since, as the rate menu has it.
+        let believed = shaping::scaled(route, self.worse * self.worse);
+        let noise = believed.noise_at(law, f64::from(limit) / 32768.0);
+        if noise <= 0.0 || !noise.is_finite() {
+            return None;
+        }
+        let gap = dil::least_gap(cp, &believed) / (noise * self.shaping.1.sqrt());
+        let up = cp.drn + 1;
+        let next = sequences::data_rate(up).map(|rate| {
+            let limit_is = match menu.as_ref().and_then(|m| m.outlook(up)) {
+                Some(Outlook::NotOffered) => dil::Limit::NotOffered,
+                Some(Outlook::Good) => dil::Limit::Open,
+                Some(Outlook::Bad) => {
+                    // The widest levels that carry it, and how wide that is.
+                    squeezed(&believed, |r| shaping::choose(r, law, limit, |d| d == up, jd.lookahead, leftover.as_ref()))
+                        .map_or(dil::Limit::NoLevels, |asked| {
+                            dil::Limit::TooClose(dil::least_gap(&asked.choice.data, &believed) / (noise * asked.left.sqrt()))
+                        })
+                }
+                _ => dil::Limit::NoLevels,
+            };
+            (rate, limit_is)
+        });
+        Some(dil::Why { gap, wanted: dil::SPACING * dil::SLACK, next })
     }
 
     /// What this end asked for.

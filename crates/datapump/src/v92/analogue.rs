@@ -1151,6 +1151,9 @@ pub struct Modem {
     jp_prime: bool,
     dil_left: usize,
     dil: Vec<f64>,
+    /// The route read out of `dil` for a scope ([`Modem::dil_probe`]), once
+    /// a pass has arrived.
+    dil_route: Option<crate::v90::dil::Route>,
     /// Whether [`Modem::choose`] has handed over the CPt and the CPu
     /// ([`Settings::choice_follows_dil`]).
     chosen: bool,
@@ -1297,6 +1300,7 @@ impl Modem {
             jp_prime: false,
             dil_left: 0,
             dil: Vec::new(),
+            dil_route: None,
             chosen: false,
             cpu_noted: None,
             ri_heard: false,
@@ -1567,6 +1571,42 @@ impl Modem {
         self.settings.cpu = Some(data);
         self.chosen = true;
         true
+    }
+
+    /// The DIL's result for a scope, as V.90's analogue modem gives its own
+    /// (`v90::analogue::Modem::dil_probe`): the route once a pass of the DIL
+    /// has arrived, and the constellations of the CPu in use, or of the one
+    /// chosen until there is one. None with no DIL asked for.
+    pub fn dil_probe(&mut self) -> Option<crate::v90::dil::Probe> {
+        use crate::v90::dil;
+        if self.dil_route.is_none() {
+            let wanted = self.settings.descriptor.len() + crate::v92::dil::MARGIN;
+            if !self.dil_received() || self.dil.len() < wanted {
+                return None;
+            }
+            self.dil_route = crate::v92::dil::route(&self.settings.descriptor, self.settings.law, self.unit, &self.dil);
+        }
+        let route = self.dil_route.as_ref()?.clone();
+        let in_use = matches!(self.status, Status::Connected { .. }) && self.cpu.is_some();
+        let cp = if in_use { self.cpu.as_ref() } else { self.settings.cpu.as_ref() };
+        // How far apart the levels stand, where the power they were chosen
+        // inside is known. What keeps the next rate away is not worked out.
+        let why = cp.zip(self.settings.read_dil).and_then(|(cp, reading)| {
+            let noise = route.noise_at(self.settings.law, f64::from(reading.power_limit) / 32768.0);
+            (noise > 0.0 && noise.is_finite()).then(|| dil::Why {
+                gap: dil::least_gap(cp, &route) / noise,
+                wanted: dil::SPACING * dil::SLACK,
+                next: None,
+            })
+        });
+        Some(dil::Probe {
+            law: self.settings.law,
+            points: std::array::from_fn(|i| cp.map_or_else(Vec::new, |cp| cp.points(i))),
+            rate: cp.and_then(|cp| crate::v90::sequences::data_rate(cp.drn)),
+            in_use,
+            why,
+            route,
+        })
     }
 
     /// Whether the CPt waits for a choice made from the DIL: an owner's

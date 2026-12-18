@@ -4387,6 +4387,16 @@ impl Modem {
         }
     }
 
+    /// What this call's V.90 or V.92 DIL showed of the route, and the constellations
+    /// asked for on it, for a scope. None until a V.90 start-up has read its
+    /// DIL.
+    pub fn dil_probe(&mut self) -> Option<v90::dil::Probe> {
+        match self.pump.as_mut() {
+            Some(Pump::V90(m)) => m.dil_probe(),
+            _ => None,
+        }
+    }
+
     /// Retrain the line the whole way (V.34 11.5): back through phase 2 and
     /// train again, on the same call. For V.34 this is the full retrain, not
     /// the in-band rate renegotiation [`Self::ask_for_retrain`] does; other
