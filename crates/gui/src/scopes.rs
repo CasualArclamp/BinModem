@@ -690,7 +690,9 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
     let moved: Vec<usize> = (0..INTERVALS).map(|i| route.moved(i)).collect();
     // The theme's warn and good: this file is also built alone, as an
     // example's module, where there is no theme to ask.
-    let warn = Color32::from_rgb(240, 180, 90);
+    // The theme's bad, written out as in `Grade::colour`: red on the
+    // interval a robbed bit is in, and on every codeword it moved.
+    let warn = Color32::from_rgb(235, 100, 90);
 
     let body = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 16.0), pos2(rect.right() - 4.0, rect.bottom() - 44.0));
     let split = snap(body.left() + body.width() * 0.40);
@@ -707,6 +709,10 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
             pos2(snap(ladders.left() + column * (i + 1) as f32 - 2.0), ladders.bottom()),
         );
         frame_border(&painter, lane);
+        if moved[i] > 0 {
+            // The interval that read apart from the others: a robbed bit.
+            painter.rect_stroke(lane, 0.0, Stroke::new(1.0, warn), eframe::egui::StrokeKind::Inside);
+        }
         let inset = snap(lane.width() * 0.3);
         // The constellation's rungs last, over any neighbour on the same row.
         for chosen in [false, true] {
@@ -715,8 +721,21 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
                     continue;
                 }
                 let y = snap(lane.bottom() - 2.0 - (lane.height() - 4.0) * companded(route.levels[i][u]) / full);
-                let (colour, inset) = if chosen { (TRACE, 3.0) } else { (Color32::from_rgb(70, 80, 96), inset) };
+                // A codeword this interval read apart from the others is a
+                // red rung where it arrived; one of the constellation's that
+                // did keeps its green and has red ends.
+                let was_moved = route.is_moved(i, u);
+                let (colour, inset) = match (chosen, was_moved) {
+                    (true, _) => (TRACE, 3.0),
+                    (false, true) => (warn, snap(lane.width() * 0.15)),
+                    (false, false) => (Color32::from_rgb(70, 80, 96), inset),
+                };
                 painter.rect_filled(Rect::from_min_max(pos2(lane.left() + inset, y), pos2(lane.right() - inset, y + px)), 0.0, colour);
+                if chosen && was_moved {
+                    let stub = snap(lane.width() * 0.15);
+                    painter.rect_filled(Rect::from_min_max(pos2(lane.left() + 3.0, y), pos2(lane.left() + 3.0 + stub, y + px)), 0.0, warn);
+                    painter.rect_filled(Rect::from_min_max(pos2(lane.right() - 3.0 - stub, y), pos2(lane.right() - 3.0, y + px)), 0.0, warn);
+                }
             }
         }
         painter.text(
@@ -726,6 +745,14 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
             font.clone(),
             if moved[i] > 0 { warn } else { LABEL },
         );
+        if moved[i] > 0 {
+            let tag = if lane.width() >= 44.0 { "ROBBED" } else { "RB" };
+            let at = pos2(lane.center().x, lane.top() + 2.0);
+            let text = painter.layout_no_wrap(tag.to_owned(), font.clone(), BACKDROP);
+            let plate = Rect::from_center_size(pos2(at.x, at.y + text.size().y * 0.5), text.size() + vec2(4.0, 0.0));
+            painter.rect_filled(plate, 0.0, warn);
+            painter.galley(pos2(plate.left() + 2.0, plate.top()), text, BACKDROP);
+        }
     }
 
     // The map: a column a codeword read, a row an interval.
@@ -752,6 +779,10 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
                 if used(i, u) {
                     clipped.rect_filled(Rect::from_min_max(pos2(x, y), pos2(x + cell, y + 2.0 * px)), 0.0, TRACE);
                 }
+                if route.is_moved(i, u) {
+                    // A red line under each codeword the robbed bit moved.
+                    clipped.rect_filled(Rect::from_min_max(pos2(x, y + row - 3.0 * px), pos2(x + cell, y + row - px)), 0.0, warn);
+                }
             }
             painter.text(
                 pos2(map.left() - 4.0, y + row * 0.5),
@@ -762,6 +793,14 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
             );
         }
         painter.rect_stroke(map.expand(px), 0.0, Stroke::new(px, GRID), eframe::egui::StrokeKind::Outside);
+        for (i, _) in moved.iter().enumerate().filter(|m| *m.1 > 0) {
+            let y = map.top() + row * i as f32;
+            let band = Rect::from_min_max(pos2(map.left(), y), pos2(map.right(), y + row - px));
+            painter.rect_stroke(band, 0.0, Stroke::new(1.0, warn), eframe::egui::StrokeKind::Outside);
+            if map.right() + 46.0 <= right.right() {
+                painter.text(pos2(map.right() + 5.0, y + row * 0.5), Align2::LEFT_CENTER, format!("robbed {}", moved[i]), font.clone(), warn);
+            }
+        }
 
         // The spread of each codeword against its level, and the fit.
         let plot = Rect::from_min_max(pos2(right.left(), map.bottom() + 18.0), right.max);

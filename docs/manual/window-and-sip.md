@@ -58,8 +58,24 @@ Yellow decreases the rate, but the call operates. Red is bad.
 | **RATE**: the rate that the constellations carry | 44000 bit/s or more | below 44000 bit/s | 33333 bit/s or less, which V.34 also gives |
 
 **LAW** is blue. It gives the law and the number of codewords that the DIL
-read. The interval of a robbed bit also has an amber label and a shorter
-ladder.
+read.
+
+#### A robbed bit
+
+![The DIL scope with a robbed bit in interval 4](../images/dil-scope-robbed.png)
+
+A robbed bit changes the codewords of one interval. The scope shows that
+interval in red:
+
+- The ladder has a red frame and the tag `ROBBED`.
+- The row of the map has a red frame and the number of codewords that moved.
+- Each codeword that moved has a red line in the ladder and a red mark in the
+  map. A codeword counts as moved when its level is more than five times its
+  spread from the level in the other intervals. On a line with much noise,
+  only the loud codewords pass that limit.
+
+`BINMODEM_LINE_ROBBED=1` simulates a robbed bit on a direct μ-law SIP call. It
+forces the last bit of one codeword in six. Use it only for tests.
 
 The scope stays after the call ends. The next call clears it. A V.92 call with
 PCM upstream does not show it.

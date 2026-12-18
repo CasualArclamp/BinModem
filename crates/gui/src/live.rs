@@ -490,6 +490,36 @@ impl LineNoise {
     }
 }
 
+/// A robbed bit, for a line that has none: `BINMODEM_LINE_ROBBED` forces the
+/// least significant bit of every sixth μ-law codeword heard, the way a T1
+/// that carries its signalling in the octets does. It is exact only on a
+/// direct μ-law SIP call, whose samples are the network's own codewords: one
+/// in six of them at 8000 Hz, and one in twelve of the same line at the
+/// modem's 16 000, where every other sample is a codeword as it came. It is
+/// there to show the DIL scope a robbed bit, and for nothing else.
+struct LineRobbed {
+    count: usize,
+    every: usize,
+}
+
+impl LineRobbed {
+    /// One for the line at the modem's rate and one for the network's
+    /// codewords.
+    fn from_env() -> Option<(Self, Self)> {
+        std::env::var_os("BINMODEM_LINE_ROBBED").map(|_| (Self { count: 0, every: 12 }, Self { count: 0, every: 6 }))
+    }
+
+    fn rob(&mut self, samples: &mut [f32]) {
+        for s in samples {
+            if self.count.is_multiple_of(self.every) {
+                let code = sip::g711::ulaw_encode((*s * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
+                *s = f32::from(sip::g711::ulaw_decode(code | 1)) / 32768.0;
+            }
+            self.count += 1;
+        }
+    }
+}
+
 /// What the line is doing, for the window to show.
 #[derive(Debug, Clone, Default)]
 pub struct LineState {
@@ -1509,6 +1539,7 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
     // Noise added to everything heard, for a line that is too clean to be
     // believed: BINMODEM_LINE_NOISE=-50 is white noise at -50 dBFS RMS.
     let mut line_noise = LineNoise::from_env();
+    let mut line_robbed = LineRobbed::from_env();
     let mut from_network: Vec<f32> = Vec::with_capacity(2048);
     let mut to_line: Vec<f32> = Vec::with_capacity(4096);
     // A V.ARC call's frames, at the sound card's own rate, and what of them
@@ -2434,6 +2465,12 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                 Some(sip) => sip.receive_both(&mut from_line, &mut from_network),
                 None => audio.receive(&mut from_line),
             }
+        }
+        // The network's robbed bit first, and then the noise of the wire
+        // after it.
+        if let Some((line, network)) = line_robbed.as_mut() {
+            line.rob(&mut from_line);
+            network.rob(&mut from_network);
         }
         if let Some(noise) = line_noise.as_mut() {
             noise.add(&mut from_line);
@@ -3678,7 +3715,21 @@ mod arriving_tests {
 
 #[cfg(test)]
 mod noise_tests {
-    use super::LineNoise;
+    use super::{LineNoise, LineRobbed};
+
+    /// One sample in six comes back as the codeword with its last bit set,
+    /// and the other five as they went.
+    #[test]
+    fn a_robbed_line_forces_one_codeword_in_six() {
+        let sent: Vec<f32> = (0..120u8).map(|c| f32::from(sip::g711::ulaw_decode(c)) / 32768.0).collect();
+        let mut heard = sent.clone();
+        LineRobbed { count: 0, every: 6 }.rob(&mut heard);
+        for (n, (&was, &is)) in sent.iter().zip(&heard).enumerate() {
+            let code = n as u8;
+            let want = if n % 6 == 0 { f32::from(sip::g711::ulaw_decode(code | 1)) / 32768.0 } else { was };
+            assert_eq!(is, want, "sample {n}");
+        }
+    }
 
     #[test]
     fn line_noise_is_at_the_level_asked_for_and_centred() {
