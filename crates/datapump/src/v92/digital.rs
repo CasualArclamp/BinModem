@@ -1783,11 +1783,19 @@ impl Modem {
             }
         }
         // 9.7.1.2: "If Tone A is detected ... the digital modem shall respond
-        // to retrain". Watched from Phase 4 on, where everything the analogue
-        // modem sends fills the band; in Phase 3 its Ru and Su are six-symbol
-        // patterns, and a start-up that loses its place there has its own
-        // deadlines to end it.
-        if matches!(self.status, Status::Phase4 | Status::Connected { .. }) && self.retrain_watch.feed(input, FS) {
+        // to retrain". Watched from the DIL on, where everything the analogue
+        // modem sends fills the band: the TRN1u over the DIL, CPt and E1u,
+        // then Phase 4. Before that its Ru and Su are six-symbol patterns,
+        // and a start-up that loses its place there has its own deadlines to
+        // end it. While the DIL goes out this end has no deadline: it waits
+        // for a CPt, and an analogue modem that missed Jp' sends none. Its
+        // own deadline (9.5.2.1.11) then ends in Tone A, and with nobody
+        // listening for it the two ends stood there until the call was put
+        // down.
+        let from_the_dil = matches!(self.stage, Stage::Dil | Stage::Ri | Stage::RiBar);
+        if (from_the_dil || matches!(self.status, Status::Phase4 | Status::Connected { .. }))
+            && self.retrain_watch.feed(input, FS)
+        {
             self.retrain_heard = true;
             self.note("V.92: tone A, the analogue modem is retraining".into());
         }

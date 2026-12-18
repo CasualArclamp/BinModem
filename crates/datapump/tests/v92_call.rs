@@ -94,6 +94,8 @@ struct Call {
     /// The network between them, as symbols of delay each way.
     down_pipe: VecDeque<f64>,
     up_pipe: VecDeque<f64>,
+    /// The line to the analogue modem is dead: it hears silence.
+    deaf: bool,
     /// Robbed-bit signalling on the downstream: the octet LSB of every sixth
     /// codeword the digital end sends is forced to one, starting at this
     /// one, as a T1 route's signalling does (`v90::network`'s
@@ -276,6 +278,7 @@ impl Call {
             robbed: None,
             octets: 0,
             up_pipe: VecDeque::new(),
+            deaf: false,
         }
     }
 
@@ -325,6 +328,9 @@ impl Call {
             self.down_pipe.push_back(down);
             down = self.down_pipe.pop_front().unwrap_or(0.0);
         }
+        if self.deaf {
+            down = 0.0;
+        }
         let sent = self.analogue.step(down);
         // 9.5.2.1.7-8: the S-bar-u's half symbol and then epsilon are delays of
         // the analogue modem's transmitter, asked for as they are sent. This is
@@ -372,6 +378,35 @@ impl Call {
         }
         done(self)
     }
+}
+
+/// An analogue modem that never reads Jp' sends no CPt, and its deadline
+/// ends the start-up (9.5.2.1.11). The digital modem sends the DIL then and
+/// has no deadline of its own, so it has to hear the Tone A that follows:
+/// without that the two ends waited for each other until the call was put
+/// down.
+#[test]
+fn an_analogue_end_that_misses_jp_prime_takes_the_digital_end_into_the_retrain() {
+    let mut call = Call::new(digital_settings(0), analogue_for_data(a_dil()));
+    let over_the_dil = |call: &Call| call.analogue.phase() == "V.92 phase 3: TRN1u over the DIL";
+    assert!(call.run_until(over_the_dil, 80_000), "{:#?}\n{:#?}", call.digital_notes, call.analogue_notes);
+    // The line to the analogue modem goes dead: no Jp', no DIL.
+    call.deaf = true;
+    let failed = |call: &Call| matches!(call.analogue.status(), analogue::Status::Failed(_));
+    assert!(call.run_until(failed, 60_000), "{:#?}", call.analogue_notes);
+    assert!(!call.digital.take_retrain(), "a retrain before any Tone A: {:#?}", call.digital_notes);
+    // What the analogue modem's owner sends next (9.7.2.1): 70 ms of
+    // silence, then Tone A.
+    for _ in 0..560 {
+        call.digital.step(0.0);
+    }
+    let mut heard = false;
+    for n in 0..2400 {
+        let tone = 0.1 * (std::f64::consts::TAU * 2400.0 * f64::from(n) / 8000.0).sin();
+        call.digital.step(tone);
+        heard |= call.digital.take_retrain();
+    }
+    assert!(heard, "Tone A went unheard while the DIL went out: {:#?}", call.digital.take_notes());
 }
 
 /// Phase 3 runs to its end: Ja read, Sd and TRN1d and Jd sent, Su heard, Jp
