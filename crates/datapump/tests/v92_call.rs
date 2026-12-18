@@ -96,6 +96,9 @@ struct Call {
     up_pipe: VecDeque<f64>,
     /// The line to the analogue modem is dead: it hears silence.
     deaf: bool,
+    /// The tick at which the analogue modem hears one sample the wrong way
+    /// up.
+    wrong_at: Option<u64>,
     /// Robbed-bit signalling on the downstream: the octet LSB of every sixth
     /// codeword the digital end sends is forced to one, starting at this
     /// one, as a T1 route's signalling does (`v90::network`'s
@@ -279,6 +282,7 @@ impl Call {
             octets: 0,
             up_pipe: VecDeque::new(),
             deaf: false,
+            wrong_at: None,
         }
     }
 
@@ -330,6 +334,9 @@ impl Call {
         }
         if self.deaf {
             down = 0.0;
+        }
+        if self.wrong_at == Some(self.ticks) {
+            down = -down;
         }
         let sent = self.analogue.step(down);
         // 9.5.2.1.7-8: the S-bar-u's half symbol and then epsilon are delays of
@@ -407,6 +414,25 @@ fn an_analogue_end_that_misses_jp_prime_takes_the_digital_end_into_the_retrain()
         heard |= call.digital.take_retrain();
     }
     assert!(heard, "Tone A went unheard while the DIL went out: {:#?}", call.digital.take_notes());
+}
+
+/// One sample read wrong in the last Jp, or in Jp' itself, is several bits
+/// wrong once descrambled, and Jp' was then never read: no DIL, no CPt, and
+/// the start-up ended at the analogue modem's deadline. Any earlier Jp gives
+/// the frame Jp' is in, and the call connects as if nothing had happened.
+#[test]
+fn a_sample_read_wrong_near_jp_prime_does_not_lose_the_dil() {
+    let jp_prime = |call: &Call| call.analogue_notes.iter().any(|note| note.starts_with("Jp' read"));
+    let mut clean = Call::new(digital_settings(0), analogue_for_data(a_dil()));
+    assert!(clean.run_until(jp_prime, 80_000));
+    let read_at = clean.ticks;
+    for before in [8u64, 20, 40, 70] {
+        let mut call = Call::new(digital_settings(0), analogue_for_data(a_dil()));
+        call.wrong_at = Some(read_at - before);
+        let call = connected(call);
+        let said = format!("{before} before: {:#?}", call.analogue_notes);
+        assert!(call.analogue_notes.iter().any(|note| note.starts_with("Jp' read")), "{said}");
+    }
 }
 
 /// Phase 3 runs to its end: Ja read, Sd and TRN1d and Jd sent, Su heard, Jp
