@@ -12,28 +12,15 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.6.0
+## What's new in 6.7.0
 
-Version 6.6.0 adds a DIL scope. It shows what the DIL (digital impairment learning) of a V.90 or V.92 call found on the route.
+Version 6.7.0 makes the V.92 start-up with PCM upstream safer at the DIL.
 
-![The DIL scope with a robbed bit](https://raw.githubusercontent.com/CasualArclamp/BinModem/main/docs/images/dil-scope-robbed.png)
+### A wrong sample before the DIL
 
-### The DIL scope
+- The caller side reads a short marker (Jp') that tells where the DIL starts.
+- Before this change, one wrong sample near the marker lost the DIL. The start-up then stopped, and the call started again or ended.
+- The modem now keeps the frame position from an earlier Jp. It accepts the marker when some of its bits are wrong.
+- A dead line is not read as the marker.
 
-- The scope shows on the Scopes tab, below the echo scope. A click draws it large.
-- The left part has one ladder of levels for each of the six intervals. Green rungs are the levels in use.
-- The map shows the arrived level against the sent level, for each codeword and interval.
-- The plot shows the spread of each codeword with the noise fit.
-- Five coloured boxes give the result: law, noise, intervals, levels and rate. Green is good, yellow is a caution, red is bad, and blue is information.
-- A robbed bit shows with a red frame, the tag `ROBBED` and red lines on the codewords that moved.
-- The mouse on a rung, a map cell or a dot marks that codeword and gives its numbers.
-- A line above the boxes tells why the rate is not faster.
-- [The manual](https://github.com/CasualArclamp/BinModem/blob/main/docs/manual/window-and-sip.md#the-dil-scope) has the detail.
-
-### V.92 start-up that stopped at the DIL
-
-- One V.92 call with PCM upstream stopped at the DIL and ended with `NO CARRIER`.
-- The caller side started a retrain there, but the answering side did not listen for the retrain tone in that stage.
-- The answering side now listens from the DIL on. The two ends start again and connect about 10 seconds later.
-
-The scope is tested on local calls between two BinModems (V.90 and V.92 with PCM upstream), and with a simulated robbed bit. It is not tested on a line with a real robbed bit, a pad or A-law. A V.92 quick connect sends no DIL, so it shows no scope.
+The change has a test with one wrong sample at four positions before the marker. Three local V.92 calls connect with it. It is not tested on a line of a provider.
