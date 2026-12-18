@@ -663,6 +663,9 @@ pub struct Session {
     rate_pinned: Mutex<Option<u8>>,
     /// What the modem predicts of each V.90 rate, once a DIL has been read.
     rate_menu: Mutex<Option<datapump::v90::analogue::RateMenu>>,
+    /// What the last V.90 DIL showed of the route, for the scope. It stays
+    /// after the call and goes when the next one begins.
+    dil_probe: Mutex<Option<Arc<datapump::v90::dil::Probe>>>,
     /// A choice from the V.92 upstream menu not yet handed to the modem, and
     /// the rate V.92 start-ups ask for going up, as the modem last said: a
     /// drn of 6.1's ladder, or None for the server's own choice.
@@ -811,6 +814,7 @@ impl Default for Session {
             rate_request: Mutex::default(),
             rate_pinned: Mutex::default(),
             rate_menu: Mutex::default(),
+            dil_probe: Mutex::default(),
             up_request: Mutex::default(),
             up_pinned: Mutex::default(),
             v34_rate_request: Mutex::default(),
@@ -1178,6 +1182,11 @@ impl Session {
         self.rate_menu.lock().ok().and_then(|m| m.clone())
     }
 
+    /// What the last V.90 DIL showed of the route, for the scope.
+    pub fn dil_probe(&self) -> Option<Arc<datapump::v90::dil::Probe>> {
+        self.dil_probe.lock().ok().and_then(|p| p.clone())
+    }
+
     /// Start or stop keeping it. Stopping writes the file.
     pub fn set_recording(&self, on: bool) {
         self.recording.store(on, Ordering::Relaxed);
@@ -1454,6 +1463,7 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
     // The rate menu, looked at a few times a second: working it out after a
     // DIL or a fall-back is a choice at every rate.
     let mut menu_looked = Instant::now();
+    let mut dil_off_hook = false;
     let mut spectrum = Spectrum::new(FFT_SIZE, FS);
     let mut waveform = Ring::new(SCOPE_LEN);
     // The line as it came, for its level, whatever the scope shows.
@@ -2124,6 +2134,19 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
             {
                 *shown = menu;
             }
+            // The DIL scope keeps the last call's picture until a new call
+            // begins, and then follows the modem: the CP changes with a rate
+            // renegotiation, and a retrain reads the DIL again.
+            let off_hook = modem.off_hook();
+            let probe = modem.dil_probe();
+            if let Ok(mut shown) = session.dil_probe.lock() {
+                if let Some(probe) = probe {
+                    *shown = Some(Arc::new(probe));
+                } else if off_hook && !dil_off_hook {
+                    *shown = None;
+                }
+            }
+            dil_off_hook = off_hook;
         }
 
         let typed = session.take_typed();

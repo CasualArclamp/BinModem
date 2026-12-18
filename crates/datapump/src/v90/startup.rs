@@ -340,6 +340,11 @@ impl Analogue {
         self.v90.as_mut()?.rate_menu()
     }
 
+    /// The DIL's result for a scope (see [`analogue::Modem::dil_probe`]).
+    pub fn dil_probe(&self) -> Option<super::dil::Probe> {
+        self.v90.as_ref()?.dil_probe()
+    }
+
     /// Whether V.90 is what the call came to: PCM downstream, which V.92's
     /// PCM upstream has as well.
     pub fn is_v90(&self) -> bool {

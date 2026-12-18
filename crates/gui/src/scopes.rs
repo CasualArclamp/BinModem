@@ -535,6 +535,201 @@ pub fn echo(ui: &mut Ui, response: &[f32], delay_ms: f32, size: Vec2) {
     frame_border(&painter, rect);
 }
 
+/// A level on the ladders' scale: the companding curve, on which the
+/// codewords of either law stand about evenly.
+fn companded(level: f64) -> f32 {
+    ((1.0 + 255.0 * level.clamp(0.0, 1.0)).ln() / 256f64.ln()) as f32
+}
+
+/// How far a codeword arrived from where it was sent, as a colour: the
+/// backdrop for where it was sent, towards blue for below it and towards
+/// orange for above, full at five of its own spreads. Not decibels: the
+/// quietest codewords are a few spreads from nought, and noise alone moves
+/// them by more decibels than a robbed bit moves the loud ones.
+fn deviation_colour(spreads: f32) -> Color32 {
+    let t = (spreads / 5.0).clamp(-1.0, 1.0);
+    let to = if t < 0.0 { CALLING } else { ANSWERING };
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t.abs()) as u8;
+    Color32::from_rgb(mix(BACKDROP.r(), to.r()), mix(BACKDROP.g(), to.g()), mix(BACKDROP.b(), to.b()))
+}
+
+/// What a V.90 DIL showed of the route, in three pictures and a line.
+///
+/// The ladders are the answer: for each of the six data frame intervals,
+/// every codeword read as a line at the level it arrived at, long and green
+/// if the constellation asked for uses it. A robbed bit is one ladder with
+/// half the rungs of the others. The map is why: each codeword in each
+/// interval, coloured by how far it arrived from where it was sent, with a
+/// mark on the ones the constellation uses. And the dots are what spaced
+/// the rungs: each codeword's spread against its level, with the fit the
+/// modem took data mode's noise from.
+pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe::egui::Response {
+    use datapump::v90::ucode::{self, UCODES};
+    const INTERVALS: usize = datapump::v90::INTERVALS;
+    let (response, painter) = ui.allocate_painter(size, Sense::click());
+    let rect = response.rect;
+    painter.rect_filled(rect, 0.0, BACKDROP);
+    let route = &probe.route;
+    let font = FontId::monospace(10.0);
+    // Whole physical pixels, so that a column a codeword is as wide as its
+    // neighbour and a rung is one row of them.
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let px = 1.0 / ppp;
+    let read: Vec<usize> = (0..UCODES).filter(|&u| (0..INTERVALS).any(|i| route.readings[i][u] > 0)).collect();
+    let used = |i: usize, u: usize| probe.points[i].contains(&(u as u8));
+    let moved: Vec<usize> = (0..INTERVALS).map(|i| route.moved(i)).collect();
+    // The theme's warn and good: this file is also built alone, as an
+    // example's module, where there is no theme to ask.
+    let warn = Color32::from_rgb(240, 180, 90);
+    let good = Color32::from_rgb(90, 220, 130);
+
+    let body = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 16.0), pos2(rect.right() - 4.0, rect.bottom() - 44.0));
+    let split = snap(body.left() + body.width() * 0.40);
+
+    // The ladders.
+    let ladders = Rect::from_min_max(body.min, pos2(split - 6.0, body.bottom()));
+    painter.text(pos2(rect.left() + 5.0, rect.top() + 3.0), Align2::LEFT_TOP, "DIL  levels, interval 0 to 5", font.clone(), LABEL);
+    let top = read.iter().map(|&u| (0..INTERVALS).fold(0.0f64, |m, i| m.max(route.levels[i][u]))).fold(0.0f64, f64::max);
+    let full = companded(top).max(0.05) * 1.04;
+    let column = ladders.width() / INTERVALS as f32;
+    for i in 0..INTERVALS {
+        let lane = Rect::from_min_max(
+            pos2(snap(ladders.left() + column * i as f32 + 2.0), ladders.top()),
+            pos2(snap(ladders.left() + column * (i + 1) as f32 - 2.0), ladders.bottom()),
+        );
+        frame_border(&painter, lane);
+        let inset = snap(lane.width() * 0.3);
+        // The constellation's rungs last, over any neighbour on the same row.
+        for chosen in [false, true] {
+            for &u in &read {
+                if route.readings[i][u] == 0 || used(i, u) != chosen {
+                    continue;
+                }
+                let y = snap(lane.bottom() - 2.0 - (lane.height() - 4.0) * companded(route.levels[i][u]) / full);
+                let (colour, inset) = if chosen { (TRACE, 3.0) } else { (Color32::from_rgb(70, 80, 96), inset) };
+                painter.rect_filled(Rect::from_min_max(pos2(lane.left() + inset, y), pos2(lane.right() - inset, y + px)), 0.0, colour);
+            }
+        }
+        painter.text(
+            pos2(lane.center().x, lane.bottom() + 3.0),
+            Align2::CENTER_TOP,
+            format!("M{}", probe.points[i].len()),
+            font.clone(),
+            if moved[i] > 0 { warn } else { LABEL },
+        );
+    }
+
+    // The map: a column a codeword read, a row an interval.
+    let right = Rect::from_min_max(pos2(split + 34.0, body.top()), body.max);
+    if !read.is_empty() {
+        let cell = ((right.width() * ppp / read.len() as f32).floor().max(1.0)) / ppp;
+        let map_h = snap((body.height() * 0.36).max(INTERVALS as f32 * 6.0));
+        let row = snap(map_h / INTERVALS as f32);
+        let map = Rect::from_min_size(right.min, vec2(cell * read.len() as f32, row * INTERVALS as f32));
+        painter.text(pos2(map.left(), rect.top() + 3.0), Align2::LEFT_TOP, "arrived against sent  ±5 σ", font.clone(), LABEL);
+        let clipped = painter.with_clip_rect(Rect::from_min_max(map.min, pos2(right.right(), map.bottom())));
+        for i in 0..INTERVALS {
+            let y = map.top() + row * i as f32;
+            for (n, &u) in read.iter().enumerate() {
+                if route.readings[i][u] == 0 {
+                    continue;
+                }
+                let sent = ucode::level(probe.law, u as u8);
+                let arrived = route.levels[i][u];
+                let spread = route.spread[u];
+                let by = if spread.is_finite() && spread > 0.0 { ((arrived - sent) / spread) as f32 } else { 0.0 };
+                let x = map.left() + cell * n as f32;
+                clipped.rect_filled(Rect::from_min_max(pos2(x, y), pos2(x + cell, y + row - px)), 0.0, deviation_colour(by));
+                if used(i, u) {
+                    clipped.rect_filled(Rect::from_min_max(pos2(x, y), pos2(x + cell, y + 2.0 * px)), 0.0, TRACE);
+                }
+            }
+            painter.text(
+                pos2(map.left() - 4.0, y + row * 0.5),
+                Align2::RIGHT_CENTER,
+                format!("{i}"),
+                font.clone(),
+                if moved[i] > 0 { warn } else { LABEL },
+            );
+        }
+        painter.rect_stroke(map.expand(px), 0.0, Stroke::new(px, GRID), eframe::egui::StrokeKind::Outside);
+
+        // The spread of each codeword against its level, and the fit.
+        let plot = Rect::from_min_max(pos2(right.left(), map.bottom() + 18.0), right.max);
+        painter.text(pos2(plot.left(), plot.top() - 14.0), Align2::LEFT_TOP, "spread against level", font.clone(), LABEL);
+        painter.rect_filled(plot, 0.0, BACKDROP);
+        let spreads: Vec<(f64, f64)> = read
+            .iter()
+            .filter(|&&u| route.spread[u].is_finite() && route.spread[u] > 0.0)
+            .map(|&u| (ucode::level(probe.law, u as u8), route.spread[u]))
+            .collect();
+        if plot.height() > 20.0 && !spreads.is_empty() {
+            let low = spreads.iter().fold(f64::INFINITY, |m, s| m.min(s.1)).log10().floor();
+            let high = spreads.iter().fold(0.0f64, |m, s| m.max(s.1)).log10().ceil().max(low + 1.0);
+            let y_of = |s: f64| plot.bottom() - plot.height() * (((s.max(1e-12).log10() - low) / (high - low)) as f32).clamp(0.0, 1.0);
+            let x_of = |level: f64| plot.left() + plot.width() * (companded(level) / full).clamp(0.0, 1.0);
+            for decade in (low as i32)..=(high as i32) {
+                let y = snap(y_of(10f64.powi(decade)));
+                painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(px, GRID));
+                painter.text(pos2(plot.left() - 4.0, y), Align2::RIGHT_CENTER, format!("1e{decade}"), font.clone(), LABEL);
+            }
+            if let Some((floor, slope)) = route.noise_fit(probe.law) {
+                let steps = 64;
+                let curve: Vec<Pos2> = (0..=steps)
+                    .map(|k| {
+                        // Back from the companded axis to a level.
+                        let level = (256f64.powf(f64::from(full) * k as f64 / steps as f64) - 1.0) / 255.0;
+                        pos2(plot.left() + plot.width() * k as f32 / steps as f32, y_of((floor + slope * level * level).sqrt()))
+                    })
+                    .collect();
+                painter.line(curve, Stroke::new(1.2, Color32::from_rgb(240, 200, 90)));
+            }
+            for &(level, spread) in &spreads {
+                let at = pos2(snap(x_of(level)), snap(y_of(spread)));
+                painter.rect_filled(Rect::from_min_size(at, vec2(2.0 * px, 2.0 * px)), 0.0, TRACE);
+            }
+        }
+        frame_border(&painter, plot);
+    }
+
+    // What it comes to.
+    let law = match probe.law {
+        ucode::Law::Mu => "μ-law",
+        ucode::Law::A => "A-law",
+    };
+    let odd: Vec<String> = (0..INTERVALS).filter(|&i| moved[i] > 0).map(|i| format!("{i} ({})", moved[i])).collect();
+    let fit = route.noise_fit(probe.law).map_or_else(
+        || format!("spread {:.1e}", route.noise()),
+        |(floor, slope)| format!("spread {:.1e} + {:.2} % of level", floor.sqrt(), slope.sqrt() * 100.0),
+    );
+    painter.text(
+        pos2(rect.left() + 5.0, rect.bottom() - 15.0),
+        Align2::LEFT_BOTTOM,
+        format!("{law}  {} codewords  {fit}", read.len()),
+        font.clone(),
+        LABEL,
+    );
+    let (said, colour) = if odd.is_empty() {
+        ("every interval alike".to_owned(), LABEL)
+    } else {
+        (format!("codewords moved in interval {}", odd.join(", ")), warn)
+    };
+    painter.text(pos2(rect.left() + 5.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, said, font.clone(), colour);
+    if let Some(rate) = probe.rate {
+        let what = if probe.in_use { "in use" } else { "asked for" };
+        painter.text(
+            pos2(rect.right() - 5.0, rect.bottom() - 3.0),
+            Align2::RIGHT_BOTTOM,
+            format!("{rate} bit/s {what}"),
+            font,
+            good,
+        );
+    }
+    frame_border(&painter, rect);
+    response
+}
+
 fn allocate(ui: &mut Ui, height: f32) -> (eframe::egui::Response, Painter) {
     let size = vec2(ui.available_width(), height);
     ui.allocate_painter(size, Sense::hover())

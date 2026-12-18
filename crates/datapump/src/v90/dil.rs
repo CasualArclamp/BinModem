@@ -216,6 +216,17 @@ impl Route {
     /// is fitted as a floor plus a share of each segment's power, across every
     /// codeword read, and taken at data mode's power.
     pub fn noise_at(&self, law: Law, rms: f64) -> f64 {
+        let Some((floor, slope)) = self.noise_fit(law) else {
+            return self.noise();
+        };
+        // Never tidier than the quiet codewords read.
+        (floor + slope * rms * rms).sqrt().max(self.noise())
+    }
+
+    /// The fit [`Self::noise_at`] reads its answer from: the spread's square
+    /// as a floor plus a share of the level's square. None with fewer than
+    /// two codewords read.
+    pub fn noise_fit(&self, law: Law) -> Option<(f64, f64)> {
         // Nothing louder than a constellation uses: a route that holds the
         // loud ones down reads them anywhere, and they would say nothing of
         // the rest but pull the fit up with them.
@@ -224,16 +235,31 @@ impl Route {
             .map(|u| (ucode::level(law, u as u8).powi(2), self.spread[u].powi(2)))
             .collect();
         if points.len() < 2 {
-            return self.noise();
+            return None;
         }
         let n = points.len() as f64;
         let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
         let sxx: f64 = points.iter().map(|p| (p.0 - mx).powi(2)).sum();
         let sxy: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
         let slope = if sxx > 0.0 { (sxy / sxx).max(0.0) } else { 0.0 };
-        let floor = (my - slope * mx).max(0.0);
-        // Never tidier than the quiet codewords read.
-        (floor + slope * rms * rms).sqrt().max(self.noise())
+        Some(((my - slope * mx).max(0.0), slope))
+    }
+
+    /// How many codewords interval `i` read somewhere the other intervals
+    /// did not: further than five spreads from the median of the six. A
+    /// robbed bit moves half the codewords of one interval; a pad or a law
+    /// conversion moves every interval alike and counts for nothing here.
+    pub fn moved(&self, i: usize) -> usize {
+        (0..UCODES)
+            .filter(|&u| {
+                let mut read: Vec<f64> = (0..INTERVALS).filter(|&j| self.readings[j][u] > 0).map(|j| self.levels[j][u]).collect();
+                if self.readings[i][u] == 0 || read.len() < 3 || !self.spread[u].is_finite() {
+                    return false;
+                }
+                read.sort_by(f64::total_cmp);
+                (self.levels[i][u] - read[read.len() / 2]).abs() > 5.0 * self.spread[u]
+            })
+            .count()
     }
 
     /// Interval `i`'s constellation: codewords whose levels stand `spacing`
@@ -271,6 +297,21 @@ impl Route {
         chosen.sort_unstable();
         chosen
     }
+}
+
+/// The DIL's result as a scope draws it: the route, and the constellations
+/// asked for on it.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub law: Law,
+    pub route: Route,
+    /// Each interval's codewords: data mode's CP once there is one, and
+    /// until then the CP this end asked for.
+    pub points: [Vec<u8>; INTERVALS],
+    /// The downstream rate those carry, in bit/s.
+    pub rate: Option<u32>,
+    /// Whether `points` is the CP data mode runs on.
+    pub in_use: bool,
 }
 
 /// 8.5.2's average power of a constellation set carrying K bits, in Table
@@ -598,6 +639,18 @@ mod tests {
                 assert!((levels[usize::from(u)] - want).abs() < 0.003, "interval {i} code {u}");
             }
         }
+    }
+
+    #[test]
+    fn a_robbed_bit_is_the_interval_that_moved() {
+        let clean = analyse(0.0003, false);
+        assert!((0..INTERVALS).all(|i| clean.moved(i) == 0), "{:?}", (0..INTERVALS).map(|i| clean.moved(i)).collect::<Vec<_>>());
+        let route = analyse(0.0003, true);
+        let moved: Vec<usize> = (0..INTERVALS).map(|i| route.moved(i)).collect();
+        assert!(moved[3] >= 20, "{moved:?}");
+        assert!(moved.iter().enumerate().all(|(i, &n)| i == 3 || n == 0), "{moved:?}");
+        let (floor, slope) = route.noise_fit(Law::Mu).unwrap();
+        assert!((floor.sqrt() / 0.0003 - 1.0).abs() < 0.3 && slope < 1e-5, "{floor} {slope}");
     }
 
     #[test]

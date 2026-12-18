@@ -1835,6 +1835,19 @@ impl Modem {
         self.route.as_ref()
     }
 
+    /// The DIL's result for a scope, once the DIL has been read.
+    pub fn dil_probe(&self) -> Option<dil::Probe> {
+        let route = self.route.as_ref()?.clone();
+        let cp = self.in_use.as_ref().or(self.choice.as_ref().map(|c| &c.data));
+        Some(dil::Probe {
+            law: self.settings.law,
+            route,
+            points: std::array::from_fn(|i| cp.map_or_else(Vec::new, |cp| cp.points(i))),
+            rate: cp.and_then(|cp| sequences::data_rate(cp.drn)),
+            in_use: self.in_use.is_some(),
+        })
+    }
+
     /// What this end asked for.
     pub fn choice(&self) -> Option<&Choice> {
         self.choice.as_ref()

@@ -512,6 +512,8 @@ pub struct ScopeApp {
     network_open: bool,
     /// The constellation drawn large, in a window of its own.
     constellation_open: bool,
+    /// Whether the DIL scope is drawn large in a window of its own.
+    dil_open: bool,
     /// Whether the line's own row is showing: which line, its devices and
     /// levels. Shown regardless while there is no line, since that row is
     /// the only way to get one.
@@ -828,6 +830,8 @@ impl ScopeApp {
             protection_open: false,
             network_open: false,
             constellation_open: false,
+            // For a picture taken with nobody at the mouse.
+            dil_open: std::env::var_os("BINMODEM_DIL_OPEN").is_some(),
             setup_open: false,
             ping_repeatedly: false,
             carry_web: false,
@@ -5188,6 +5192,38 @@ impl ScopeApp {
                 );
             });
         }
+        // And one for a V.90 call: what its DIL showed of the route.
+        if let Some(probe) = self.dil_probe() {
+            ui.add_space(4.0);
+            let size = egui::vec2(ui.available_width(), 250.0);
+            if scopes::dil(ui, &probe, size).on_hover_text("Click to draw it large").clicked() {
+                self.dil_open = !self.dil_open;
+            }
+        }
+    }
+
+    /// What the last V.90 DIL showed, on a line of our own.
+    fn dil_probe(&self) -> Option<Arc<datapump::v90::dil::Probe>> {
+        match &self.source {
+            Source::Live(session) => session.dil_probe(),
+            _ => None,
+        }
+    }
+
+    /// The DIL scope large: at the card's size a codeword is a pixel or two
+    /// wide, and which codeword moved cannot be read off it.
+    fn dil_window(&mut self, ui: &mut egui::Ui) {
+        let Some(probe) = self.dil_probe() else { return };
+        let mut open = self.dil_open;
+        egui::Window::new("DIL")
+            .open(&mut open)
+            .resizable(true)
+            .default_size([980.0, 560.0])
+            .show(ui.ctx(), |ui| {
+                let size = egui::vec2(ui.available_width().max(480.0), ui.available_height().max(300.0));
+                scopes::dil(ui, &probe, size);
+            });
+        self.dil_open = open;
     }
 
     fn audio_controls(&mut self, ui: &mut egui::Ui) {
@@ -7573,6 +7609,7 @@ impl eframe::App for ScopeApp {
         }
 
         self.constellation_window(ui);
+        self.dil_window(ui);
 
         egui::CentralPanel::default().show(ui, |ui| self.lower(ui));
     }

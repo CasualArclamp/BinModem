@@ -27,6 +27,33 @@ found the reflection. On a two-wire pair the echo decides everything, and
 without the panel you cannot see it. A constellation full of noise looks the
 same if the noise is the line or the echo of this modem.
 
+### The DIL scope
+
+A V.90 call has one more scope, below the echo scope. It shows what the DIL
+(digital impairment learning) found on the route. A click draws it large.
+
+![The DIL scope](../images/dil-scope.png)
+
+- **Levels by interval**: one ladder for each of the six data frame
+  intervals. Each line is a codeword at the level at which it arrived. A long
+  green line is a codeword of the constellation. The number after `M` is the
+  size of the constellation.
+- **Arrived against sent**: one column for each codeword and one row for each
+  interval. Blue shows a level below the level that the far end sent, and
+  orange shows a level above it. Full colour is five times the spread of
+  that codeword. A green mark shows a
+  codeword of the constellation.
+- **Spread against level**: one dot for each codeword. The line is the fit
+  from which the modem calculates the noise in data mode.
+
+The bottom lines give the law, the number of codewords, the fit, the rate, and the
+intervals in which codewords moved. A robbed bit moves approximately half of
+the codewords of one interval. That interval has an amber label and a shorter
+ladder.
+
+The scope stays after the call ends. The next call clears it. A V.92 call with
+PCM upstream does not show it.
+
 ### Rates by hand
 
 Below the receive chain on the card are the rate menus. Each menu has an
