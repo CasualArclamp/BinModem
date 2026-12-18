@@ -43,12 +43,22 @@ A V.90 call has one more scope, below the echo scope. It shows what the DIL
   orange shows a level above it. Full colour is five times the spread of
   that codeword. A green mark shows a
   codeword of the constellation.
-- **Spread against level**: one dot for each codeword. The line is the fit
-  from which the modem calculates the noise in data mode.
+- **Spread by level**: one dot for each codeword. The line is the fit
+  from which the modem calculates the noise in data mode. The caption gives
+  the fit as a floor and a share of the level.
 
-The bottom lines give the law, the number of codewords, the fit, the rate, and the
-intervals in which codewords moved. A robbed bit moves approximately half of
-the codewords of one interval. That interval has an amber label and a shorter
+The boxes at the bottom give the result. Blue is information. Green is good.
+Yellow decreases the rate, but the call operates. Red is bad.
+
+| Box | Green | Yellow | Red |
+|---|---|---|---|
+| **NOISE**: the floor of the spread, referred to full scale | below -66 dB | -66 to -54 dB | above -54 dB |
+| **INTERVALS**: the intervals in which codewords moved | none | one or two (a robbed bit) | three or more |
+| **LEVELS**: the codewords that arrived off their level in all intervals (a pad or a law conversion) | none | less than a quarter | a quarter or more |
+| **RATE**: the rate that the constellations carry | 44000 bit/s or more | below 44000 bit/s | 33333 bit/s or less, which V.34 also gives |
+
+**LAW** is blue. It gives the law and the number of codewords that the DIL
+read. The interval of a robbed bit also has an amber label and a shorter
 ladder.
 
 The scope stays after the call ends. The next call clears it. A V.92 call with

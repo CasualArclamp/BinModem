@@ -553,6 +553,115 @@ fn deviation_colour(spreads: f32) -> Color32 {
     Color32::from_rgb(mix(BACKDROP.r(), to.r()), mix(BACKDROP.g(), to.g()), mix(BACKDROP.b(), to.b()))
 }
 
+/// How one of the DIL's answers is to be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grade {
+    /// Nothing to judge: what the route is.
+    Told,
+    Good,
+    /// It costs rate, and the call works.
+    Poor,
+    Bad,
+}
+
+impl Grade {
+    /// The theme's blue, good, warn and bad. Written out: this file is also
+    /// built alone, as an example's module, where there is no theme to ask.
+    fn colour(self) -> Color32 {
+        match self {
+            Self::Told => CALLING,
+            Self::Good => Color32::from_rgb(90, 220, 130),
+            Self::Poor => Color32::from_rgb(240, 180, 90),
+            Self::Bad => Color32::from_rgb(235, 100, 90),
+        }
+    }
+}
+
+/// One box at the foot of the DIL scope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub name: &'static str,
+    pub said: String,
+    pub grade: Grade,
+}
+
+/// What the DIL comes to, a box a question.
+///
+/// - law: which, and how many codewords were read. Told, not judged.
+/// - noise: the floor of the spread against full scale. Good under -66 dB,
+///   which is where the levels of the fast rates still stand apart; bad over
+///   -54 dB, where few levels do.
+/// - intervals: whether the six read alike. One or two that did not is a
+///   robbed bit, which costs rate; more is a route that is not steady.
+/// - levels: the codewords that arrived, in every interval, somewhere other
+///   than where they were sent: a pad, a conversion between the laws, or
+///   something holding the loud ones down.
+/// - rate: what the constellations carry. Bad at 33 333 and under, which
+///   V.34 does as well without any of this.
+pub fn dil_verdicts(probe: &datapump::v90::dil::Probe) -> Vec<Verdict> {
+    use datapump::v90::ucode::{self, UCODES};
+    const INTERVALS: usize = datapump::v90::INTERVALS;
+    let route = &probe.route;
+    let read: Vec<usize> = (0..UCODES).filter(|&u| (0..INTERVALS).any(|i| route.readings[i][u] > 0)).collect();
+    let law = match probe.law {
+        ucode::Law::Mu => "μ-law",
+        ucode::Law::A => "A-law",
+    };
+    let mut verdicts = vec![Verdict { name: "LAW", said: format!("{law} {}", read.len()), grade: Grade::Told }];
+
+    let floor = route.noise_fit(probe.law).map_or_else(|| route.noise(), |(floor, _)| floor.sqrt());
+    let db = 20.0 * floor.max(1e-9).log10();
+    let grade = if !floor.is_finite() || db > -54.0 {
+        Grade::Bad
+    } else if db > -66.0 {
+        Grade::Poor
+    } else {
+        Grade::Good
+    };
+    verdicts.push(Verdict { name: "NOISE", said: if floor.is_finite() { format!("{db:.0} dB") } else { "not read".to_owned() }, grade });
+
+    let odd: Vec<usize> = (0..INTERVALS).filter(|&i| route.moved(i) > 0).collect();
+    let (said, grade) = match odd.as_slice() {
+        [] => ("alike".to_owned(), Grade::Good),
+        [one] => (format!("robbed: {one}"), Grade::Poor),
+        [one, two] => (format!("robbed: {one} {two}"), Grade::Poor),
+        more => (format!("{} differ", more.len()), Grade::Bad),
+    };
+    verdicts.push(Verdict { name: "INTERVALS", said, grade });
+
+    let off = read
+        .iter()
+        .filter(|&&u| {
+            let mut levels: Vec<f64> = (0..INTERVALS).filter(|&i| route.readings[i][u] > 0).map(|i| route.levels[i][u]).collect();
+            levels.sort_by(f64::total_cmp);
+            let spread = route.spread[u];
+            spread.is_finite() && (levels[levels.len() / 2] - ucode::level(probe.law, u as u8)).abs() > 5.0 * spread
+        })
+        .count();
+    let (said, grade) = match off {
+        0 => ("as sent".to_owned(), Grade::Good),
+        n if n * 4 < read.len() => (format!("{n} off"), Grade::Poor),
+        n => (format!("{n} off"), Grade::Bad),
+    };
+    verdicts.push(Verdict { name: "LEVELS", said, grade });
+
+    let (said, grade) = match probe.rate {
+        None => ("none".to_owned(), Grade::Bad),
+        Some(rate) => (
+            format!("{rate}{}", if probe.in_use { "" } else { " asked" }),
+            if rate <= 33_333 {
+                Grade::Bad
+            } else if rate < 44_000 {
+                Grade::Poor
+            } else {
+                Grade::Good
+            },
+        ),
+    };
+    verdicts.push(Verdict { name: "RATE", said, grade });
+    verdicts
+}
+
 /// What a V.90 DIL showed of the route, in three pictures and a line.
 ///
 /// The ladders are the answer: for each of the six data frame intervals,
@@ -582,7 +691,6 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
     // The theme's warn and good: this file is also built alone, as an
     // example's module, where there is no theme to ask.
     let warn = Color32::from_rgb(240, 180, 90);
-    let good = Color32::from_rgb(90, 220, 130);
 
     let body = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 16.0), pos2(rect.right() - 4.0, rect.bottom() - 44.0));
     let split = snap(body.left() + body.width() * 0.40);
@@ -657,7 +765,11 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
 
         // The spread of each codeword against its level, and the fit.
         let plot = Rect::from_min_max(pos2(right.left(), map.bottom() + 18.0), right.max);
-        painter.text(pos2(plot.left(), plot.top() - 14.0), Align2::LEFT_TOP, "spread against level", font.clone(), LABEL);
+        let caption = route.noise_fit(probe.law).map_or_else(
+            || "spread by level".to_owned(),
+            |(floor, slope)| format!("spread by level  {:.1e} + {:.2} %", floor.sqrt(), slope.sqrt() * 100.0),
+        );
+        painter.text(pos2(plot.left(), plot.top() - 14.0), Align2::LEFT_TOP, caption, font.clone(), LABEL);
         painter.rect_filled(plot, 0.0, BACKDROP);
         let spreads: Vec<(f64, f64)> = read
             .iter()
@@ -693,38 +805,19 @@ pub fn dil(ui: &mut Ui, probe: &datapump::v90::dil::Probe, size: Vec2) -> eframe
         frame_border(&painter, plot);
     }
 
-    // What it comes to.
-    let law = match probe.law {
-        ucode::Law::Mu => "μ-law",
-        ucode::Law::A => "A-law",
-    };
-    let odd: Vec<String> = (0..INTERVALS).filter(|&i| moved[i] > 0).map(|i| format!("{i} ({})", moved[i])).collect();
-    let fit = route.noise_fit(probe.law).map_or_else(
-        || format!("spread {:.1e}", route.noise()),
-        |(floor, slope)| format!("spread {:.1e} + {:.2} % of level", floor.sqrt(), slope.sqrt() * 100.0),
-    );
-    painter.text(
-        pos2(rect.left() + 5.0, rect.bottom() - 15.0),
-        Align2::LEFT_BOTTOM,
-        format!("{law}  {} codewords  {fit}", read.len()),
-        font.clone(),
-        LABEL,
-    );
-    let (said, colour) = if odd.is_empty() {
-        ("every interval alike".to_owned(), LABEL)
-    } else {
-        (format!("codewords moved in interval {}", odd.join(", ")), warn)
-    };
-    painter.text(pos2(rect.left() + 5.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, said, font.clone(), colour);
-    if let Some(rate) = probe.rate {
-        let what = if probe.in_use { "in use" } else { "asked for" };
-        painter.text(
-            pos2(rect.right() - 5.0, rect.bottom() - 3.0),
-            Align2::RIGHT_BOTTOM,
-            format!("{rate} bit/s {what}"),
-            font,
-            good,
-        );
+    // What it comes to: a box a question, coloured by the answer.
+    let verdicts = dil_verdicts(probe);
+    let gap = 3.0;
+    let width = (rect.width() - 8.0 - gap * (verdicts.len() as f32 - 1.0)) / verdicts.len() as f32;
+    for (n, verdict) in verdicts.iter().enumerate() {
+        let left = snap(rect.left() + 4.0 + (width + gap) * n as f32);
+        let lamp = Rect::from_min_max(pos2(left, snap(rect.bottom() - 30.0)), pos2(snap(left + width), snap(rect.bottom() - 4.0)));
+        let colour = verdict.grade.colour();
+        painter.rect_filled(lamp, 1.0, colour.gamma_multiply(0.22));
+        painter.rect_stroke(lamp, 1.0, Stroke::new(1.0, colour), eframe::egui::StrokeKind::Inside);
+        let inside = painter.with_clip_rect(lamp.shrink(2.0));
+        inside.text(pos2(lamp.left() + 4.0, lamp.top() + 2.0), Align2::LEFT_TOP, verdict.name, font.clone(), colour);
+        inside.text(pos2(lamp.left() + 4.0, lamp.bottom() - 2.0), Align2::LEFT_BOTTOM, &verdict.said, font.clone(), Color32::from_rgb(230, 234, 240));
     }
     frame_border(&painter, rect);
     response
@@ -1568,6 +1661,35 @@ pub fn request_animation(ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clean quiet route is green all along, and a noisy one that carries
+    /// only V.34's rates is not.
+    #[test]
+    fn the_dil_s_boxes_tell_a_good_route_from_a_bad_one() {
+        use datapump::v90::dil::{Probe, Route};
+        use datapump::v90::ucode::Law;
+        let probe = |noise: f64, rate: u32| Probe {
+            law: Law::Mu,
+            route: Route::clean(Law::Mu, noise),
+            points: Default::default(),
+            rate: Some(rate),
+            in_use: true,
+        };
+        let grades = |p: &Probe| dil_verdicts(p).iter().map(|v| v.grade).collect::<Vec<_>>();
+        assert_eq!(grades(&probe(2e-4, 53_333)), [Grade::Told, Grade::Good, Grade::Good, Grade::Good, Grade::Good]);
+        assert_eq!(grades(&probe(1e-3, 38_666)), [Grade::Told, Grade::Poor, Grade::Good, Grade::Good, Grade::Poor]);
+        assert_eq!(grades(&probe(4e-3, 28_000)), [Grade::Told, Grade::Bad, Grade::Good, Grade::Good, Grade::Bad]);
+        // A pad: every loud codeword a tenth low, in every interval alike.
+        let mut padded = probe(2e-4, 46_666);
+        for row in &mut padded.route.levels {
+            for level in row.iter_mut() {
+                *level *= 0.9;
+            }
+        }
+        let boxes = dil_verdicts(&padded);
+        assert_eq!(boxes[2].grade, Grade::Good, "{boxes:?}");
+        assert_ne!(boxes[3].grade, Grade::Good, "{boxes:?}");
+    }
 
     #[test]
     fn a_tone_is_measured_where_it_stands() {
