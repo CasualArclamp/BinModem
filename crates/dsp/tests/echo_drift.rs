@@ -985,3 +985,51 @@ fn a_canceller_set_to_never_passes_the_line_on() {
     // The echo stays: 12 dB down from a reference as loud as the far end.
     assert!((10.0..14.5).contains(&clean), "{clean:.1} dB");
 }
+
+/// A far echo comes back a round trip after the signal went out. An end
+/// that has sent for less than a round trip has an estimate of zero, and
+/// that is not a quiet echo.
+#[test]
+fn a_far_echo_still_on_its_way_does_not_let_the_canceller_rest() {
+    const DELAY: usize = 8_000;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noise = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let mut canceller = EchoCanceller::new(32, 0.25);
+    canceller.set_use(dsp::EchoUse::Above(dsp::QUIET_ECHO_DB));
+    canceller.remember(DELAY + 64);
+    canceller.watch_far_echo(DELAY - 8, 32);
+    let mut line = std::collections::VecDeque::from(vec![0.0; DELAY + 1]);
+    let mut step = |canceller: &mut EchoCanceller, sent: f64, far: f64| {
+        line.pop_back();
+        line.push_front(sent);
+        canceller.process(sent, 0.15 * line[DELAY] + far)
+    };
+    canceller.set_adapting(true);
+    for _ in 0..3 * DELAY {
+        let sent = noise();
+        step(&mut canceller, sent, 0.0);
+    }
+    canceller.set_adapting(false);
+    // Silence for more than a round trip: nothing is under the far taps.
+    for _ in 0..2 * DELAY {
+        step(&mut canceller, 0.0, 0.0);
+    }
+    // Data, both ways. The first round trip of it has no echo yet.
+    let (mut wrong, mut far_power) = (0.0, 0.0);
+    for i in 0..4 * DELAY {
+        let (sent, far) = (noise(), noise());
+        let left = step(&mut canceller, sent, far);
+        if i >= 2 * DELAY {
+            wrong += (left - far).powi(2);
+            far_power += far * far;
+        }
+    }
+    assert!(!canceller.is_resting());
+    let clean = 10.0 * (far_power / wrong.max(1e-30)).log10();
+    assert!(clean > 30.0, "the echo is cancelled when it arrives: {clean:.1} dB");
+}

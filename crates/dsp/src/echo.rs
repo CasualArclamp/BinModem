@@ -1131,11 +1131,10 @@ const REST_LOOK: usize = 2048;
 /// Looks in a row that must find the echo quiet before the canceller rests.
 const REST_LOOKS: u32 = 3;
 
-/// The sums of one look: what went out, the echo estimate, and what was left.
+/// The sums of one look: what went out and what was left.
 #[derive(Debug, Clone, Copy, Default)]
 struct Look {
     sent: f64,
-    echo: f64,
     left: f64,
     count: usize,
     quiet: u32,
@@ -1615,7 +1614,7 @@ impl EchoCanceller {
         if let EchoUse::Above(floor) = self.usage
             && !self.adapting
         {
-            self.judge(floor, transmitted, received - left, left);
+            self.judge(floor, transmitted, left);
         }
         left
     }
@@ -1637,18 +1636,27 @@ impl EchoCanceller {
     /// A look in which this end sent nothing says nothing: there is no echo
     /// of silence. The far end's signal is in what is left, so the rule
     /// compares the echo with the signal it would disturb. Taps that are all
-    /// zero, as on a line with no echo, give an estimate of zero and rest at
+    /// zero, as on a line with no echo, give an echo of zero and rest at
     /// once.
-    fn judge(&mut self, floor: f64, sent: f64, echo: f64, left: f64) {
+    ///
+    /// The echo is not the estimate of this look. It is what the taps make
+    /// of a signal as loud as the one that goes out now: the sum of their
+    /// squares times the power sent. A far run of taps reads what went out a
+    /// round trip ago. On a SIP trunk that is a second, and an end that
+    /// began to send less than a second ago has an estimate of zero for an
+    /// echo that is on its way. A rule on the estimate then rested the
+    /// canceller three looks into the data, and the echo came back whole: a
+    /// V.34 call through a 1 s round trip fell from 33 600 to 12 000 bit/s.
+    fn judge(&mut self, floor: f64, sent: f64, left: f64) {
         self.look.sent += sent * sent;
-        self.look.echo += echo * echo;
         self.look.left += left * left;
         self.look.count += 1;
         if self.look.count < REST_LOOK {
             return;
         }
         let heard = self.look.sent > FLOOR;
-        let quiet = self.look.echo <= self.look.left * 10f64.powf(-floor / 10.0);
+        let taps: f64 = self.near.taps.iter().chain(self.far.iter().flat_map(|far| &far.taps)).map(|t| t * t).sum();
+        let quiet = taps * self.look.sent <= self.look.left * 10f64.powf(-floor / 10.0);
         let looks = match (heard, quiet) {
             (false, _) => self.look.quiet,
             (true, true) => self.look.quiet + 1,
