@@ -246,6 +246,19 @@ impl Modem {
         self.echo.echo_state()
     }
 
+    /// Set when the canceller works: see [`dsp::EchoUse`].
+    pub fn set_echo_use(&mut self, usage: dsp::EchoUse) {
+        self.echo.set_use(usage);
+        if let Some(follower) = self.follower.as_mut() {
+            follower.set_use(usage);
+        }
+    }
+
+    /// Whether the canceller passes the line on as it arrives.
+    pub fn echo_resting(&self) -> bool {
+        self.echo.is_resting()
+    }
+
     /// The last sample from the line with this end's echo taken out: what
     /// the receiver heard.
     pub fn echo_cancelled(&self) -> f64 {
@@ -258,6 +271,10 @@ impl Modem {
     /// when the far end is silent. The first half of that TRN finds where a
     /// far reflection is, and the second half fits it.
     fn cancel(&mut self, line: f64) -> f64 {
+        // Switched off: no search, no recording, no fit.
+        if self.echo.echo_use() == dsp::EchoUse::Never {
+            return line;
+        }
         let training = self.training.as_ref().is_some_and(training::Modem::training_echo);
         if training && !self.was_training {
             self.begin_search();
@@ -461,6 +478,10 @@ impl Modem {
     /// The two hear the same far end, so the difference between what they
     /// leave is the difference between their echoes and little else.
     fn watch_drift(&mut self, line: f64, cleaned: f64) {
+        // An echo too quiet to cancel is too quiet to follow.
+        if self.echo.is_resting() {
+            self.follower = None;
+        }
         let Some(follower) = self.follower.as_mut() else {
             return;
         };

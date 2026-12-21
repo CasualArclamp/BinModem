@@ -439,6 +439,7 @@ LAPM stays the default. MNP runs only when the terminal asks for it:
 | `\N0` or `&Q6` | none, buffered |
 | `\N1` or `&Q0` | none, direct |
 | `+MNP=2`, `3` or `4` | the highest MNP class to offer. The default is 4 |
+| `+ECAN=0`, `1,<dB>` or `2` | the echo canceller: off, at rest when the echo is `<dB>` below the far signal, or always on. The default is `1,45` |
 | `%C0` to `%C3` | none, MNP 5, V.42bis, both. MNP 5 runs when both ends offer it |
 
 How it works:

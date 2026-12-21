@@ -869,3 +869,167 @@ fn a_network_echo_that_goes_is_not_looked_for_anywhere_else() {
     }
     assert_eq!(ec.jumps(), 0);
 }
+
+/// A reference with the far end's signal over an echo `echo_db` down from
+/// the reference, and what a trained canceller makes of it.
+fn rest_run(usage: dsp::EchoUse, echo_db: f64, with_echo_after: bool) -> (EchoCanceller, f64) {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut noise = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let gain = 10f64.powf(-echo_db / 20.0);
+    let mut canceller = EchoCanceller::new(32, 0.25);
+    canceller.set_use(usage);
+    let mut line = [0.0f64; 4];
+    let mut step = |canceller: &mut EchoCanceller, far: f64, gain: f64, noise: &mut dyn FnMut() -> f64| {
+        let sent = noise();
+        line.rotate_right(1);
+        line[0] = sent;
+        let heard = gain * (0.7 * line[2] - 0.3 * line[3]) + far;
+        (canceller.process(sent, heard), far)
+    };
+    // Training: the far end is silent.
+    canceller.set_adapting(true);
+    for _ in 0..16_000 {
+        step(&mut canceller, 0.0, gain, &mut noise);
+    }
+    canceller.set_adapting(false);
+    // Data: the far end talks.
+    let (mut wrong, mut far_power) = (0.0, 0.0);
+    for i in 0..32_000 {
+        let far = noise();
+        let (left, far) = step(&mut canceller, far, if with_echo_after { gain } else { 0.0 }, &mut noise);
+        if i >= 16_000 {
+            wrong += (left - far).powi(2);
+            far_power += far * far;
+        }
+    }
+    (canceller, 10.0 * (far_power / wrong.max(1e-30)).log10())
+}
+
+#[test]
+fn a_new_canceller_works_always() {
+    let canceller = EchoCanceller::new(32, 0.25);
+    assert_eq!(canceller.echo_use(), dsp::EchoUse::Always);
+    assert!(!canceller.is_resting());
+}
+
+#[test]
+fn an_echo_above_the_floor_keeps_the_canceller_at_work() {
+    let (canceller, clean) = rest_run(dsp::EchoUse::Above(dsp::QUIET_ECHO_DB), 12.0, true);
+    assert!(!canceller.is_resting());
+    let (_, always) = rest_run(dsp::EchoUse::Always, 12.0, true);
+    assert_eq!(clean, always, "below the floor nothing is different");
+    assert!(clean > 40.0, "the echo is cancelled: {clean:.1} dB");
+}
+
+#[test]
+fn an_echo_below_the_floor_lets_the_canceller_rest() {
+    let (canceller, clean) = rest_run(dsp::EchoUse::Above(dsp::QUIET_ECHO_DB), 60.0, true);
+    assert!(canceller.is_resting());
+    // What is left in is the echo itself, 60 dB down.
+    assert!(clean > 55.0, "{clean:.1} dB");
+}
+
+#[test]
+fn a_line_with_no_echo_lets_the_canceller_rest() {
+    let mut canceller = EchoCanceller::new(32, 0.25);
+    canceller.set_use(dsp::EchoUse::Above(dsp::QUIET_ECHO_DB));
+    canceller.set_adapting(false);
+    for i in 0..8_000 {
+        let x = (i as f64 * 0.37).sin();
+        assert_eq!(canceller.process(x, 0.25 * x.cos()), 0.25 * x.cos());
+    }
+    assert!(canceller.is_resting());
+}
+
+#[test]
+fn silence_sent_says_nothing_about_the_echo() {
+    let (mut canceller, _) = rest_run(dsp::EchoUse::Above(dsp::QUIET_ECHO_DB), 12.0, true);
+    for i in 0..16_000 {
+        canceller.process(0.0, (i as f64 * 0.11).sin());
+    }
+    assert!(!canceller.is_resting());
+}
+
+#[test]
+fn training_wakes_a_canceller_that_rests() {
+    let (mut canceller, _) = rest_run(dsp::EchoUse::Above(dsp::QUIET_ECHO_DB), 60.0, true);
+    assert!(canceller.is_resting());
+    // The line now has an echo 6 dB down, and the far end is silent.
+    canceller.set_adapting(true);
+    let mut line = [0.0f64; 3];
+    let (mut heard_power, mut left_power) = (0.0, 0.0);
+    for i in 0..16_000 {
+        let sent = (i as f64 * 0.9).sin() + (i as f64 * 0.23).cos();
+        line.rotate_right(1);
+        line[0] = sent;
+        let heard = 0.5 * line[2];
+        let left = canceller.process(sent, heard);
+        if i >= 8_000 {
+            heard_power += heard * heard;
+            left_power += left * left;
+        }
+    }
+    assert!(!canceller.is_resting());
+    assert!(heard_power > 1e4 * left_power, "the taps learn again");
+}
+
+#[test]
+fn a_canceller_set_to_never_passes_the_line_on() {
+    let (canceller, clean) = rest_run(dsp::EchoUse::Never, 12.0, true);
+    assert!(canceller.is_resting());
+    // The echo stays: 12 dB down from a reference as loud as the far end.
+    assert!((10.0..14.5).contains(&clean), "{clean:.1} dB");
+}
+
+/// A far echo comes back a round trip after the signal went out. An end
+/// that has sent for less than a round trip has an estimate of zero, and
+/// that is not a quiet echo.
+#[test]
+fn a_far_echo_still_on_its_way_does_not_let_the_canceller_rest() {
+    const DELAY: usize = 8_000;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noise = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let mut canceller = EchoCanceller::new(32, 0.25);
+    canceller.set_use(dsp::EchoUse::Above(dsp::QUIET_ECHO_DB));
+    canceller.remember(DELAY + 64);
+    canceller.watch_far_echo(DELAY - 8, 32);
+    let mut line = std::collections::VecDeque::from(vec![0.0; DELAY + 1]);
+    let mut step = |canceller: &mut EchoCanceller, sent: f64, far: f64| {
+        line.pop_back();
+        line.push_front(sent);
+        canceller.process(sent, 0.15 * line[DELAY] + far)
+    };
+    canceller.set_adapting(true);
+    for _ in 0..3 * DELAY {
+        let sent = noise();
+        step(&mut canceller, sent, 0.0);
+    }
+    canceller.set_adapting(false);
+    // Silence for more than a round trip: nothing is under the far taps.
+    for _ in 0..2 * DELAY {
+        step(&mut canceller, 0.0, 0.0);
+    }
+    // Data, both ways. The first round trip of it has no echo yet.
+    let (mut wrong, mut far_power) = (0.0, 0.0);
+    for i in 0..4 * DELAY {
+        let (sent, far) = (noise(), noise());
+        let left = step(&mut canceller, sent, far);
+        if i >= 2 * DELAY {
+            wrong += (left - far).powi(2);
+            far_power += far * far;
+        }
+    }
+    assert!(!canceller.is_resting());
+    let clean = 10.0 * (far_power / wrong.max(1e-30)).log10();
+    assert!(clean > 30.0, "the echo is cancelled when it arrives: {clean:.1} dB");
+}

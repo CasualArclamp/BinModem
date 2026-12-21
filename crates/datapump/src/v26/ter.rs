@@ -711,6 +711,16 @@ impl Modem {
         self.rx.residual_error()
     }
 
+    /// Set when the canceller works: see [`dsp::EchoUse`].
+    pub fn set_echo_use(&mut self, usage: dsp::EchoUse) {
+        self.echo.set_use(usage);
+    }
+
+    /// Whether the canceller passes the line on as it arrives.
+    pub fn echo_resting(&self) -> bool {
+        self.echo.is_resting()
+    }
+
     /// How far down the canceller holds this end's own echo, in decibels.
     pub fn echo_return_loss(&self) -> f64 {
         self.echo.echo_return_loss()

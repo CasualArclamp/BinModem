@@ -3362,6 +3362,27 @@ impl Modem {
         Some((::varc::squeeze::name(out), ::varc::squeeze::name(back), counts))
     }
 
+    /// When the echo canceller of the next call works, by `+ECAN`.
+    pub fn echo_use(&self) -> dsp::EchoUse {
+        match self.at.config.echo_canceller {
+            (0, _) => dsp::EchoUse::Never,
+            (1, floor) => dsp::EchoUse::Above(f64::from(floor)),
+            _ => dsp::EchoUse::Always,
+        }
+    }
+
+    /// Whether the echo canceller of this call is at rest: switched off by
+    /// `+ECAN=0`, or the echo was found below the floor. `None` on a call
+    /// with no canceller.
+    pub fn echo_resting(&self) -> Option<bool> {
+        match self.pump.as_ref()? {
+            Pump::V34(m) => Some(m.echo_resting()),
+            Pump::V32(m) => Some(m.echo_resting()),
+            Pump::V26ter(m) => Some(m.echo_resting()),
+            _ => None,
+        }
+    }
+
     /// What a V.ARC call may compress its stream with, by `+VARCZ`, `+DS`
     /// and `+DS44`, as `varc::squeeze`'s bits.
     fn varc_compressors(&self) -> u8 {
@@ -5603,6 +5624,7 @@ impl Modem {
                     ..modem.asks()
                 };
                 modem.set_asks(asks);
+                modem.set_echo_use(self.echo_use());
                 Pump::V34(Box::new(modem))
             }
             "V32" | "V32B" | "V32T" => {
@@ -5638,7 +5660,8 @@ impl Modem {
                 let offer = v32::startup::rate_signal(
                     v32::startup::Rates::between(lowest, highest.min(ceiling)),
                 );
-                let modem = v32::startup::Modem::new(hs_role, offer, self.fs);
+                let mut modem = v32::startup::Modem::new(hs_role, offer, self.fs);
+                modem.set_echo_use(self.echo_use());
                 // A calling V.32 pump waits for AC before AA, with or without
                 // automode (see `Listening` in `v32::startup`).
                 Pump::V32(Box::new(modem))
@@ -5730,7 +5753,9 @@ impl Modem {
                     Role::Answering => bell103::Role::Answer,
                 };
                 let ceiling = if self.rate_range().1 >= 2400 { 2400 } else { 1200 };
-                Pump::V26ter(Box::new(v26::ter::Modem::new(hs_role, ceiling, self.fs)))
+                let mut modem = v26::ter::Modem::new(hs_role, ceiling, self.fs);
+                modem.set_echo_use(self.echo_use());
+                Pump::V26ter(Box::new(modem))
             }
             _ => {
                 let hs_role = match role {

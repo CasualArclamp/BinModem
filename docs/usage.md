@@ -693,6 +693,28 @@ One end dials. The other end presses Answer when it rings.
 
 An account in the SIP file gets the same codings with `linear = yes`.
 
+### The echo canceller
+
+V.26 ter, V.32 and V.34 send and receive in one band. On two wires each end
+hears its own signal, and an echo canceller removes it. On a line with no
+echo, the canceller does work that changes nothing.
+
+- `AT+ECAN=1,45` is the default. The canceller trains as usual. After the
+  training it rests if its echo estimate is 45 dB or more below the signal of
+  the far end. It starts again at the next retrain.
+- `AT+ECAN=1,<dB>` sets a different floor, from 10 to 90.
+- `AT+ECAN=2` keeps the canceller at work for the whole call.
+- `AT+ECAN=0` switches the canceller off. Use it only on a line with no echo,
+  such as a direct SIP call. With an echo, the call does not connect.
+
+The **Advanced** window has the same settings in its **echo** row. The
+command applies from the next call.
+
+The saving is small. A V.34 modem uses about 1 % of one processor core at
+8000 samples per second, and the canceller is about a tenth of that. The
+V.ARC two-wire canceller is a different one, and this command does not change
+it.
+
 ### Compression on a V.ARC call
 
 A V.ARC call compresses what the terminal sends, with a method that both ends
@@ -1193,7 +1215,8 @@ Below that are:
 
 **connections** lists every TCP connection over the link:
 
-- what it is for
+- a **Block** button, when the address is known
+- what it is for: the address that the browser asked for
 - the address it goes to
 - its state
 - the smoothed round trip and timeout of RFC 6298
@@ -1208,6 +1231,23 @@ How to read the list:
 - A connection that stays in SYN-SENT shows a server that does not answer.
 - The *host unreachable* of a router is in the transcript and ends the attempt
   immediately.
+
+#### Blocked domains
+
+A browser fetches many things that nobody asked for: telemetry, updates and
+lists. Each request uses a connection and seconds of line time. Some of them
+have no setting in the browser.
+
+- Click **Block** on a row of **connections** to refuse its domain.
+- Open **blocked** to type a domain, or to click **Allow** on a blocked one.
+
+A blocked domain also blocks every name inside it: `example.com` blocks
+`ads.example.com`. The proxy on the machine that dialled answers `403`
+immediately. Nothing for a blocked domain goes onto the line. The header of
+**blocked** shows how many requests the proxy refused. BinModem keeps the list
+between runs.
+
+A tunnel that is open when you block its domain stays open until it closes.
 
 #### The machine that answered
 
