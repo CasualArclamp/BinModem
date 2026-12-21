@@ -6903,13 +6903,7 @@ the page comes as packets, with no line signal".into());
                     "Data",
                     // In kbit/s, the unit of the connect rate, so the two
                     // compare at a glance: 8 bits to the byte, 1000 to the k.
-                    format!(
-                        "{:.1} kbit/s in · {:.1} kbit/s out · {} bytes in, {} out",
-                        rx_rate * 8.0 / 1000.0,
-                        tx_rate * 8.0 / 1000.0,
-                        f.rx_bytes,
-                        f.tx_bytes
-                    ),
+                    format!("{:.1} kbit/s in · {:.1} kbit/s out", rx_rate * 8.0 / 1000.0, tx_rate * 8.0 / 1000.0),
                 );
 
                 if let Some(phase) = f.fax_phase {
