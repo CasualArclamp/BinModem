@@ -1098,6 +1098,49 @@ impl NetworkGain {
     }
 }
 
+/// When a canceller does its work.
+///
+/// The canceller costs a multiplication for each tap for each sample, and
+/// more while it follows drift. On a line with no echo, or with an echo far
+/// below the far end's signal, that work changes nothing the receiver can
+/// measure. A slow computer has a better use for the time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EchoUse {
+    /// Never. What arrives is passed on as it arrived, and the taps learn
+    /// nothing.
+    Never,
+    /// While the echo matters. The canceller trains as usual. After the
+    /// training, it rests when its estimate of the echo is this many decibels
+    /// or more below what is left of the line, and it stays at rest until the
+    /// next training.
+    Above(f64),
+    /// Always. This is the canceller as it was before it could rest.
+    Always,
+}
+
+/// The default floor for [`EchoUse::Above`], in decibels.
+///
+/// An echo this far below the far end's signal is noise below what a G.711
+/// path adds (about 38 dB), and below what the densest V.34 constellation
+/// needs. At 45 dB it adds less than a decibel to a 38 dB noise floor.
+pub const QUIET_ECHO_DB: f64 = 45.0;
+
+/// Samples in one look at how loud the echo estimate is.
+const REST_LOOK: usize = 2048;
+
+/// Looks in a row that must find the echo quiet before the canceller rests.
+const REST_LOOKS: u32 = 3;
+
+/// The sums of one look: what went out, the echo estimate, and what was left.
+#[derive(Debug, Clone, Copy, Default)]
+struct Look {
+    sent: f64,
+    echo: f64,
+    left: f64,
+    count: usize,
+    quiet: u32,
+}
+
 /// Adaptive canceller for a modem's own echo.
 ///
 /// Adapts by normalised least mean squares: each sample, the taps move along
@@ -1131,6 +1174,13 @@ pub struct EchoCanceller {
     /// Present only while following drift. Without it the canceller is
     /// exactly what it was before it could.
     drift: Option<Box<Drift>>,
+    /// When the canceller works, and whether it rests now.
+    usage: EchoUse,
+    resting: bool,
+    /// Set while the reference went by with the taps at rest: the energy
+    /// under each run is then out of date.
+    cold: bool,
+    look: Look,
 }
 
 impl EchoCanceller {
@@ -1155,7 +1205,32 @@ impl EchoCanceller {
             heard: 0.0,
             residue: 0.0,
             drift: None,
+            usage: EchoUse::Always,
+            resting: false,
+            cold: false,
+            look: Look::default(),
         }
+    }
+
+    /// Set when the canceller works. See [`EchoUse`].
+    ///
+    /// A new canceller works always. A change wakes a canceller that rests.
+    pub fn set_use(&mut self, usage: EchoUse) {
+        if usage != self.usage {
+            self.usage = usage;
+            self.resting = false;
+            self.look = Look::default();
+        }
+    }
+
+    pub fn echo_use(&self) -> EchoUse {
+        self.usage
+    }
+
+    /// Whether the canceller passes the line on as it arrives: it is set to
+    /// [`EchoUse::Never`], or it found the echo below its floor.
+    pub fn is_resting(&self) -> bool {
+        self.usage == EchoUse::Never || self.resting
     }
 
     /// Put a second run of taps `delay` samples back, for a reflection that
@@ -1514,6 +1589,80 @@ impl EchoCanceller {
     /// what came back in. Returns what is left once the echo is accounted for,
     /// which is the far end plus whatever the canceller has not learned yet.
     pub fn process(&mut self, transmitted: f64, received: f64) -> f64 {
+        let rests = match self.usage {
+            EchoUse::Always => false,
+            EchoUse::Never => true,
+            // Training wakes it: the line can be a different one now.
+            EchoUse::Above(_) => self.resting && !self.adapting,
+        };
+        if rests {
+            // Only the reference is kept, for the taps to read when they
+            // work again.
+            self.history.pop_back();
+            self.history.push_front(transmitted);
+            self.cold = true;
+            self.meter(received, received);
+            return received;
+        }
+        if self.cold {
+            self.warm();
+        }
+        if self.resting {
+            self.resting = false;
+            self.look = Look::default();
+        }
+        let left = self.cancel(transmitted, received);
+        if let EchoUse::Above(floor) = self.usage
+            && !self.adapting
+        {
+            self.judge(floor, transmitted, received - left, left);
+        }
+        left
+    }
+
+    /// Count again what a rest let go out of date.
+    fn warm(&mut self) {
+        self.cold = false;
+        self.near.recount(&self.history);
+        if let Some(far) = self.far.as_mut() {
+            far.recount(&self.history);
+        }
+        if let Some(drift) = self.drift.as_mut() {
+            drift.stale = true;
+        }
+    }
+
+    /// Add one sample to the look, and at its end decide whether to rest.
+    ///
+    /// A look in which this end sent nothing says nothing: there is no echo
+    /// of silence. The far end's signal is in what is left, so the rule
+    /// compares the echo with the signal it would disturb. Taps that are all
+    /// zero, as on a line with no echo, give an estimate of zero and rest at
+    /// once.
+    fn judge(&mut self, floor: f64, sent: f64, echo: f64, left: f64) {
+        self.look.sent += sent * sent;
+        self.look.echo += echo * echo;
+        self.look.left += left * left;
+        self.look.count += 1;
+        if self.look.count < REST_LOOK {
+            return;
+        }
+        let heard = self.look.sent > FLOOR;
+        let quiet = self.look.echo <= self.look.left * 10f64.powf(-floor / 10.0);
+        let looks = match (heard, quiet) {
+            (false, _) => self.look.quiet,
+            (true, true) => self.look.quiet + 1,
+            (true, false) => 0,
+        };
+        self.look = Look { quiet: looks, ..Look::default() };
+        if looks >= REST_LOOKS {
+            self.resting = true;
+            self.look = Look::default();
+        }
+    }
+
+    /// One sample through the taps: the canceller with no rest.
+    fn cancel(&mut self, transmitted: f64, received: f64) -> f64 {
         if let Some(mut drift) = self.drift.take() {
             let left = if self.adapting {
                 self.learn_retimed(&mut drift, transmitted, received)

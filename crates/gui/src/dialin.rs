@@ -31,6 +31,8 @@ pub struct Settings {
     pub login: String,
     /// How the link and the proxy over it are set up.
     pub link: crate::network::LinkSettings,
+    /// Domains the proxy on this end refuses to fetch (see `proxy::block`).
+    pub blocked: Vec<String>,
 }
 
 impl Default for Settings {
@@ -41,6 +43,7 @@ impl Default for Settings {
             command: "ppp".to_owned(),
             login: String::new(),
             link: crate::network::LinkSettings::default(),
+            blocked: Vec::new(),
         }
     }
 }
@@ -66,6 +69,7 @@ impl Settings {
         r.set("ppp_mru", self.link.mru);
         r.set("proxy_port", self.link.port);
         r.set("proxy_route", self.link.route_key());
+        r.set("proxy_blocked", self.blocked.join(" "));
     }
 
     pub fn recall(r: &crate::remembered::Remembered) -> Self {
@@ -94,14 +98,23 @@ impl Settings {
         if let Some(v) = r.text("proxy_route") {
             s.link.route = crate::network::LinkSettings::route_from(v);
         }
+        if let Some(v) = r.text("proxy_blocked") {
+            s.blocked = v.split_whitespace().filter_map(proxy::block::tidy).collect();
+        }
         s
     }
 
     /// Everything in one string, for noticing that something changed.
     pub fn fingerprint(&self) -> String {
         format!(
-            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{:?}",
-            self.serve, self.account.name, self.account.password, self.command, self.login, self.link
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{:?}\u{1}{}",
+            self.serve,
+            self.account.name,
+            self.account.password,
+            self.command,
+            self.login,
+            self.link,
+            self.blocked.join(" ")
         )
     }
 }

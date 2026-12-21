@@ -588,5 +588,31 @@ pub fn speaks_http(first: u8) -> bool {
     first.is_ascii_uppercase()
 }
 
+/// The address a request asks for, from the first octets of the request:
+/// for a panel or a log, not for routing.
+///
+/// A request line is `method SP request-target SP HTTP-version` (RFC 9112
+/// 3). A CONNECT gives `host:port` (RFC 9110 9.3.6). A request to a proxy
+/// gives the whole address (RFC 9112 3.2.2), shown here with no scheme and
+/// cut to 64 characters. `None` if the octets do not start with a request
+/// line.
+pub fn asked_for(start: &[u8]) -> Option<String> {
+    let line = start.split(|&b| b == b'\r' || b == b'\n').next()?;
+    let line = std::str::from_utf8(line).ok()?;
+    let mut words = line.split(' ');
+    let (method, target, version) = (words.next()?, words.next()?, words.next()?);
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) || !version.starts_with("HTTP/") || target.is_empty() {
+        return None;
+    }
+    let target = target.strip_prefix("http://").unwrap_or(target);
+    let target = target.strip_suffix('/').unwrap_or(target);
+    Some(if target.chars().count() > 64 {
+        let cut: String = target.chars().take(61).collect();
+        format!("{cut}...")
+    } else {
+        target.to_owned()
+    })
+}
+
 #[cfg(test)]
 mod tests;

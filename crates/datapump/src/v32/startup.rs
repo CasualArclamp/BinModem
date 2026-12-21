@@ -2949,6 +2949,16 @@ impl Modem {
         }
     }
 
+    /// Set when the canceller works: see [`dsp::EchoUse`].
+    pub fn set_echo_use(&mut self, usage: dsp::EchoUse) {
+        self.echo.set_use(usage);
+    }
+
+    /// Whether the canceller passes the line on as it arrives.
+    pub fn echo_resting(&self) -> bool {
+        self.echo.is_resting()
+    }
+
     /// An answering modem whose answer tone has already been sent: by
     /// V.8's ANSam, on a call V.8 found no menu on. It starts at AC, which
     /// is what a V.32bis Annex A automode answerer offers first.
@@ -2972,7 +2982,9 @@ impl Modem {
         // chance to find out where the line puts it back as well as what shape
         // it comes back in. The first half goes on finding it and the second
         // on cancelling it.
-        if self.startup.training_echo() && !self.was_training {
+        // A canceller that is switched off has no use for a reflection.
+        let off = self.echo.echo_use() == dsp::EchoUse::Never;
+        if self.startup.training_echo() && !self.was_training && !off {
             self.begin_search();
         }
         let cleaned = self.echo.process(sent, line);

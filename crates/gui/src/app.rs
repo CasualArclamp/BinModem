@@ -469,6 +469,8 @@ pub struct ScopeApp {
     /// The PPP logins (see `logins`), and the name being typed for a new one
     /// or a renamed one: which one (None for a new one), and the name.
     logins: Vec<crate::logins::Login>,
+    /// A domain being typed into the PPP window's blocked list.
+    block_entry: String,
     login_edit: Option<(Option<usize>, String)>,
     /// Whether the call now up has been noted against its contact.
     call_noted: bool,
@@ -489,6 +491,9 @@ pub struct ScopeApp {
     /// front of V.8 (V.251). On unless turned off in the modulation window;
     /// the modem's own factory setting is off.
     v8bis: bool,
+    /// `AT+ECAN`: when the echo canceller works (0 never, 1 while the echo
+    /// is above the floor, 2 always), and the floor in decibels.
+    echo_canceller: (u8, u8),
     /// `+VARC`: what a single-carrier V.ARC call is asked for by hand. The
     /// baud, the percentage of each codeword that is data, and the bits a
     /// symbol; nought leaves that one to the modem.
@@ -813,6 +818,7 @@ impl ScopeApp {
             contacts: crate::contacts::load(),
             contact_edit: None,
             logins: crate::logins::load(),
+            block_entry: String::new(),
             login_edit: None,
             call_noted: false,
             // Both filled by `recall` below, out of the settings file.
@@ -821,6 +827,7 @@ impl ScopeApp {
             carrier: 1,
             modulation: Modulation::default(),
             v8bis: true,
+            echo_canceller: (1, 45),
             varc_asks: (0, 0, 0),
             varc_bis: (0, false),
             advanced: false,
@@ -2472,6 +2479,7 @@ impl ScopeApp {
         // The line thread reads these when a call arrives or a link starts,
         // which may be long after they were last touched here.
         if self.dialin_sent.as_ref() != Some(&self.dialin) {
+            proxy::block::set(&self.dialin.blocked);
             session.set_dialin(self.dialin.clone());
             self.dialin_sent = Some(self.dialin.clone());
         }
@@ -2788,7 +2796,7 @@ impl ScopeApp {
                 if let Some(why) = &view.trouble {
                     ui.label(RichText::new(why).small().color(bad));
                 }
-                Self::link_monitor(ui, &view, client);
+                Self::link_monitor(ui, &view, client, &mut self.dialin.blocked, &mut self.block_entry);
 
                 ui.separator();
                 ui.add_enabled_ui(view.up, |ui| {
@@ -3790,7 +3798,13 @@ impl ScopeApp {
     /// numbers that say where: a frame size the far end would not take,
     /// frames arriving broken, datagrams for somebody else, a router saying
     /// an address is unreachable, or a connection resending into silence.
-    fn link_monitor(ui: &mut egui::Ui, view: &crate::network::View, client: Option<&proxy::View>) {
+    fn link_monitor(
+        ui: &mut egui::Ui,
+        view: &crate::network::View,
+        client: Option<&proxy::View>,
+        blocked: &mut Vec<String>,
+        entry: &mut String,
+    ) {
         let dim = theme::ink(Color32::from_rgb(140, 150, 165));
         let bright = theme::ink(Color32::from_rgb(220, 225, 235));
         let warn = theme::ink(Color32::from_rgb(240, 200, 120));
@@ -3837,14 +3851,51 @@ impl ScopeApp {
                 }
             });
         });
+        // Domains the proxy on this end refuses. Only the end that dialled
+        // has a browser behind it.
+        if let Some(c) = client {
+            egui::CollapsingHeader::new(format!("blocked ({}), {} refused", blocked.len(), c.refused))
+                .id_salt("ppp blocked")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let typed = ui
+                            .add(egui::TextEdit::singleline(entry).hint_text("domain").desired_width(200.0))
+                            .on_hover_text(
+                                "A domain to refuse, with everything inside it: example.com also blocks ads.example.com. The proxy here answers 403 at once, and nothing for that domain goes onto the line. For the things a browser fetches on its own",
+                            );
+                        let entered = typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.small_button("Block").clicked() || entered)
+                            && let Some(domain) = proxy::block::tidy(entry)
+                        {
+                            if !blocked.contains(&domain) {
+                                blocked.push(domain);
+                                blocked.sort();
+                            }
+                            entry.clear();
+                        }
+                    });
+                    let mut freed = None;
+                    for (i, domain) in blocked.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Allow").on_hover_text("Take this domain off the list").clicked() {
+                                freed = Some(i);
+                            }
+                            ui.label(RichText::new(domain).monospace().small().color(bright));
+                        });
+                    }
+                    if let Some(i) = freed {
+                        blocked.remove(i);
+                    }
+                });
+        }
         let Some(c) = client.filter(|c| !c.carried.is_empty()) else { return };
         egui::CollapsingHeader::new(format!("connections ({})", c.carried.len()))
             .id_salt("ppp connections")
             .default_open(true)
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal().show(ui, |ui| {
-                    egui::Grid::new("tcp connections").striped(true).num_columns(8).spacing([10.0, 2.0]).show(ui, |ui| {
-                        for heading in ["for", "to", "state", "rtt", "rto", "resent", "window", "out / in"] {
+                    egui::Grid::new("tcp connections").striped(true).num_columns(9).spacing([10.0, 2.0]).show(ui, |ui| {
+                        for heading in ["", "for", "to", "state", "rtt", "rto", "resent", "window", "out / in"] {
                             ui.label(RichText::new(heading).small().color(dim));
                         }
                         ui.end_row();
@@ -3852,6 +3903,25 @@ impl ScopeApp {
                             let cell = |ui: &mut egui::Ui, text: String, colour: Color32| {
                                 ui.label(RichText::new(text).monospace().small().color(colour));
                             };
+                            // The block is the first cell: the row is wider
+                            // than the window, and its end is out of sight.
+                            match t.host.as_ref().filter(|host| !proxy::block::refuses(host)) {
+                                Some(host) => {
+                                    if ui
+                                        .small_button("Block")
+                                        .on_hover_text(format!("Refuse every request for {host} from now on"))
+                                        .clicked()
+                                        && let Some(domain) = proxy::block::tidy(host)
+                                        && !blocked.contains(&domain)
+                                    {
+                                        blocked.push(domain);
+                                        blocked.sort();
+                                    }
+                                }
+                                None => {
+                                    ui.label("");
+                                }
+                            }
                             cell(ui, t.name.clone(), bright);
                             cell(ui, t.address.clone(), dim);
                             cell(ui, t.state.to_owned(), bright);
@@ -3953,6 +4023,31 @@ impl ScopeApp {
                 .on_hover_text(
                     "V.250 6.4.1: automode enables or disables automatic modulation negotiation, e.g. ITU-T Rec. V.8. With it on, the two modems exchange call menus over V.21 and both enter the same modulation instead of each guessing. Off means the one chosen above and nothing else",
                 );
+                ui.end_row();
+
+                ui.label(RichText::new("echo").monospace().color(dim));
+                ui.horizontal(|ui| {
+                    let (mode, floor) = &mut self.echo_canceller;
+                    let mut on = *mode != 0;
+                    ui.checkbox(&mut on, "cancel this end's echo").on_hover_text(
+                        "AT+ECAN (BinModem's own). V.26 ter, V.32 and V.34 send and receive in one band, and on two wires each end hears itself. Off saves processor time on a slow computer. Use off only on a line with no echo, such as a direct SIP call: with an echo, the call does not connect",
+                    );
+                    *mode = match (on, *mode) {
+                        (false, _) => 0,
+                        (true, 0) => 1,
+                        (true, was) => was,
+                    };
+                    ui.add_enabled_ui(on, |ui| {
+                        let mut rests = *mode == 1;
+                        ui.checkbox(&mut rests, "rest below").on_hover_text(
+                            "AT+ECAN=1,<dB>. After the training, the canceller stops its work if the echo is this far below the far end's signal, and starts again at the next retrain. Without the tick (AT+ECAN=2) the canceller works for the whole call",
+                        );
+                        if on {
+                            *mode = if rests { 1 } else { 2 };
+                        }
+                        ui.add_enabled(rests, egui::DragValue::new(floor).range(10..=90).suffix(" dB"));
+                    });
+                });
                 ui.end_row();
 
                 ui.label(RichText::new("V.8 bis").monospace().color(dim));
@@ -4306,6 +4401,7 @@ impl ScopeApp {
         let mut out = vec!["AT&F".to_owned()];
         out.push(self.modulation.command(Self::CARRIERS[self.carrier].0));
         out.push(format!("AT+A8E=,,,{}", u8::from(self.v8bis)));
+        out.push(format!("AT+ECAN={},{}", self.echo_canceller.0, self.echo_canceller.1));
         // Only for the modes it means anything to: under any other it is
         // put back to the modem's own choice.
         let (baud, code, bits) = if self.single_carrier().is_some() { self.varc_asks } else { (0, 0, 0) };

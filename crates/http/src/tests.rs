@@ -350,3 +350,19 @@ fn a_request_with_a_bare_linefeed_is_still_read() {
     // And what goes out is written properly whatever came in.
     assert!(out.ends_with("\r\n\r\n"), "{out}");
 }
+
+#[test]
+fn a_request_line_says_what_it_asks_for() {
+    assert_eq!(asked_for(b"CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n").as_deref(), Some("example.invalid:443"));
+    assert_eq!(asked_for(b"GET http://example.invalid/ HTTP/1.1\r\n").as_deref(), Some("example.invalid"));
+    assert_eq!(asked_for(b"GET http://example.invalid/a/b.html?c=d HTTP/1.0\r\n").as_deref(), Some("example.invalid/a/b.html?c=d"));
+    let long = format!("GET http://example.invalid/{} HTTP/1.1\r\n", "x".repeat(200));
+    let shown = asked_for(long.as_bytes()).unwrap();
+    assert_eq!(shown.chars().count(), 64);
+    assert!(shown.ends_with("..."));
+    // A TLS record, a SOCKS greeting and half a line are not request lines.
+    assert_eq!(asked_for(&[0x16, 0x03, 0x01, 0x02, 0x00]), None);
+    assert_eq!(asked_for(&[5, 1, 0]), None);
+    assert_eq!(asked_for(b"GET http://example.invalid/"), None);
+    assert_eq!(asked_for(b""), None);
+}

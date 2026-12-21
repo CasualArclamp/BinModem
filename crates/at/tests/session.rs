@@ -790,3 +790,27 @@ fn and_f_restores_the_hold_defaults() {
     assert!(!it.config.moh_disabled);
     assert_eq!(it.config.moh_timeout, 0);
 }
+
+#[test]
+fn plus_ecan_sets_when_the_echo_canceller_works() {
+    let mut it = quiet_dce();
+    assert_eq!(it.config.echo_canceller, (1, 45));
+    let (out, _) = send(&mut it, &format!("AT+ECAN?{CR}"));
+    assert!(out.contains("+ECAN: 1,45"), "{out:?}");
+    let (out, _) = send(&mut it, &format!("AT+ECAN=0{CR}"));
+    assert!(out.contains("OK"), "{out:?}");
+    assert_eq!(it.config.echo_canceller, (0, 45));
+    let (out, _) = send(&mut it, &format!("AT+ECAN=1,30{CR}"));
+    assert!(out.contains("OK"), "{out:?}");
+    assert_eq!(it.config.echo_canceller, (1, 30));
+    let (out, _) = send(&mut it, &format!("AT+ECAN=,60{CR}"));
+    assert!(out.contains("OK"), "{out:?}");
+    assert_eq!(it.config.echo_canceller, (1, 60));
+    let (out, _) = send(&mut it, &format!("AT+ECAN=?{CR}"));
+    assert!(out.contains("+ECAN: (0-2),(10-90)"), "{out:?}");
+    for wrong in ["AT+ECAN=3", "AT+ECAN=1,5", "AT+ECAN=1,x"] {
+        let (out, _) = send(&mut it, &format!("{wrong}{CR}"));
+        assert!(out.contains("ERROR"), "{wrong}: {out:?}");
+    }
+    assert_eq!(it.config.echo_canceller, (1, 60));
+}

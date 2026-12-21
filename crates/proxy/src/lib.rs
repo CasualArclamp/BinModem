@@ -28,6 +28,7 @@
 //! lookups. Nothing is installed, routed or configured on the dialling
 //! machine beyond a browser's proxy setting.
 
+pub mod block;
 pub mod client;
 pub mod gateway;
 pub mod policy;
@@ -92,6 +93,8 @@ impl Route {
 pub struct Carried {
     /// What it is for: a host and port, or the far end's proxy.
     pub name: String,
+    /// The host it asked for, when that is known: what a block would name.
+    pub host: Option<String>,
     /// The address and port it went to.
     pub address: String,
     pub state: &'static str,
@@ -134,6 +137,8 @@ pub struct View {
     pub mss: (u16, u16),
     /// Whether anything at all has been answered over the link.
     pub answered: bool,
+    /// Requests refused here because their domain is blocked.
+    pub refused: u64,
 }
 
 #[cfg(test)]

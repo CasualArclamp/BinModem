@@ -73,6 +73,10 @@ struct Relayed {
     /// Whether the connection across the link has been answered.
     established: bool,
     said: bool,
+    /// The address the browser asked for last, from its request line, and
+    /// whether that was a CONNECT: what follows a CONNECT is not HTTP.
+    asks: Option<String>,
+    tunnel: bool,
     sent: u64,
     received: u64,
 }
@@ -88,7 +92,14 @@ pub struct Client {
     decided: Decided,
     /// Browser connections that arrived before the route was known.
     held: Vec<(TcpStream, SocketAddr)>,
+    /// Browser connections whose first request is not read yet, and the
+    /// milliseconds each has waited. Used only while domains are blocked.
+    fresh: Vec<(TcpStream, SocketAddr, u32)>,
+    refused: u64,
     relays: HashMap<Handle, Relayed>,
+    /// What each relay that is over asked for, while its connection across
+    /// the link still closes: the panel shows the connection until then.
+    closed: HashMap<Handle, String>,
     gateways: Vec<Gateway>,
     resolver: Resolver,
     log: Vec<String>,
@@ -124,7 +135,10 @@ impl Client {
             asked: route,
             decided,
             held: Vec::new(),
+            fresh: Vec::new(),
+            refused: 0,
             relays: HashMap::new(),
+            closed: HashMap::new(),
             gateways: Vec::new(),
             resolver: Resolver::new(),
             log: Vec::new(),
@@ -219,9 +233,22 @@ impl Client {
 
     /// Everything the panel shows.
     pub fn view(&self) -> View {
+        let mut hosts: HashMap<Handle, String> = HashMap::new();
+        for (handle, asked) in self.relays.iter().filter_map(|(h, r)| Some((h, r.asks.as_ref()?))).chain(&self.closed) {
+            hosts.insert(*handle, crate::block::host_of(asked).to_owned());
+        }
+        for gateway in &self.gateways {
+            if let Some(handle) = gateway.upstream() {
+                hosts.insert(handle, crate::block::host_of(gateway.going_to()).to_owned());
+            }
+        }
         let mut named: HashMap<Handle, (String, u64, u64)> = HashMap::new();
         for (handle, relay) in &self.relays {
-            named.insert(*handle, (format!("far proxy, for {}", relay.from), relay.sent, relay.received));
+            let name = match &relay.asks {
+                Some(asks) => asks.clone(),
+                None => format!("far proxy, for {}", relay.from),
+            };
+            named.insert(*handle, (name, relay.sent, relay.received));
         }
         for gateway in &self.gateways {
             if let Some(handle) = gateway.upstream() {
@@ -235,13 +262,19 @@ impl Client {
                 let status = c.status();
                 let (name, sent, received) = named.get(&handle).cloned().unwrap_or_else(|| {
                     let probe = matches!(self.decided, Decided::Asking(Some(h), _) if h == handle);
-                    (if probe { "asking the far end".to_owned() } else { "closing".to_owned() }, 0, 0)
+                    let name = match self.closed.get(&handle) {
+                        _ if probe => "asking the far end".to_owned(),
+                        Some(asked) => format!("closing: {asked}"),
+                        None => "closing".to_owned(),
+                    };
+                    (name, 0, 0)
                 });
                 let [a, b, cc, d] = c.remote.address;
                 (
                     handle,
                     Carried {
                         name,
+                        host: hosts.get(&handle).filter(|h| !h.is_empty()).cloned(),
                         address: format!("{a}.{b}.{cc}.{d}:{}", c.remote.port),
                         state: status.state.name(),
                         srtt_ms: status.srtt_ms,
@@ -270,6 +303,7 @@ impl Client {
             from_browsers: self.from_browsers,
             mss: self.stack.sizes(),
             answered: self.answered,
+            refused: self.refused,
         }
     }
 
@@ -278,6 +312,7 @@ impl Client {
     pub fn tick(&mut self, ms: u32) {
         self.stack.tick(ms);
         self.accept();
+        self.screen(ms);
 
         for event in self.stack.take_events() {
             if let Decided::Asking(Some(probe), _) = self.decided
@@ -300,6 +335,10 @@ impl Client {
         let handles: Vec<Handle> = self.relays.keys().copied().collect();
         for handle in handles {
             self.carry(handle);
+        }
+        if !self.closed.is_empty() {
+            let open: std::collections::HashSet<Handle> = self.stack.connections().map(|(handle, _)| handle).collect();
+            self.closed.retain(|handle, _| open.contains(handle));
         }
         for gateway in &mut self.gateways {
             let (sent, received) = (gateway.sent, gateway.received);
@@ -388,8 +427,57 @@ impl Client {
         }
     }
 
-    /// One browser connection, sent the way the route goes.
+    /// One browser connection. With domains blocked, its first request is
+    /// read before anything is opened for it: a refused request then costs
+    /// the line nothing.
     fn take(&mut self, socket: TcpStream, from: SocketAddr) {
+        if crate::block::any() {
+            self.fresh.push((socket, from, 0));
+        } else {
+            self.route(socket, from);
+        }
+    }
+
+    /// Look at the first request of each new connection without taking it
+    /// off the socket, and refuse the blocked ones.
+    fn screen(&mut self, ms: u32) {
+        /// How long a browser has to say what it wants. One that says
+        /// nothing goes on its way: the request is checked again when it
+        /// comes.
+        const WAIT_MS: u32 = 250;
+        for (mut socket, from, waited) in std::mem::take(&mut self.fresh) {
+            let mut start = [0u8; 2048];
+            match socket.peek(&mut start) {
+                Ok(0) => {}
+                Ok(n) => match http::asked_for(&start[..n]) {
+                    Some(asked) if crate::block::refuses(crate::block::host_of(&asked)) => {
+                        self.refuse(&mut socket, from, &asked);
+                    }
+                    // Half a request line: the rest is on its way.
+                    None if http::speaks_http(start[0]) && !start[..n].contains(&b'\n') && n < start.len() && waited < WAIT_MS => {
+                        self.fresh.push((socket, from, waited.saturating_add(ms)));
+                    }
+                    _ => self.route(socket, from),
+                },
+                Err(e) if e.kind() == ErrorKind::WouldBlock && waited < WAIT_MS => {
+                    self.fresh.push((socket, from, waited.saturating_add(ms)));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.route(socket, from),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Tell a browser that its request is blocked.
+    fn refuse(&mut self, socket: &mut TcpStream, from: SocketAddr, asked: &str) {
+        self.refused += 1;
+        self.log.push(format!("proxy: {from} asks for {asked}, which is blocked"));
+        let _ = socket.write_all(crate::block::REFUSAL);
+        let _ = socket.shutdown(std::net::Shutdown::Write);
+    }
+
+    /// One browser connection, sent the way the route goes.
+    fn route(&mut self, socket: TcpStream, from: SocketAddr) {
         if self.decided == Decided::Direct {
             self.gateways.push(Gateway::new(socket, from));
             return;
@@ -401,6 +489,7 @@ impl Client {
             return;
         };
         self.log.push(format!("proxy: {from} wants the far end"));
+        self.closed.remove(&handle);
         self.relays.insert(
             handle,
             Relayed {
@@ -412,6 +501,8 @@ impl Client {
                 told_socket: false,
                 established: false,
                 said: false,
+                asks: None,
+                tunnel: false,
                 sent: 0,
                 received: 0,
             },
@@ -435,6 +526,9 @@ impl Client {
                     return;
                 }
                 if let Some(relay) = self.relays.remove(&handle) {
+                    if let Some(asked) = relay.asks.clone() {
+                        self.closed.insert(handle, asked);
+                    }
                     self.log.push(if relay.established {
                         format!("proxy: a connection was {why}")
                     } else {
@@ -503,6 +597,7 @@ impl Client {
             match relay.socket.read(&mut buffer) {
                 Ok(0) => relay.socket_finished = true,
                 Ok(n) => {
+                    let mut blocked = false;
                     if !relay.said {
                         relay.said = true;
                         if !http::speaks_http(buffer[0]) {
@@ -513,7 +608,30 @@ impl Client {
                             ));
                         }
                     }
-                    relay.to_link.extend_from_slice(&buffer[..n]);
+                    // A connection that stays open carries one request
+                    // after another. A tunnel carries no more request lines.
+                    if !relay.tunnel
+                        && let Some(asks) = http::asked_for(&buffer[..n])
+                    {
+                        relay.tunnel = buffer.starts_with(b"CONNECT ");
+                        // A later request on a connection that stayed open,
+                        // or a domain blocked after the connection opened.
+                        blocked = crate::block::refuses(crate::block::host_of(&asks));
+                        if blocked {
+                            self.log.push(format!("proxy: {} asks for {asks}, which is blocked", relay.from));
+                        } else if relay.asks.as_ref() != Some(&asks) {
+                            self.log.push(format!("proxy: {} asks for {asks}", relay.from));
+                        }
+                        relay.asks = Some(asks);
+                    }
+                    if blocked {
+                        self.refused += 1;
+                        relay.to_socket.clear();
+                        let _ = relay.socket.write_all(crate::block::REFUSAL);
+                        gone = true;
+                    } else {
+                        relay.to_link.extend_from_slice(&buffer[..n]);
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(_) => gone = true,
@@ -546,8 +664,11 @@ impl Client {
         // Both halves are over and nothing is owed either way. Dropping the
         // relay closes what is left of the socket, so it happens last of all.
         let over = forgotten || (finished && far_finished && !still_waiting);
-        if gone || (over && !owed_to_socket) {
-            self.relays.remove(&handle);
+        if (gone || (over && !owed_to_socket))
+            && let Some(relay) = self.relays.remove(&handle)
+            && let Some(asked) = relay.asks
+        {
+            self.closed.insert(handle, asked);
         }
     }
 }
@@ -605,5 +726,45 @@ mod tests {
         assert!(client.direct());
         assert_eq!(client.view().asked, Route::Direct);
         assert!(client.view().carried.is_empty());
+    }
+
+    /// The panel names what a relayed connection asked for.
+    #[test]
+    fn a_relay_is_named_after_what_the_browser_asks_for() {
+        let mut client = Client::routed("127.0.0.1:0", [10, 0, 0, 2], [10, 0, 0, 1], 7, Route::FarEnd).expect("listen");
+        let mut browser = TcpStream::connect(client.bound()).expect("connect");
+        let _ = browser.write_all(b"CONNECT example.invalid:443 HTTP/1.1\r\n\r\n");
+        ticks(&mut client, 60);
+        let view = client.view();
+        assert_eq!(view.carried.len(), 1, "{view:?}");
+        assert_eq!(view.carried[0].name, "example.invalid:443");
+        assert_eq!(view.carried[0].host.as_deref(), Some("example.invalid"));
+        assert_eq!(view.carried[0].address, "10.0.0.1:1080");
+    }
+
+    /// A request for a blocked domain is answered here, and nothing is
+    /// opened over the link for it.
+    #[test]
+    fn a_blocked_domain_is_refused_before_the_link() {
+        use std::io::Read;
+        crate::block::set(&["Blocked.invalid".to_owned()]);
+        let mut client = Client::routed("127.0.0.1:0", [10, 0, 0, 2], [10, 0, 0, 1], 7, Route::FarEnd).expect("listen");
+        let mut browser = TcpStream::connect(client.bound()).expect("connect");
+        let _ = browser.write_all(b"CONNECT ads.blocked.invalid:443 HTTP/1.1\r\n\r\n");
+        let mut sent = 0;
+        for _ in 0..60 {
+            client.tick(10);
+            sent += client.take_outgoing().len();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = client.view();
+        assert_eq!(view.refused, 1, "{view:?}");
+        assert!(view.carried.is_empty(), "{view:?}");
+        assert_eq!(sent, 0, "nothing went onto the link");
+        let _ = browser.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut answer = Vec::new();
+        let _ = browser.read_to_end(&mut answer);
+        assert!(answer.starts_with(b"HTTP/1.1 403 "), "{:?}", String::from_utf8_lossy(&answer));
+        assert!(client.take_log().iter().any(|l| l.contains("ads.blocked.invalid:443, which is blocked")));
     }
 }

@@ -373,6 +373,10 @@ pub struct Config {
     /// 1 V.42bis and V.44 as `+DS` and `+DS44` allow them, 2 those and the
     /// long-history compressor of its own as well.
     pub varc_z: u8,
+    /// +ECAN — when the echo canceller works, and its floor in decibels.
+    /// 0 is never, 1 is while the echo is less than the floor below the far
+    /// end's signal, 2 is always. Not V.250's.
+    pub echo_canceller: (u8, u8),
     /// +PMH — V.92 modem-on-hold (V.250 6.8.2): note the sense, 0 enables
     /// and 1 disables. Held here as whether it is disabled.
     pub moh_disabled: bool,
@@ -399,6 +403,7 @@ impl Default for Config {
             varc: (0, 0, 0),
             varc_bis: (0, false),
             varc_z: 2,
+            echo_canceller: (1, 45),
             // V.250 6.8.2 gives 0, enabled, as the default.
             moh_disabled: false,
             // 6.8.3 gives none. A refusal is the answer that changes nothing
@@ -1281,6 +1286,37 @@ impl Interpreter {
         }
     }
 
+    /// `+ECAN=<mode>[,<floor>]`: this modem's own. The echo canceller is
+    /// the most expensive part of a V.32 or V.34 receiver, and on a line with
+    /// no echo it does nothing. Mode 0 switches it off, mode 2 keeps it on,
+    /// and mode 1 lets it rest when its echo estimate is `<floor>` decibels
+    /// or more below the far end's signal.
+    fn echo_canceller_select(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
+        match op {
+            ExtOp::Read | ExtOp::Execute => {
+                let (mode, floor) = self.config.echo_canceller;
+                self.fmt.info(&format!("+ECAN: {mode},{floor}"), &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ExtOp::Test => {
+                self.fmt.info("+ECAN: (0-2),(10-90)", &self.regs, &mut self.out);
+                Ok(None)
+            }
+            ExtOp::Set(value) => {
+                let (was_mode, was_floor) = self.config.echo_canceller;
+                let mut fields = value.split(',').map(str::trim);
+                let mut field = |was: u8, range: std::ops::RangeInclusive<u8>| match fields.next() {
+                    None | Some("") => Ok(was),
+                    Some(v) => v.parse::<u8>().ok().filter(|n| range.contains(n)).ok_or(ResultCode::Error),
+                };
+                let mode = field(was_mode, 0..=2)?;
+                let floor = field(was_floor, 10..=90)?;
+                self.config.echo_canceller = (mode, floor);
+                Ok(None)
+            }
+        }
+    }
+
     fn varc_z_select(&mut self, op: &ExtOp) -> Result<Option<Action>, ResultCode> {
         match op {
             ExtOp::Read | ExtOp::Execute => {
@@ -1409,6 +1445,7 @@ impl Interpreter {
             "VARC" => return self.varc_select(op),
             "VARCBIS" => return self.varc_bis_select(op),
             "VARCZ" => return self.varc_z_select(op),
+            "ECAN" => return self.echo_canceller_select(op),
             "MNP" => return self.mnp_select(op),
             "A8E" => return self.v8_controls(op),
             "PMH" | "PMHT" | "PMHR" | "PMHF" => return self.modem_on_hold(name, op),
