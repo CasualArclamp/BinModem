@@ -12,15 +12,27 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.7.0
+## What's new in 6.8.0
 
-Version 6.7.0 makes the V.92 start-up with PCM upstream safer at the DIL.
+Version 6.8.0 corrects V.27 ter fax with other fax modems. It also adds an echo canceller setting and a domain block.
 
-### A wrong sample before the DIL
+### V.27 ter fax at 4800 and 2400 bit/s
 
-- The caller side reads a short marker (Jp') that tells where the DIL starts.
-- Before this change, one wrong sample near the marker lost the DIL. The start-up then stopped, and the call started again or ended.
-- The modem now keeps the frame position from an earlier Jp. It accepts the marker when some of its bits are wrong.
-- A dead line is not read as the marker.
+- V.27 ter pages failed in both directions with modems that obey the Recommendation. The training passed, and then the page was bad.
+- The scrambler had no guard against repeating patterns. The transmitter and the receiver now have it.
+- Pages are now correct in both directions against D-Modem, which has its own V.27 ter. The receive test used a recording of the D-Modem signal.
+- **Update both ends.** A V.27 ter fax between 6.8.0 and an older BinModem fails at the page. V.17, V.29 and V.34 faxes do not change.
 
-The change has a test with one wrong sample at four positions before the marker. Three local V.92 calls connect with it. It is not tested on a line of a provider.
+Thank you to George P, who found this fault and its cause ([issue 185](https://github.com/CasualArclamp/BinModem/issues/185)). It is not tested with a hardware fax machine.
+
+### Echo canceller setting
+
+- `AT+ECAN=<mode>[,<floor>]` sets when the echo canceller of V.26 ter, V.32 and V.34 works. Mode 0 is off, and mode 2 is always on.
+- In mode 1, the default, the canceller rests after the training when the echo is very small. A retrain starts it again.
+- The Advanced window has the same settings in the "echo" row.
+
+### PPP window
+
+- A relayed connection shows the address that the browser asked for.
+- "Block" on a row refuses that domain and every name inside it. The list of blocked domains is kept between runs.
+- The data line shows the rates in kbit/s, in and out.
