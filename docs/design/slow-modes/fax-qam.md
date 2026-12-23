@@ -39,8 +39,8 @@ and 2400 bit/s as dibits on four phases at 1200 baud, carrier 1800 Hz
   carrier then 22.5 ms of nothing (`v27ter.rs:229-232`, `v27ter.rs:329-331`),
   the middle of Table 3's 185–200 ms and 20–25 ms.
 * Scrambler `1 + x^-6 + x^-7` (`v27ter.rs:157-203`) with the Appendix I training
-  seed 0011110 (`v27ter.rs:145`); the guards clause 9 asks for are deliberately
-  absent (`v27ter.rs:147-156`).
+  seed 0011110 (`v27ter.rs:145`), with the guard of clause 9 (Figures I-1 and
+  I-2) since issue 185.
 * Tables 1 and 2 forwards and backwards (`v27ter.rs:125-137`).
 * `Transmitter` (`v27ter.rs:261-546`), `Receiver` (`v27ter.rs:624-973`).
 * 15 unit tests; the turn-on lengths, Table 4's segment 4 and 5 patterns and the
@@ -515,14 +515,12 @@ not been noticed.
 * `restart()` does not reset `phase` or `frequency` in either receiver
   (`v27ter.rs:755-760`, `v29.rs:730-735`). A burst too short to reach the
   acquisition window inherits the last one's carrier.
-* The scrambler guards of clause 9/V.27 ter are omitted (`v27ter.rs:147-156`).
-  The worst real input is error correction mode's synchronisation fill, 200 ms
-  of HDLC flags at the high speed (`crates/fax/src/ecm.rs:38-40,143-144`;
-  240 flags at 9600, 120 at 4800). Measured: 240 flags through the scrambler come
-  out with a period of 8 × 127 = 1016 bits, the page behind them reads back
-  intact, and the residual error does not move (0.057 of a gap with no flags,
-  0.060 with 240). Worth recording as a spec deviation, not worth fixing on the
-  evidence here.
+* The scrambler guard of clause 9/V.27 ter was omitted until issue 185. The
+  first analysis here was wrong: it tested only BinModem against BinModem.
+  The guard changes the line signal, so both ends must have it. The turn-on
+  sequence and the training check have no run longer than 26 matches, and the
+  guard operates after 33. Thus a call with another modem trained correctly,
+  and then the page was bad.
 
 ---
 

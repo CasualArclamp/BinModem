@@ -153,20 +153,31 @@ const TURN_DIBIT: [u8; 4] = [0b00, 0b01, 0b11, 0b10];
 /// pseudo-random sequence Table 4 prints, at both ends and at both lengths.
 const TRAINING_SEED: [bool; 7] = [false, true, true, true, true, false, false];
 
-/// The self-synchronizing scrambler of clause 9: `1 + x^-6 + x^-7`.
+/// Matches in a row on the line before the scrambler's guard inverts a bit.
 ///
-/// The recommendation asks for guards against repeating patterns of 1, 2, 3,
-/// 4, 6, 8, 9 and 12 bits on top of this. They are left out. They exist to
-/// stop a pathological input putting a repeating pattern on the line, and
-/// nothing a fax sends is pathological: the training is fixed, the training
-/// check is zeros through a divider, which is a maximal-length sequence, and
-/// the page is compressed. The far end's descrambler is multiplicative and
-/// recovers from any state within seven bits, so leaving them out cannot
-/// desynchronize anybody.
+/// Figure I-2 counts 32 through a divider that does not see the first of a
+/// run (its note 3), which makes 33.
+const GUARD_RUN: u8 = 33;
+
+/// The self-synchronizing scrambler of clause 9: `1 + x^-6 + x^-7`, with its
+/// guard against repeating patterns of 1, 2, 3, 4, 6, 8, 9 and 12 bits.
+///
+/// The guard is Figures I-1 and I-2. Each bit on the line is compared with
+/// the ones 8, 9 and 12 places before it. A run goes on for as long as any of
+/// the three is the same, and after 33 in a row the next bit is inverted. That
+/// bit is not itself counted.
+///
+/// Both ends have to have it. Neither the turn-on sequence nor a training
+/// check reaches a run of 33, so a modem without the guard trains with one
+/// that has it and then loses the page. Both ends count what is on the line,
+/// so a receiver agrees with the transmitter from the first bit that ends a
+/// run, and segment 5 has several.
 #[derive(Debug, Clone, Default)]
 pub struct Scrambler {
-    /// The last seven bits through the register, most recent in bit 0.
-    history: u8,
+    /// The last twelve bits on the line, most recent in bit 0.
+    history: u16,
+    /// How many bits in a row have matched one of the three before them.
+    run: u8,
 }
 
 impl Scrambler {
@@ -178,36 +189,49 @@ impl Scrambler {
     pub fn seeded() -> Self {
         let mut me = Self::default();
         for &bit in &TRAINING_SEED {
-            me.push(bit);
+            me.shift(bit);
         }
         me
     }
 
-    fn taps(&self) -> bool {
-        // x^-6 and x^-7 are the sixth and seventh most recent bits.
-        (self.history >> 5) & 1 != (self.history >> 6) & 1
+    /// The bit `places` before the one about to go through.
+    fn before(&self, places: u32) -> bool {
+        (self.history >> (places - 1)) & 1 != 0
     }
 
+    /// What the next bit is added to: the polynomial's two taps, and the
+    /// guard's inversion when one is due.
+    fn key(&self) -> bool {
+        self.before(6) ^ self.before(7) ^ (self.run == GUARD_RUN)
+    }
+
+    fn shift(&mut self, bit: bool) {
+        self.history = ((self.history << 1) | u16::from(bit)) & 0xfff;
+    }
+
+    /// Take a bit that is on the line into the register and the guard.
     fn push(&mut self, bit: bool) {
-        self.history = ((self.history << 1) | u8::from(bit)) & 0x7f;
+        let matches = [8, 9, 12].iter().any(|&places| self.before(places) == bit);
+        self.run = if matches && self.run < GUARD_RUN { self.run + 1 } else { 0 };
+        self.shift(bit);
     }
 
     /// Divide by the generating polynomial: the register holds what went out.
     pub fn scramble(&mut self, bit: bool) -> bool {
-        let out = bit ^ self.taps();
+        let out = bit ^ self.key();
         self.push(out);
         out
     }
 
     /// Multiply by it again: the register holds what came in.
     pub fn descramble(&mut self, bit: bool) -> bool {
-        let out = bit ^ self.taps();
+        let out = bit ^ self.key();
         self.push(bit);
         out
     }
 
     pub fn reset(&mut self) {
-        self.history = 0;
+        *self = Self::default();
     }
 }
 
@@ -756,6 +780,78 @@ mod tests {
             input[7..],
             "it should agree once the register has filled"
         );
+    }
+
+    /// The run after every bit, worked out from the line alone and not by the
+    /// scrambler's own count.
+    fn runs(line: &[bool]) -> Vec<usize> {
+        let mut run = 0;
+        (12..line.len())
+            .map(|i| {
+                let same = [8, 9, 12].iter().any(|&back| line[i] == line[i - back]);
+                run = if same { run + 1 } else { 0 };
+                run
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_guard_inverts_the_bit_after_thirty_three_matches() {
+        // An empty register and an input of zeros: without the guard this is
+        // zeros for ever.
+        let mut s = Scrambler::new();
+        let line: Vec<bool> = (0..40).map(|_| s.scramble(false)).collect();
+        assert_eq!(line.iter().position(|&b| b), Some(33), "Figure I-1 inverts the 34th bit");
+        // The inverted bit then goes round the register: six and seven later.
+        let ones: Vec<usize> = (0..40).filter(|&i| line[i]).collect();
+        assert_eq!(ones, [33, 39]);
+    }
+
+    #[test]
+    fn a_descrambler_with_no_guard_loses_the_bits_the_guard_inverted() {
+        let mut tx = Scrambler::new();
+        let line: Vec<bool> = (0..34).map(|_| tx.scramble(false)).collect();
+        let mut rx = Scrambler::new();
+        assert!(line.iter().all(|&b| !rx.descramble(b)), "the guard at this end puts it right");
+        let plain = line[33] ^ line[27] ^ line[26];
+        assert!(plain, "and the polynomial alone reads a one that nobody sent");
+    }
+
+    #[test]
+    fn the_turn_on_and_a_training_check_never_reach_the_guard() {
+        // Which is why a modem with no guard trains with one that has it.
+        for rate in [Rate::R4800, Rate::R2400] {
+            for training in [Training::Short, Training::Long] {
+                let turn_on = training.conditioning() as usize * 3 + SCRAMBLED_ONES as usize * rate.bits();
+                let mut s = Scrambler::seeded();
+                let mut line: Vec<bool> = (0..turn_on).map(|_| s.scramble(true)).collect();
+                line.extend((0..rate.bits_per_second() * 3 / 2).map(|_| s.scramble(false)));
+                let longest = runs(&line).into_iter().max().unwrap();
+                assert!(longest < 33, "{rate:?} {training:?}: a run of {longest}");
+            }
+        }
+    }
+
+    #[test]
+    fn segment_5_alone_brings_a_receivers_guard_into_step() {
+        // The receiver reads segment 4 as data, which it is not, so its count
+        // is whatever that left. The eight symbols of segment 5 put it right.
+        for rate in [Rate::R4800, Rate::R2400] {
+            let mut tx = Scrambler::seeded();
+            for _ in 0..Training::Long.conditioning() * 3 {
+                tx.scramble(true);
+            }
+            for run in 0..=GUARD_RUN {
+                for history in [0, 0xfff, 0xa5a] {
+                    let mut tx = tx.clone();
+                    let mut rx = Scrambler { history, run };
+                    for _ in 0..SCRAMBLED_ONES as usize * rate.bits() {
+                        rx.descramble(tx.scramble(true));
+                    }
+                    assert_eq!((rx.history, rx.run), (tx.history, tx.run), "{rate:?}");
+                }
+            }
+        }
     }
 
     #[test]
