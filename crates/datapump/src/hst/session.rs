@@ -18,7 +18,8 @@
 //!
 //! What is this implementation's own: when to ask (a backlog over a
 //! threshold, with a minimum time between handovers), starting the forward
-//! channel at 7200 before the rates are agreed, and a watchdog that settles
+//! channel at 7200 before the rates are agreed, how long the holder keeps the
+//! forward channel while it has data of its own, and a watchdog that settles
 //! the ends back into opposite roles if a handover is half lost.
 
 use std::collections::VecDeque;
@@ -127,6 +128,17 @@ const BACK_DRAIN_MS: u32 = 250;
 /// starting the forward training, so the far end is off the forward channel
 /// and listening before segment 1 begins: the far end's drain, and margin.
 const TAKE_DELAY_MS: u32 = 400;
+/// How long this end keeps the forward channel, from the end of its training,
+/// while it has data for it and the far end asks for it. A handover takes
+/// nearly 2 s, so shorter turns carry little (issue 189).
+const KEEP_MS: u32 = 4000;
+/// How long a request for the forward channel holds back this end's data: the
+/// back channel stops as soon as the request is acknowledged, in the middle of
+/// a frame if need be.
+const TURN_WAIT_MS: u32 = 3000;
+/// How long a rate the far end did not train at, though asked to, is not asked
+/// for again.
+const CEILING_MS: u32 = 60_000;
 /// Bits kept queued in a transmitter.
 const QUEUE_BITS: usize = 64;
 
@@ -187,6 +199,13 @@ pub struct Session {
     /// The retraining asked for that this end listens for already, though
     /// the far end has not acknowledged it.
     followed: Option<u8>,
+    /// Since this end's forward training ended, and since it asked for the
+    /// forward channel.
+    kept_ms: u32,
+    turn_ms: u32,
+    /// The fastest rate the far end has shown it will train at, below one
+    /// asked for, and how much longer that is believed.
+    ceiling: Option<(Rate, u32)>,
 }
 
 fn rate_mask(rates: &[Rate]) -> u8 {
@@ -240,6 +259,9 @@ impl Session {
             in_data_ms: 0,
             asked_ms: 0,
             followed: None,
+            kept_ms: 0,
+            turn_ms: 0,
+            ceiling: None,
         };
         let first = if side == Side::Answerer { Holding::Forward } else { Holding::Back };
         s.take(first);
@@ -379,6 +401,11 @@ impl Session {
         self.holding = which;
         // USR's short data frames go on the back channel (see `ec::mnp`).
         self.link.set_short_frames(which == Holding::Back);
+        // The back channel stops in the middle of a frame, and one lost
+        // frame has the far end refuse all that follow it. The forward
+        // channel has room to send them all again.
+        self.link.channel_changed(which == Holding::Forward);
+        self.kept_ms = 0;
         self.enc = Encoder::new(Fcs::Bits16);
         self.dec = Decoder::new(Fcs::Bits16);
         match which {
@@ -394,7 +421,7 @@ impl Session {
                 self.ftx.abort();
                 self.btx.start(self.back);
                 if self.link.is_connected() {
-                    self.frx.set_rate(self.rate);
+                    self.frx.expect(self.rate);
                 } else {
                     self.frx.open();
                 }
@@ -417,7 +444,7 @@ impl Session {
             }
             Holding::Back => {
                 self.dec = Decoder::new(Fcs::Bits16);
-                self.frx.set_rate(rate);
+                self.frx.expect(rate);
             }
         }
     }
@@ -427,6 +454,13 @@ impl Session {
             Holding::Forward => self.ftx.trained(),
             Holding::Back => self.btx.trained(),
         }
+    }
+
+    /// Whether this end has just asked for the forward channel.
+    fn awaiting_turn(&self) -> bool {
+        self.holding == Holding::Back
+            && self.turn_ms < TURN_WAIT_MS
+            && self.link.attention_pending().is_some_and(|code| code & 0xF0 == 0x10)
     }
 
     fn queued_bits(&self) -> usize {
@@ -441,7 +475,12 @@ impl Session {
             return;
         }
         if self.enc.is_empty() {
-            if self.pending == Pending::None {
+            if self.pending == Pending::None && self.awaiting_turn() {
+                match self.link.poll_control() {
+                    Some(f) => self.enc.frame(&f),
+                    None => self.enc.idle(1),
+                }
+            } else if self.pending == Pending::None {
                 match self.link.poll_transmit() {
                     Some(f) => self.enc.frame(&f),
                     None => self.enc.idle(1),
@@ -491,8 +530,14 @@ impl Session {
                     rx.take_bits();
                 }
                 if self.frx.in_data() {
-                    // The far end chose the opening rate.
-                    self.rate = self.frx.rate();
+                    // The far end chose the opening rate, and may train at
+                    // a slower rate than it was asked for.
+                    let rate = self.frx.rate();
+                    if rate != self.rate && self.link.is_connected() {
+                        self.ceiling = (rate.bits() < self.rate.bits()).then_some((rate, CEILING_MS));
+                        self.events.push_back(Event::Rate(rate));
+                    }
+                    self.rate = rate;
                     for bit in bits {
                         if let Some(Ok(frame)) = self.dec.feed(bit) {
                             self.link.receive(&frame);
@@ -510,6 +555,12 @@ impl Session {
 
     fn tick(&mut self, ms: u32) {
         self.link.tick(ms);
+        self.turn_ms = self.turn_ms.saturating_add(ms);
+        self.ceiling = self.ceiling.and_then(|(rate, left)| (left > ms).then(|| (rate, left - ms)));
+        if self.holding == Holding::Forward && self.ftx.trained() {
+            self.kept_ms = self.kept_ms.saturating_add(ms);
+        }
+        self.link.keep_turn(self.holding == Holding::Forward && self.kept_ms < KEEP_MS && self.link.backlog() > 0);
         self.since_switch_ms = self.since_switch_ms.saturating_add(ms);
         while let Some(e) = self.link.poll_event() {
             self.on_link(e);
@@ -572,6 +623,7 @@ impl Session {
             && self.since_switch_ms >= self.cfg.min_hold_ms
             && self.link.backlog() > self.cfg.turnaround_backlog
         {
+            self.turn_ms = 0;
             self.link.attention(0x10 | rate_code(self.rate));
         }
         self.fallback(ms);
@@ -665,7 +717,8 @@ impl Session {
             ladder[..here].iter().rev().copied().find(|&r| allowed(r) && working_snr(r) - 1.0 <= snr).or_else(|| ladder.first().copied())
         } else {
             // Up one step, when the line has room for it.
-            ladder.get(here + 1).copied().filter(|&r| allowed(r) && snr > working_snr(r) + 1.0)
+            let known = |r: Rate| self.ceiling.is_none_or(|(most, _)| r.bits() <= most.bits());
+            ladder.get(here + 1).copied().filter(|&r| allowed(r) && known(r) && snr > working_snr(r) + 1.0)
         };
         if let Some(rate) = target
             && rate != self.rate {

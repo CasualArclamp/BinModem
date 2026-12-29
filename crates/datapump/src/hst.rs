@@ -78,6 +78,10 @@ pub fn rate_from_code(code: u8) -> Option<Rate> {
 /// libv90modem at 9600 (issue 189).
 pub const OPENING_RATES: &[Rate] = &[Rate::R7200, Rate::R9600];
 
+/// Every rate a later training may be at. A far end need not train at the
+/// rate it is asked for: libv90modem trains at its own limit (issue 189).
+pub const RATES: &[Rate] = &[Rate::R7200, Rate::R9600, Rate::R12000, Rate::R14400, Rate::R16800];
+
 /// Corner of the guard filter that keeps the forward channel out of the back
 /// channel's band, in both directions: on the forward transmitter's output,
 /// so the far back-channel receiver is not swamped by our echo, and in front
@@ -179,6 +183,13 @@ impl ForwardRx {
     pub fn set_rate(&mut self, rate: Rate) {
         self.rx.set_rate(rate);
         self.restart();
+    }
+
+    /// Listen for a new training, most likely at `rate`. [`Self::rate`] is
+    /// the rate it was at once data comes.
+    pub fn expect(&mut self, rate: Rate) {
+        self.set_rate(rate);
+        self.rx.find_rate(RATES);
     }
 
     pub fn rate(&self) -> Rate {

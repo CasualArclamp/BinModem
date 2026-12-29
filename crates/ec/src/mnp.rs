@@ -160,6 +160,10 @@ pub mod usr {
     /// The low nibble of a short data frame is 8 plus its length.
     pub const SHORT: u8 = 8;
     pub const SHORT_MAX: usize = 3;
+    /// The most data a frame carries on the back channel, where 64 octets
+    /// would hold up the acknowledgements behind them for 1.3 s (issue 189).
+    /// This implementation's own; a Courier's longest there is 57.
+    pub const BACK_MAX: usize = 24;
 }
 
 /// Which header layout frames use.
@@ -539,8 +543,13 @@ pub struct Link {
     /// The last frame in was an LR: an originator whose confirmation was lost
     /// answers it, and a framing layer sends that answer as it sent the first.
     heard_lr: bool,
-    /// USR: send data of three octets or fewer as short frames.
+    /// USR: this end sends on the back channel, and so sends data of three
+    /// octets or fewer as short frames.
     short_frames: bool,
+    /// Whether a request for the forward channel is kept waiting, and the one
+    /// that waits.
+    keep_turn: bool,
+    turn_asked: Option<(u8, u8)>,
     /// USR: data came out of order, so ask for it again with an `03`; and
     /// how long until another may go (the firmware's timer [3DE]).
     again_due: bool,
@@ -591,6 +600,8 @@ impl Link {
             fast_retransmit: None,
             heard_lr: false,
             short_frames: false,
+            keep_turn: false,
+            turn_asked: None,
             again_due: false,
             again_ms: 0,
         }
@@ -605,9 +616,44 @@ impl Link {
 
     /// USR: send small data as short frames. The firmware does this from one
     /// end only; HST's session sets it on the end that holds the back
-    /// channel.
+    /// channel. Data there also goes in frames of [`usr::BACK_MAX`] octets at
+    /// most, behind any acknowledgement and not with it.
     pub fn set_short_frames(&mut self, on: bool) {
         self.short_frames = on;
+    }
+
+    /// HST: this end has changed channel. What was on its way at the time may
+    /// be lost, so the next frame is an acknowledgement; and with `resend`,
+    /// everything the far end has not acknowledged goes again.
+    pub fn channel_changed(&mut self, resend: bool) {
+        if self.state != State::Connected {
+            return;
+        }
+        self.ack_due = true;
+        self.timer_ms = 0;
+        if resend {
+            for f in &mut self.unacked {
+                f.2 = true;
+            }
+        }
+    }
+
+    /// HST: keep the forward channel, or not. A request for it (attention
+    /// 0x1R) that comes meanwhile is neither acknowledged nor acted on until
+    /// this is turned off.
+    pub fn keep_turn(&mut self, on: bool) {
+        self.keep_turn = on;
+        if !on && let Some((seq, code)) = self.turn_asked.take() {
+            self.on_ln(seq, code);
+        }
+    }
+
+    fn on_ln(&mut self, seq: u8, code: u8) {
+        if self.ln_seen != Some(seq) {
+            self.ln_seen = Some(seq);
+            self.events.push_back(Event::Attention(code));
+        }
+        self.control.push_back(Frame::Lna { seq });
     }
 
     pub fn flavour(&self) -> Flavour {
@@ -753,8 +799,9 @@ impl Link {
             self.again_ms = AGAIN_MS;
             return Some(self.encode(&Frame::LaAgain { seq: self.expected.wrapping_sub(1), credit }));
         }
-        // An acknowledgement rides on new data where USR's frames allow.
-        let piggyback = self.usr() && self.ack_due && self.can_send_new();
+        // An acknowledgement rides on new data where USR's frames allow, but
+        // does not wait for a slow frame to end.
+        let piggyback = self.usr() && !self.short_frames && self.ack_due && self.can_send_new();
         if self.ack_due && !piggyback {
             self.ack_due = false;
             return Some(self.encode(&Frame::La { seq: self.expected.wrapping_sub(1), credit }));
@@ -767,7 +814,10 @@ impl Link {
             let f = Frame::Lt { seq: *seq, data: data.clone() };
             return Some(self.encode(&f));
         }
-        let max = usize::from(self.agreed.map_or(64, |a| a.max_data));
+        let mut max = usize::from(self.agreed.map_or(64, |a| a.max_data));
+        if self.usr() && self.short_frames {
+            max = max.min(usr::BACK_MAX);
+        }
         if !self.outgoing.is_empty() && self.unacked.len() < usize::from(self.credit) {
             let data: Vec<u8> = match self.mnp5.as_mut() {
                 // Compressed a frame at a time, so that each frame decodes
@@ -898,11 +948,11 @@ impl Link {
                 if self.state != State::Connected {
                     return;
                 }
-                if self.ln_seen != Some(seq) {
-                    self.ln_seen = Some(seq);
-                    self.events.push_back(Event::Attention(code));
+                if self.keep_turn && code & 0xF0 == 0x10 && self.ln_seen != Some(seq) {
+                    self.turn_asked = Some((seq, code));
+                    return;
                 }
-                self.control.push_back(Frame::Lna { seq });
+                self.on_ln(seq, code);
             }
             Frame::Lna { seq } => {
                 if let Some((s, code)) = self.ln_out
@@ -1050,6 +1100,53 @@ mod tests {
         let mut want = template;
         want[13] = 2;
         assert_eq!(b, want);
+    }
+
+    /// Two HST links, connected.
+    fn linked() -> (Link, Link) {
+        let hst = Some(HstParam { flags: HstParam::HST, rates: 0x7C });
+        let (mut a, mut b) = (Link::new(Role::Originator, lr(hst)), Link::new(Role::Responder, lr(hst)));
+        a.connect();
+        b.connect();
+        run(&mut a, &mut b, 10, &mut |_| false);
+        assert!(a.is_connected() && b.is_connected());
+        while a.poll_event().is_some() || b.poll_event().is_some() {}
+        (a, b)
+    }
+
+    #[test]
+    fn a_request_for_the_channel_waits_while_it_is_kept() {
+        let (mut a, mut b) = linked();
+        b.keep_turn(true);
+        a.attention(0x16);
+        run(&mut a, &mut b, 5, &mut |_| false);
+        assert_eq!((a.attention_pending(), b.poll_event()), (Some(0x16), None));
+        b.keep_turn(false);
+        run(&mut a, &mut b, 5, &mut |_| false);
+        assert_eq!(b.poll_event(), Some(Event::Attention(0x16)));
+        assert_eq!(a.poll_event(), Some(Event::AttentionAcked(0x16)));
+        // Any other attention is answered as ever.
+        b.keep_turn(true);
+        a.attention(0x25);
+        run(&mut a, &mut b, 5, &mut |_| false);
+        assert_eq!(b.poll_event(), Some(Event::Attention(0x25)));
+        assert_eq!(a.attention_pending(), None);
+    }
+
+    #[test]
+    fn a_change_of_channel_sends_what_it_cut_again() {
+        let (mut a, mut b) = linked();
+        a.set_short_frames(true);
+        a.send_data(&[7; 100]);
+        // The first goes, the second is cut.
+        let first = a.poll_transmit().unwrap();
+        assert_eq!(first.len(), 2 + usr::BACK_MAX);
+        b.receive(&first);
+        a.poll_transmit().unwrap();
+        a.set_short_frames(false);
+        a.channel_changed(true);
+        run(&mut a, &mut b, 10, &mut |_| false);
+        assert_eq!(b.read(), [7; 100]);
     }
 
     #[test]

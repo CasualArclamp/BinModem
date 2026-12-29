@@ -286,3 +286,29 @@ fn every_forward_rate_carries_a_file_with_and_without_mnp5() {
         }
     }
 }
+
+/// Both ends with a file at once (issue 189): each keeps the forward channel
+/// long enough for its turn to be worth the handover, and nothing is lost in
+/// one.
+#[test]
+fn two_files_at_once_take_turns_on_the_fast_channel() {
+    let mut call = Call::new(Config::default(), Config::default());
+    assert!(call.run_until(10.0, &|c| c.answerer.is_connected() && c.caller.is_connected()));
+    let (down, up) = (Rng(5).bytes(12_000), Rng(6).bytes(12_000));
+    call.answerer.send(&down);
+    call.caller.send(&up);
+    let t0 = call.seconds;
+    let done = call.run_until(90.0, &|c| c.at_caller.len() >= 12_000 && c.at_answerer.len() >= 12_000);
+    let took = call.seconds - t0;
+    let turns = call.caller_events.iter().filter(|e| **e == Event::Holding(Holding::Forward)).count();
+    println!(
+        "{} down and {} up in {took:.1} s, {turns} turns, sent again {} and {}",
+        call.at_caller.len(),
+        call.at_answerer.len(),
+        call.answerer.retransmitted(),
+        call.caller.retransmitted()
+    );
+    assert!(done);
+    assert!(call.at_caller == down && call.at_answerer == up);
+    assert!(took < 60.0, "{took} s");
+}
