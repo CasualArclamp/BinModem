@@ -63,6 +63,15 @@ the policy on top.
   waiting sends attention 0x1R. The holder acknowledges, lets that go, and
   moves to the back channel; the requester drops its back channel, waits
   400 ms and trains the forward one. A minimum hold stops ping-pong.
+- A holder with data of its own keeps the forward channel for 4 s after its
+  training. A request that comes earlier waits, without an acknowledgement.
+  When the data has all been acknowledged, the holder gives the channel up.
+- The requester sends no data for up to 3 s after its request, because the back
+  channel stops as soon as the acknowledgement comes. On the forward channel it
+  first sends an acknowledgement, and then all the frames that the far end has
+  not acknowledged.
+- A data frame on the back channel has 24 octets at most. A frame of 64 octets
+  takes 1.3 s there, and the acknowledgements wait behind it.
 - Online fallback and fall-forward: the receiving end watches the forward
   receiver's signal to noise and asks for a new rate with attention 0x3R; the
   holder retrains at it. The Courier changes bits per symbol without
@@ -176,7 +185,30 @@ values are from libv90modem's `docs/history/hst-facts.md`.
 trainings, and a call to such a far end. `crates/datapump/tests/hst_replay.rs`
 runs the receiver on a recording of a Courier that answers. It trains at
 37 dB, and all 116 frames before the Courier's first rate change are correct.
-A call to a real Courier or to libv90modem is not tested with this version.
+
+### Uploads to libv90modem
+
+A user of libv90modem made calls to it with this modem, and recorded them. The
+calls connected, but an upload of 4096 octets brought 320 or 1024 octets across
+in 25 s. The recordings showed these faults, all in this implementation:
+
+| Fault | Result | Correction |
+|---|---|---|
+| The back channel stopped in the middle of a data frame at a handover. | The far end refused all later frames until the time limit. | Send all unacknowledged frames again after the handover. |
+| The holder gave the forward channel up 0.4 s after its training. | Each turn carried 7 frames, for a handover of 2 s. | Keep the channel for 4 s while there is data. |
+| The receiver listened only at the rate it had asked for. | libv90modem trains at its own limit, 9600, when asked for 12 000. Nothing was read for some seconds. | Find the rate from the data after each training. |
+| Data frames of 64 octets on the back channel. | Acknowledgements came late, and the far end sent its frames again. | Send 24 octets at most. |
+
+- **The rate of a training.** The receiver compares the first 32 symbols of data
+  with the points of each rate, 7200 to 16 800. The measure is the distance to
+  the nearest point against the space between the points. The rate that was
+  asked for has a small advantage.
+- **The far end's limit.** A far end that trains below the rate it was asked for
+  is not asked for a faster one for 60 s.
+
+`an_upload_and_a_download_share_the_forward_channel` in `hst_training.rs` has a
+far end with libv90modem's rules. It carries both files. The code before this
+correction does not.
 
 ## Not yet
 

@@ -458,9 +458,9 @@ impl Receiver {
         self.hst = true;
     }
 
-    /// Take the rate from the data after the next training, as the one of
-    /// `rates` whose points it is on, until [`set_rate`](Self::set_rate)
-    /// says it. Only 7200 and 9600 are far enough apart to be told so.
+    /// Take the rate from the data after each training, as the one of `rates`
+    /// whose points it is on, until [`set_rate`](Self::set_rate) says it. The
+    /// rate set before has the benefit of the doubt.
     pub fn find_rate(&mut self, rates: &'static [Rate]) {
         self.rates = rates;
     }
@@ -865,9 +865,10 @@ impl Receiver {
             Part::Rating { kept } if kept.len() >= RATE_AFTER => {
                 let kept = std::mem::take(kept);
                 self.core.hold(false);
-                self.rate = nearest_rate(&kept, self.rates);
-                self.rates = &[];
+                self.rate = nearest_rate(&kept, self.rates, self.rate);
+                let rates = std::mem::take(&mut self.rates);
                 self.enter_data();
+                self.rates = rates;
                 for z in kept {
                     self.data(z);
                 }
@@ -1054,10 +1055,23 @@ fn off(slicer: &Slicer, points: &[Complex]) -> f64 {
     points.iter().map(|z| (*z - table.points()[table.nearest(*z)]).norm_sqr()).sum::<f64>() / points.len().max(1) as f64
 }
 
-/// Which of `rates` has the constellation `points` lie nearest to.
-fn nearest_rate(points: &[Complex], rates: &[Rate]) -> Rate {
-    let far = |rate: Rate| off(&tables().coded[rate.bits() - 3], points);
-    rates.iter().copied().min_by(|&a, &b| far(a).total_cmp(&far(b))).unwrap_or_default()
+/// Which of `rates` has the constellation `points` lie nearest to, for the
+/// room between its own points: any signal is near a crowded one. `likely`
+/// stays unless another is clearly nearer.
+fn nearest_rate(points: &[Complex], rates: &[Rate], likely: Rate) -> Rate {
+    let far = |rate: Rate| {
+        let slicer = &tables().coded[rate.bits() - 3];
+        let doubt = if rate == likely { 0.7 } else { 1.0 };
+        doubt * off(slicer, points) / room(slicer)
+    };
+    rates.iter().copied().min_by(|&a, &b| far(a).total_cmp(&far(b))).unwrap_or(likely)
+}
+
+/// Squared distance between a constellation's closest points.
+fn room(slicer: &Slicer) -> f64 {
+    let Slicer::Table(table) = slicer else { unreachable!("V.17's constellations are tables") };
+    let points = table.points();
+    points[1..].iter().map(|z| (*z - points[0]).norm_sqr()).fold(f64::INFINITY, f64::min)
 }
 
 /// Whether the points kept from a resync are segment 2's, and if they are,
