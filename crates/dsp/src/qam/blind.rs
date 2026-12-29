@@ -134,7 +134,7 @@ impl Core {
 
 /// The pulse's matched filter at two samples a symbol, scaled so that a
 /// symbol sent through that pulse comes out at its own size.
-fn matched(rolloff: f64) -> Vec<Complex> {
+pub(super) fn matched(rolloff: f64) -> Vec<Complex> {
     let pulse: Vec<f64> = (0..=2 * REACH).map(|i| rrc_at((i as f64 - REACH as f64) / 2.0, rolloff)).collect();
     let energy: f64 = pulse.iter().map(|p| p * p).sum();
     pulse.iter().map(|p| Complex::new(p / energy, 0.0)).collect()

@@ -21,12 +21,14 @@
 //! - Whichever end has more to send holds the forward channel, and the two
 //!   swap with attention frames in the error-control layer above this one.
 //!
-//! This module is the modulation layer only, and it is built for two of
-//! these modems talking to each other. The forward channel here runs on the
-//! V.17 engine, which is that same V.32bis modulation sent one way with a
-//! fixed training; its start-up (V.17's long train) and pulse (V.17's
-//! 25% roll-off, cut back by a guard filter) are not the Courier's yet, so a
-//! real Courier will not train on it. The back channel is written from the
+//! This module is the modulation layer only. The forward channel here runs on
+//! the V.17 engine, which is that same V.32bis modulation sent one way with a
+//! fixed training. Its receiver takes V.17's long train, which this
+//! transmitter sends, and the shorter trainings of a Courier and of
+//! libv90modem ([`v17::Receiver::accept_hst`]). The transmitter's start-up
+//! (V.17's long train) and pulse (V.17's 25% roll-off, cut back by a guard
+//! filter) are not the Courier's yet, and whether a real Courier trains on
+//! them is not known. The back channel is written from the
 //! firmware's description, but its pulse shape and preamble are this
 //! module's own.
 
@@ -70,6 +72,11 @@ pub fn rate_code(rate: Rate) -> u8 {
 pub fn rate_from_code(code: u8) -> Option<Rate> {
     Rate::hst(u32::from(code) * 2400)
 }
+
+/// The rates a far end may open the forward channel at, before the link
+/// request has agreed one: this implementation at 7200, a Courier and
+/// libv90modem at 9600 (issue 189).
+pub const OPENING_RATES: &[Rate] = &[Rate::R7200, Rate::R9600];
 
 /// Corner of the guard filter that keeps the forward channel out of the back
 /// channel's band, in both directions: on the forward transmitter's output,
@@ -148,7 +155,23 @@ pub struct ForwardRx {
 
 impl ForwardRx {
     pub fn new(fs: f64) -> Self {
-        Self { rx: v17::Receiver::new(fs), guard: forward_guard(fs) }
+        let mut rx = v17::Receiver::new(fs);
+        rx.accept_hst();
+        Self { rx, guard: forward_guard(fs) }
+    }
+
+    /// Listen for a call's first training, at whichever of
+    /// [`OPENING_RATES`] the far end opens at. [`Self::rate`] is that rate
+    /// once data comes.
+    pub fn open(&mut self) {
+        self.restart();
+        self.rx.find_rate(OPENING_RATES);
+    }
+
+    /// Whether the last training heard was HST's own and not V.17's, which
+    /// tells another make of modem from this one.
+    pub fn heard_hst(&self) -> bool {
+        self.rx.heard_hst()
     }
 
     /// The rate to decode once trained, which both ends agree in advance,
@@ -185,6 +208,12 @@ impl ForwardRx {
 
     pub fn carrier(&self) -> bool {
         self.rx.carrier()
+    }
+
+    /// Whether the signal is no longer the data it was: a slip, or the far
+    /// end training again.
+    pub fn is_lost(&self) -> bool {
+        self.rx.is_lost()
     }
 
     pub fn snr_db(&self) -> f64 {

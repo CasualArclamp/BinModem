@@ -376,7 +376,7 @@ fn residual(rows: &[&[Complex]], targets: &[Complex], taps: &[Complex]) -> f64 {
 
 /// A ridge a thousandth of the signal's own weight on the diagonal
 /// (`v34/receiver.rs:1280-1283`).
-fn ridge(rows: &[&[Complex]]) -> f64 {
+pub(super) fn ridge(rows: &[&[Complex]]) -> f64 {
     let energy: f64 = rows.iter().flat_map(|row| row.iter()).map(|x| x.norm_sqr()).sum();
-    1e-3 * energy / (2 * REACH + 1) as f64
+    1e-3 * energy / rows.first().map_or(1, |row| row.len()) as f64
 }

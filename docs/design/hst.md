@@ -144,13 +144,50 @@ found again. The 1997 addresses are in the source.
 7200 to 16 800, with MNP 5 and without, byte for byte.
 `crates/datapump/tests/hst_duplex.rs` runs both channels at 16 800.
 
+## Other makes of modem at the far end (issue 189)
+
+The forward receiver takes V.17's long train and the trainings of other
+modems. The known ones, in symbols, are:
+
+| Far end | A/B | C/D | Then | TRN | Scrambler at TRN |
+|---|---|---|---|---|---|
+| Courier, recorded | 72 | 8 | A C C B | about 189 | carries on |
+| Courier firmware, libv90modem | 180 | 72 | - | 200 or 3096 | from zero in libv90modem |
+
+TRN is scrambled ones on the four states, by V.32's Table 4. The recorded
+values are from libv90modem's `docs/history/hst-facts.md`.
+
+- **The training is not known in advance.** The receiver reads the first 112
+  symbols after the reversal roughly (`dsp::qam::rough`). 24 correct symbols
+  of TRN give the scrambler's state, and thus all of TRN (`v17::ones`). Then
+  the equaliser is solved on 144 symbols of it. The data starts where the
+  symbols are not TRN's.
+- **The opening rate is not known in advance.** This implementation opens at
+  7200. A Courier and libv90modem open at 9600. The receiver holds the first
+  32 symbols of data, and selects the rate whose points are nearest.
+- **After the link request.** Such a far end trains again when the rates are
+  agreed, also when the rate stays at 9600. The caller listens for that.
+- **Rate changes.** Such a far end answers attention 0x3R with a change of
+  the bits in a symbol, without a training. The receiver cannot follow that,
+  so it asks with 0x2R, which causes a training at the rate. If the training
+  comes before the acknowledgement, the receiver listens when the data stops.
+
+`crates/datapump/tests/hst_training.rs` has a transmitter for each of these
+trainings, and a call to such a far end. `crates/datapump/tests/hst_replay.rs`
+runs the receiver on a recording of a Courier that answers. It trains at
+37 dB, and all 116 frames before the Courier's first rate change are correct.
+A call to a real Courier or to libv90modem is not tested with this version.
+
 ## Not yet
 
-- Interoperating with a real Courier: the forward channel's start-up is
-  V.17's 1.4 s train rather than HST's (180 + 72 + 200 or 3096 symbols), its
-  pulse is V.17's rather than the Courier's, and the back channel's pulse and
-  preamble are guesses. The handover and fallback timings are this
-  implementation's.
+- A call to a real Courier. A Courier on a dual-standard line starts HST from
+  V.22bis and a V.42 XID, and that start-up is not here. The forward
+  transmitter still sends V.17's 1.4 s train with V.17's pulse. The back
+  channel's pulse and preamble are guesses. The handover and fallback timings
+  are this implementation's.
+- A rate change without a training, in the receiver.
+- An answer that opens as a Courier does. The answerer opens at 7200 with
+  V.17's train, which earlier versions need.
 - 4800. It is uncoded and differential, on four points. The V.17 engine has
   only trellis-coded rates, so 4800 needs a path of its own in the
   transmitter and in the receiver.
