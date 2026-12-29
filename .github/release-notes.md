@@ -12,27 +12,24 @@ dialsnoop.exe                 the same reader, as a program of its own
 
 [docs/usage.md](https://github.com/CasualArclamp/BinModem/blob/main/docs/usage.md) has the setup.
 
-## What's new in 6.8.0
+## What's new in 6.8.1
 
-Version 6.8.0 corrects V.27 ter fax with other fax modems. It also adds an echo canceller setting and a domain block.
+Version 6.8.1 corrects the HST caller with servers that use libv90modem.
 
-### V.27 ter fax at 4800 and 2400 bit/s
+### Connection
 
-- V.27 ter pages failed in both directions with modems that obey the Recommendation. The training passed, and then the page was bad.
-- The scrambler had no guard against repeating patterns. The transmitter and the receiver now have it.
-- Pages are now correct in both directions against D-Modem, which has its own V.27 ter. The receive test used a recording of the D-Modem signal.
-- **Update both ends.** A V.27 ter fax between 6.8.0 and an older BinModem fails at the page. V.17, V.29 and V.34 faxes do not change.
+- The caller stopped at the link request with `NO CARRIER`. It could read only the long V.17 training at 7200.
+- The caller now also reads the training of the far end, at an opening rate of 7200 or 9600.
+- George P made 8 calls to a libv90modem server on one computer with this correction. All 8 calls connected at 14400.
 
-Thank you to George P, who found this fault and its cause ([issue 185](https://github.com/CasualArclamp/BinModem/issues/185)). It is not tested with a hardware fax machine.
+### Uploads
 
-### Echo canceller setting
+- Most of the data from the caller was lost when the two ends exchanged the fast channel.
+- The caller no longer cuts a data frame at an exchange, and it keeps the fast channel longer while it has data.
+- It reads a training at a rate that is different from the rate that it asked for.
+- It sends short data frames on the slow channel, so that acknowledgements are not late.
+- In a test with a simulated server, 4096 octets go up and 2514 octets come down in about 14 s, with no loss.
 
-- `AT+ECAN=<mode>[,<floor>]` sets when the echo canceller of V.26 ter, V.32 and V.34 works. Mode 0 is off, and mode 2 is always on.
-- In mode 1, the default, the canceller rests after the training when the echo is very small. A retrain starts it again.
-- The Advanced window has the same settings in the "echo" row.
+The upload correction is not tested in a live call to libv90modem or to a real Courier. The upload direction still sends the V.17 training.
 
-### PPP window
-
-- A relayed connection shows the address that the browser asked for.
-- "Block" on a row refuses that domain and every name inside it. The list of blocked domains is kept between runs.
-- The data line shows the rates in kbit/s, in and out.
+Thank you to George P for the report, the logs and the recordings ([issue 189](https://github.com/CasualArclamp/BinModem/issues/189)).
