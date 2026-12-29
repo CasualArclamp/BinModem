@@ -75,12 +75,14 @@ mod blind;
 mod front;
 mod hunt;
 mod resync;
+mod rough;
 mod slicer;
 mod track;
 mod train;
 
 use std::collections::VecDeque;
 
+pub use rough::Rough;
 pub use slicer::{Constellation, Density, Slicer};
 pub use train::{Training, Window};
 

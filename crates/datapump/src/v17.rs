@@ -27,6 +27,7 @@
 //! core's hunt as V.32's S turning into S-bar, and segment 2 is known symbol
 //! for symbol, as V.32's TRN is, so the equaliser is solved for outright.
 
+mod ones;
 mod receiver;
 mod transmitter;
 

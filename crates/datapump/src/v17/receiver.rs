@@ -35,7 +35,13 @@
 //! points of the channel's constellation mean segment 4 has begun and it was
 //! a resync, and more of the four states mean segment 2 goes on and it is a
 //! long train, which is then solved for as any other.
+//!
+//! HST's forward channel is received here too ([`Receiver::accept_hst`]). Its
+//! training begins as V.17's does, with other lengths and another segment 2,
+//! so the first symbols after the reversal are read roughly and say which it
+//! is. The rate need not be known either ([`Receiver::find_rate`]).
 
+use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
@@ -43,7 +49,8 @@ use dsp::Complex;
 use dsp::qam::{Band, Constellation, Core, Heard, Options, Point, Slicer, Training as Solve, Via, Window};
 
 use super::super::v32::trellis::Decoder;
-use super::super::v32::{CONSTELLATION_RMS, Scrambler};
+use super::super::v32::{CONSTELLATION_RMS, ROLLOFF, Scrambler};
+use super::ones::{self, Found};
 use super::{BAUD, CARRIER, Conditioning, Rate, State, Training, bridge_turn, scrambler, segment_two, train};
 
 /// The least level at which the far carrier is taken to be present, and the
@@ -144,6 +151,37 @@ const PROBE: (u64, u64, u64) = (38, 40, 48);
 /// and the four states themselves at the line's noise.
 const LONG_BELOW: f64 = 0.125;
 
+/// Symbols after the reversal that are read roughly, when the training may be
+/// HST's. The longest known stretch of C and D before TRN is 72, and TRN has
+/// to be read for 24 symbols to be known; the shortest training known is 201
+/// from the reversal to the data, which leaves time to solve on it.
+const LOOK: usize = 112;
+
+/// Half symbols past the last one read that the rough reading reaches: its
+/// matched filter, the half symbol it searches, and one for the
+/// interpolation.
+const LOOK_REACH: u64 = 20;
+
+/// Symbols of TRN the equaliser is solved over, after the first few, which a
+/// chance agreement can take in too early. The shortest TRN known is 189
+/// symbols.
+const TRN_SKIP: usize = 6;
+const TRN_SOLVE: usize = 150;
+
+/// The end of TRN: this many of the last symbols, how many of them must not
+/// be the ones TRN has there, and the squared distance at unit power that
+/// makes a symbol another one. The states are 2 apart, squared. The symbols
+/// must also be off the four states altogether ([`LONG_BELOW`]), which
+/// V.17's bridge, not TRN either, is not.
+const TRN_LAST: usize = 8;
+const TRN_WRONG: usize = 4;
+const TRN_MISS: f64 = 0.2;
+
+/// Symbols of data by which the rate is told, when it is not known. The 16
+/// points of 7200 and the 32 of 9600 lie between one another, a tenth of the
+/// power apart at the least.
+const RATE_AFTER: usize = 32;
+
 /// The constellations at unit power, as tables for the core.
 #[derive(Debug)]
 struct Tables {
@@ -218,6 +256,11 @@ enum Attempt {
     Lapsed,
     /// Nothing: the old taps and a resync search.
     Resync,
+    /// Nothing yet: the symbols after the reversal are read roughly, to tell
+    /// HST's training from V.17's.
+    Look,
+    /// HST's TRN, once it has been worked out.
+    Trn,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +274,11 @@ enum Part {
     /// and then the points from [`PROBE`]'s first on, held until they say
     /// which training this is.
     Telling { kept: Vec<(u64, Complex)>, checked: bool },
+    /// Following HST's TRN until the symbols are no longer its own; the last
+    /// few points, and whether each was not TRN's.
+    Trn { last: VecDeque<(Complex, bool)> },
+    /// Data at a rate not known yet: the points held until they say which.
+    Rating { kept: Vec<Complex> },
     Data,
 }
 
@@ -269,6 +317,13 @@ pub struct Receiver {
     /// The training a reversal or a lapse calls for, held back while the hunt
     /// goes on listening (V.32's), and what the core is doing now.
     pending: Option<(Attempt, Solve, u64)>,
+    /// Whether HST's training is listened for, TRN as it was worked out, and
+    /// whether the last burst began with it.
+    hst: bool,
+    trn: Option<Found>,
+    heard_hst: bool,
+    /// The rates the next data may be at, if that has to be found out.
+    rates: &'static [Rate],
     attempt: Option<Attempt>,
     /// The carrier's turn and the far clock's drift as segment 1 had them.
     measured: Option<(f64, f64)>,
@@ -315,6 +370,10 @@ impl Receiver {
             offset: 0,
             taught: false,
             pending: None,
+            hst: false,
+            trn: None,
+            heard_hst: false,
+            rates: &[],
             attempt: None,
             measured: None,
             heard: None,
@@ -390,6 +449,25 @@ impl Receiver {
     /// taught is kept.
     pub fn set_rate(&mut self, rate: Rate) {
         self.rate = rate;
+        self.rates = &[];
+    }
+
+    /// Take HST's training as well as V.17's long one. A resync is then not
+    /// listened for: HST has none.
+    pub fn accept_hst(&mut self) {
+        self.hst = true;
+    }
+
+    /// Take the rate from the data after the next training, as the one of
+    /// `rates` whose points it is on, until [`set_rate`](Self::set_rate)
+    /// says it. Only 7200 and 9600 are far enough apart to be told so.
+    pub fn find_rate(&mut self, rates: &'static [Rate]) {
+        self.rates = rates;
+    }
+
+    /// Whether the last training heard was HST's and not V.17's.
+    pub fn heard_hst(&self) -> bool {
+        self.heard_hst
     }
 
     pub fn rate(&self) -> Rate {
@@ -427,6 +505,7 @@ impl Receiver {
         if self.pending.as_ref().is_some_and(|(_, _, due)| self.core.halves() >= *due)
             && let Some((attempt, solve, _)) = self.pending.take()
         {
+            let (attempt, solve) = if attempt == Attempt::Look { self.look() } else { (attempt, solve) };
             self.attempt = Some(attempt);
             self.core.train(solve);
         }
@@ -496,7 +575,14 @@ impl Receiver {
                     self.s_offset_hz = Some(turn * BAUD / TAU);
                     self.measured = Some((turn, drift));
                     self.at = at;
-                    self.pending = Some(if self.taught { self.resync_at(at) } else { self.long_at(at, Attempt::Long) });
+                    self.pending = Some(if self.hst {
+                        let (_, solve, _) = self.long_at(at, Attempt::Long);
+                        (Attempt::Look, solve, at + 2 * LOOK as u64 + LOOK_REACH)
+                    } else if self.taught {
+                        self.resync_at(at)
+                    } else {
+                        self.long_at(at, Attempt::Long)
+                    });
                     self.part = Part::Waiting;
                     // Held back while the hunt goes on, as V.32's is: a
                     // concealment that repeats a fragment of segment 1 has
@@ -533,6 +619,39 @@ impl Receiver {
                 },
             }
         }
+    }
+
+    /// Which training follows the reversal, HST's or V.17's, and the solve
+    /// for it.
+    fn look(&mut self) -> (Attempt, Solve) {
+        let (attempt, long, _) = self.long_at(self.at, Attempt::Long);
+        let turn = self.measured.map_or(0.0, |(turn, _)| turn);
+        let Some(rough) = self.core.rough(self.at, LOOK, State::A.unit(), turn, ROLLOFF) else { return (attempt, long) };
+        let two: Vec<(u64, Complex)> = (RESYNC_AT..).zip(rough.points[RESYNC_AT as usize..2 * RESYNC_AT as usize].iter().copied()).collect();
+        if check(&two).is_some() {
+            return (attempt, long);
+        }
+        let read: Vec<usize> = rough.points.iter().map(|z| four_label(*z)).collect();
+        let Some(mut found) = ones::find(&read) else { return (attempt, long) };
+        let from = found.first + TRN_SKIP;
+        let to = found.first + TRN_SOLVE;
+        let window = Window { align: (from, to), solve: (from, to), search: FIRST.search };
+        let solve = Solve {
+            targets: (0..to).map(|k| found.state(k).unit()).collect(),
+            start: self.at,
+            first: window,
+            retry: None,
+            turn: Some(rough.turn),
+            // Not the hunt's: from so short an A and B in turn it is mostly
+            // noise, hundreds of parts per million of it, and what a real
+            // clock moves in this window is a hundredth of a symbol.
+            drift: None,
+            accept_db: ACCEPT_DB,
+            slicer: tables().four.clone(),
+            fallback: false,
+        };
+        self.trn = Some(found);
+        (Attempt::Trn, solve)
     }
 
     /// A long train's solve from the reversal at `at`.
@@ -605,7 +724,15 @@ impl Receiver {
                 }
                 self.taught = true;
                 self.heard = Some(Training::Long);
+                self.heard_hst = false;
                 self.part = Part::Training { data: long_data };
+            }
+            (Some(Attempt::Trn), _) => {
+                self.symbol = self.trn.as_ref().map_or(0, |t| t.first + TRN_SOLVE) as u64;
+                self.taught = true;
+                self.heard = None;
+                self.heard_hst = true;
+                self.part = Part::Trn { last: VecDeque::new() };
             }
             (Some(Attempt::Resync), _) => {
                 self.symbol = self.place();
@@ -643,6 +770,19 @@ impl Receiver {
                 if (!*checked && self.symbol >= RESYNC_AT) || self.symbol >= PROBE.0 {
                     kept.push((self.symbol, point.z));
                 }
+                point.nearest
+            }
+            Part::Trn { last } => {
+                let sent = self.trn.as_mut().map_or(point.nearest, |t| t.state(self.symbol as usize).unit());
+                let wrong = (point.z - sent).norm_sqr() > TRN_MISS;
+                last.push_back((point.z, wrong));
+                if last.len() > TRN_LAST {
+                    last.pop_front();
+                }
+                if wrong { point.nearest } else { sent }
+            }
+            Part::Rating { kept } => {
+                kept.push(point.z);
                 point.nearest
             }
             Part::Data => {
@@ -701,6 +841,37 @@ impl Receiver {
     fn moved_on(&mut self) {
         match &mut self.part {
             Part::Training { data } if self.symbol >= *data => self.enter_data(),
+            Part::Trn { last } if last.iter().filter(|(_, wrong)| *wrong).count() < TRN_WRONG => {
+                // Two is when to stop learning, or the core takes the data
+                // for a signal lost.
+                let doubted = last.iter().filter(|(_, wrong)| *wrong).count() >= 2;
+                self.core.hold(doubted);
+            }
+            Part::Trn { last } => {
+                let from = last.iter().position(|(_, wrong)| *wrong).unwrap_or(0);
+                let data: Vec<Complex> = last.iter().skip(from).map(|(z, _)| *z).collect();
+                if off_states(&data) > LONG_BELOW {
+                    self.core.hold(false);
+                    self.enter_data();
+                    if let Part::Rating { kept } = &mut self.part {
+                        *kept = data;
+                    } else {
+                        for z in data {
+                            self.data(z);
+                        }
+                    }
+                }
+            }
+            Part::Rating { kept } if kept.len() >= RATE_AFTER => {
+                let kept = std::mem::take(kept);
+                self.core.hold(false);
+                self.rate = nearest_rate(&kept, self.rates);
+                self.rates = &[];
+                self.enter_data();
+                for z in kept {
+                    self.data(z);
+                }
+            }
             Part::Telling { kept, checked: false } if self.symbol >= CHECKED => {
                 let kept = std::mem::take(kept);
                 match check(&kept) {
@@ -729,14 +900,8 @@ impl Receiver {
     /// segment 2.
     fn tell(&mut self, kept: Vec<(u64, Complex)>) {
         self.core.hold(false);
-        let Slicer::Table(four) = &tables().four else { unreachable!("the four states are a table") };
-        let judged: Vec<f64> = kept
-            .iter()
-            .filter(|(k, _)| (PROBE.1..PROBE.2).contains(k))
-            .map(|(_, z)| (*z - four.points()[four.nearest(*z)]).norm_sqr())
-            .collect();
-        let mean = judged.iter().sum::<f64>() / judged.len().max(1) as f64;
-        if !judged.is_empty() && mean < LONG_BELOW {
+        let judged: Vec<Complex> = kept.iter().filter(|(k, _)| (PROBE.1..PROBE.2).contains(k)).map(|(_, z)| *z).collect();
+        if !judged.is_empty() && off_states(&judged) < LONG_BELOW {
             // More of segment 2: a long train, sent by a far end starting
             // afresh, and solved for as though nothing were known.
             let (attempt, solve, _) = self.long_at(self.at, Attempt::Long);
@@ -756,6 +921,12 @@ impl Receiver {
 
     /// Segment 4: the channel's own constellation from here on.
     fn enter_data(&mut self) {
+        if !self.rates.is_empty() {
+            // Nothing learns from these until it is known what they are.
+            self.core.hold(true);
+            self.part = Part::Rating { kept: Vec::new() };
+            return;
+        }
         if let Some(reader) = self.rate_reader
             && self.heard == Some(Training::Long)
         {
@@ -819,7 +990,7 @@ impl Receiver {
     pub fn stage(&self) -> Stage {
         match self.part {
             Part::Waiting => Stage::Listening,
-            Part::Training { .. } => Stage::Training,
+            Part::Training { .. } | Part::Trn { .. } | Part::Rating { .. } => Stage::Training,
             Part::Telling { .. } => Stage::Telling,
             Part::Data => Stage::Data,
         }
@@ -870,6 +1041,23 @@ impl Receiver {
     pub fn is_lost(&self) -> bool {
         self.core.is_lost()
     }
+}
+
+/// Mean squared distance of `points` from the nearest of the four states.
+fn off_states(points: &[Complex]) -> f64 {
+    off(&tables().four, points)
+}
+
+/// Mean squared distance of `points` from the nearest of a table's.
+fn off(slicer: &Slicer, points: &[Complex]) -> f64 {
+    let Slicer::Table(table) = slicer else { unreachable!("V.17's constellations are tables") };
+    points.iter().map(|z| (*z - table.points()[table.nearest(*z)]).norm_sqr()).sum::<f64>() / points.len().max(1) as f64
+}
+
+/// Which of `rates` has the constellation `points` lie nearest to.
+fn nearest_rate(points: &[Complex], rates: &[Rate]) -> Rate {
+    let far = |rate: Rate| off(&tables().coded[rate.bits() - 3], points);
+    rates.iter().copied().min_by(|&a, &b| far(a).total_cmp(&far(b))).unwrap_or_default()
 }
 
 /// Whether the points kept from a resync are segment 2's, and if they are,

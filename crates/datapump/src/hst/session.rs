@@ -184,6 +184,9 @@ pub struct Session {
     /// since a rate change was asked for.
     in_data_ms: u32,
     asked_ms: u32,
+    /// The retraining asked for that this end listens for already, though
+    /// the far end has not acknowledged it.
+    followed: Option<u8>,
 }
 
 fn rate_mask(rates: &[Rate]) -> u8 {
@@ -236,6 +239,7 @@ impl Session {
             agreed_rates: rate_mask(cfg.rates),
             in_data_ms: 0,
             asked_ms: 0,
+            followed: None,
         };
         let first = if side == Side::Answerer { Holding::Forward } else { Holding::Back };
         s.take(first);
@@ -389,7 +393,11 @@ impl Session {
             Holding::Back => {
                 self.ftx.abort();
                 self.btx.start(self.back);
-                self.frx.set_rate(self.rate);
+                if self.link.is_connected() {
+                    self.frx.set_rate(self.rate);
+                } else {
+                    self.frx.open();
+                }
             }
         }
         self.since_switch_ms = 0;
@@ -483,6 +491,8 @@ impl Session {
                     rx.take_bits();
                 }
                 if self.frx.in_data() {
+                    // The far end chose the opening rate.
+                    self.rate = self.frx.rate();
                     for bit in bits {
                         if let Some(Ok(frame)) = self.dec.feed(bit) {
                             self.link.receive(&frame);
@@ -612,6 +622,18 @@ impl Session {
         // yet listening for.
         if let Some(code) = self.link.attention_pending() {
             self.asked_ms = self.asked_ms.saturating_add(ms);
+            // A far end that trains as a Courier does may train before its
+            // acknowledgement is read. Its training breaks off the data.
+            if code & 0xF0 == 0x20
+                && self.frx.heard_hst()
+                && self.frx.is_lost()
+                && let Some(rate) = rate_from_code(code & 0x0F)
+            {
+                self.followed = Some(code);
+                self.retrain(rate);
+                self.in_data_ms = 0;
+                return;
+            }
             if self.asked_ms >= ASSUME_MS
                 && let Some(rate) = rate_from_code(code & 0x0F)
                 && (code & 0xF0 == 0x20 || (code & 0xF0 == 0x30 && rate != self.rate))
@@ -648,7 +670,11 @@ impl Session {
         if let Some(rate) = target
             && rate != self.rate {
                 self.asked_ms = 0;
-                self.link.attention(0x30 | rate_code(rate));
+                // A far end that trains as a Courier does answers 0x3R by
+                // changing the bits a symbol carries with no training, which
+                // this receiver cannot follow. 0x2R has it train at the rate.
+                let action = if self.frx.heard_hst() { 0x20 } else { 0x30 };
+                self.link.attention(action | rate_code(rate));
             }
     }
 
@@ -669,7 +695,9 @@ impl Session {
                         }
                     }
                 }
-                if best != self.rate {
+                // A far end that trains as a Courier does trains again once the
+                // rates are agreed, at the opening rate too.
+                if best != self.rate || (self.holding == Holding::Back && self.frx.heard_hst()) {
                     self.retrain(best);
                 }
                 self.events.push_back(Event::Connected { rate: best, back: self.back });
@@ -706,6 +734,8 @@ impl Session {
                         self.in_data_ms = 0;
                     }
             }
+            // The acknowledgement of a retraining followed already.
+            MnpEvent::AttentionAcked(code) if self.followed.take() == Some(code) && self.holding == Holding::Back => {}
             MnpEvent::AttentionAcked(code) if code & 0xF0 == 0x20 && self.holding == Holding::Back => {
                 if let Some(rate) = rate_from_code(code & 0x0F) {
                     self.retrain(rate);

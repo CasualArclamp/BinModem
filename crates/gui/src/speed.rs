@@ -80,7 +80,7 @@ impl Speedometer {
     /// enough to say.
     pub fn average(&self) -> Option<f64> {
         let elapsed = self.elapsed();
-        (elapsed >= 0.5).then(|| self.furthest as f64 / elapsed)
+        (elapsed >= 0.5).then_some(self.furthest as f64 / elapsed)
     }
 
     /// Bytes a second over the last few seconds.

@@ -2530,7 +2530,7 @@ impl Modem {
                 agree += 1;
             }
         }
-        (trained >= DIL_TRAINED_JUDGED && power > 0.0).then(|| (cost / power, agree as f64 / judged as f64))
+        (trained >= DIL_TRAINED_JUDGED && power > 0.0).then_some((cost / power, agree as f64 / judged as f64))
     }
 
     /// Whether the DIL had to be found without J'd.

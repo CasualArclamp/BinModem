@@ -2550,7 +2550,7 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                 was_recording = false;
             }
             if let Ok(mut state) = session.state.lock() {
-                state.recording = recording_now.then(|| recording.len() as f64 / 2.0 / FS);
+                state.recording = recording_now.then_some(recording.len() as f64 / 2.0 / FS);
                 // A SIP line with no call on it brings no samples, and that
                 // is when most commands are typed.
                 if state.selected.as_ref() != Some(modem.selected()) {
@@ -3138,7 +3138,7 @@ fn run(tx: Publisher, control: Arc<Control>, session: Arc<Session>, sink: Arc<Au
                 state.rx_rms = rx_rms;
                 state.busy = modem.off_hook() || modem.state() != State::Command;
                 state.recording = recording_now
-                    .then(|| recording.len() as f64 / 2.0 / FS);
+                    .then_some(recording.len() as f64 / 2.0 / FS);
                 let errors = modem.framing_errors();
                 let since = errors_at.elapsed().as_secs_f64();
                 if since >= 1.0 {

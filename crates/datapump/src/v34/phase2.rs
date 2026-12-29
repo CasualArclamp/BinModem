@@ -2492,7 +2492,7 @@ pub(crate) mod tests {
         let mut retrain = first.again();
         line.enumerate().find_map(|(i, x)| {
             retrain.step(x);
-            (retrain.stage != Stage::AnswerAwaitTone).then(|| i as f64 / FS)
+            (retrain.stage != Stage::AnswerAwaitTone).then_some(i as f64 / FS)
         })
     }
 
