@@ -519,6 +519,8 @@ pub struct ScopeApp {
     constellation_open: bool,
     /// Whether the DIL scope is drawn large in a window of its own.
     dil_open: bool,
+    /// The About window is open.
+    about_open: bool,
     /// Whether the line's own row is showing: which line, its devices and
     /// levels. Shown regardless while there is no line, since that row is
     /// the only way to get one.
@@ -839,6 +841,7 @@ impl ScopeApp {
             constellation_open: false,
             // For a picture taken with nobody at the mouse.
             dil_open: std::env::var_os("BINMODEM_DIL_OPEN").is_some(),
+            about_open: false,
             setup_open: false,
             ping_repeatedly: false,
             carry_web: false,
@@ -5390,6 +5393,11 @@ impl ScopeApp {
         }
     }
 
+    /// What `--about` asked for: the About window open.
+    pub fn open_about(&mut self, open: bool) {
+        self.about_open |= open;
+    }
+
     /// What `--dialler` and `--dtmf` asked for: the dialler open, and its
     /// DTMF "on Call" tick set.
     pub fn open_dialler(&mut self, open: bool, dtmf: bool) {
@@ -7326,7 +7334,12 @@ the page comes as packets, with no line signal".into());
             if self.tab == Tab::Terminal && !self.source.is_telnet() {
                 self.font_controls(ui);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.theme_button(ui));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.theme_button(ui);
+                if ui.selectable_label(self.about_open, "about").clicked() {
+                    self.about_open = !self.about_open;
+                }
+            });
         });
         ui.separator();
         match self.tab {
@@ -7684,6 +7697,7 @@ impl eframe::App for ScopeApp {
         // nothing moved, which is almost every frame.
         self.remember();
         scopes::request_animation(ui.ctx());
+        crate::about::window(ui.ctx(), &mut self.about_open);
 
         // A recording being read wants the room, and nothing on the
         // faceplate is about it.
