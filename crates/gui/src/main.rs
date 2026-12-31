@@ -38,6 +38,7 @@
 // `parent_console` gives back the output a shell expects.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod about;
 mod answer;
 mod app;
 mod bbs;
@@ -157,6 +158,8 @@ struct Args {
     dtmf: bool,
     /// Open the two Advanced windows: for a picture of them.
     advanced: bool,
+    /// Open the About window.
+    about: bool,
     /// Record the line from the start, as the window's Record key would: kept
     /// in `captures` when the window closes or the key is pressed.
     record: bool,
@@ -181,6 +184,7 @@ fn parse() -> Result<Option<Args>, String> {
         setup: false,
         dialler: false,
         advanced: false,
+        about: false,
         dtmf: false,
         record: false,
         review: None,
@@ -221,6 +225,7 @@ fn parse() -> Result<Option<Args>, String> {
             "--setup" => args.setup = true,
             "--dialler" => args.dialler = true,
             "--advanced" => args.advanced = true,
+            "--about" => args.about = true,
             "--dtmf" => args.dtmf = true,
             "--record" => args.record = true,
             // The recording is optional: without one the tab opens empty,
@@ -250,6 +255,7 @@ fn parse() -> Result<Option<Args>, String> {
                      binmodem ... --setup                       leave the Setup row showing with a line open\n\
                      binmodem ... --dialler                     open the dialler\n\
                      binmodem ... --advanced                    open the AT+MS and error control windows\n\
+                     binmodem ... --about                       open the About window\n\
                      binmodem ... --dtmf                        on a sound card, dial the number as DTMF first\n\
                      binmodem --review [path.wav]               read a recording of a call: what was said, and when\n\
                      binmodem [path.wav]                        replay a capture\n\
@@ -324,7 +330,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Taken now, because `args` is picked apart below.
     let (typed, scopes, fax, setup) = (std::mem::take(&mut args.typed), args.scopes, args.fax, args.setup);
     let (dialler, dtmf) = (args.dialler, args.dtmf);
-    let advanced = args.advanced;
+    let (advanced, about) = (args.advanced, args.about);
     let answer_as = args.answer_as.take();
     let review = args.review.take();
 
@@ -401,6 +407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.keep_setup_showing(setup);
             app.open_dialler(dialler, dtmf);
             app.open_advanced(advanced);
+            app.open_about(about);
             if let Some(recording) = &review {
                 app.open_review(recording.as_deref());
             }
